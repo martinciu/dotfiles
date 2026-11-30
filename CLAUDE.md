@@ -141,6 +141,11 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
 - **OSC 8 hyperlinks pass through tmux** via two `terminal-features`
   `:hyperlinks` entries — without them Claude Code's file-ref links don't
   render. `file://` routing uses macOS defaults (no `duti`).
+- **OSC 52 clipboard over mosh** needs the `xterm-256color:Ms=…52;c…`
+  `terminal-overrides` entry: tmux sends `52;;` (empty selection), mosh-server
+  1.4.0 forwards only `52;c;`. Keep `%p1%.0s` — the shorter recipe lands as
+  `Ms: [missing]` on tmux 3.8. Existing clients keep their old caps; it applies
+  on (re)attach. Check: `tmux show-messages -T` → `Ms` contains `52;c`.
 - **Option key split: left = Alt, right = Polish.** `macos-option-as-alt = left`
   routes left-Option to ESC-prefixed "Alt+key" sequences (atuin / readline /
   nvim / tmux read these); right-Option still types Polish diacritics. Not
