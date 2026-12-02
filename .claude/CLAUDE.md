@@ -11,26 +11,36 @@ This file = cross-project rules every machine should follow (committed via the d
   for the worktrunk/`EnterWorktree` workflow, but the remote should see the
   clean feature-branch name.
 - All changes go through a pull request. Never commit or merge directly to
-  `main`/`master` — open a feature branch (see branching policy below) and
-  land via PR. Applies to docs and one-line fixes too. If you find yourself
-  on `main`/`master` with uncommitted work, branch first, then commit.
+  `main`/`master`: do the work in a worktree (see the policy below) and
+  land it via PR. Applies to docs and one-line fixes too. If you find
+  yourself on `main`/`master` with uncommitted work, move it into a
+  worktree first.
 
-## Worktrees and branching
+## Worktrees, never branches in the primary checkout
 
-Branching policy depends on where you currently are:
+Every change goes through a worktree. The primary checkout (the repo's
+own directory, e.g. `~/code/gruppo`) stays on `main`/`master`, clean and
+in sync with `origin`. It is never a working copy.
 
-- **Already in a worktree:** keep using worktrees. Create new task work as
-  additional worktrees rather than `git checkout -b` in the current one.
-- **Not in a worktree:** prefer a plain feature branch off `main`/`master`.
-  Run `git checkout -b <branch>` from the current checkout. Don't spin up a
-  worktree just because the task is new.
-- **Already on a feature branch (not `main`/`master`):** stay on it and commit
-  there. Don't branch off a feature branch unless the task is genuinely
-  separate.
+- **New task:** `wt switch --create <branch> --no-cd -y`, then work in
+  the path it prints (`.claude/worktrees/<branch>`). Never
+  `git checkout -b` / `git switch -c` in the primary checkout, not even
+  for a one-line or docs change.
+- **Already in a worktree for this task:** keep working there. A
+  separate task gets its own worktree, never a branch inside this one.
+- **Uncommitted work on `main`/`master`:** `git stash`, create the
+  worktree, then `git stash pop` inside it.
+- **Primary checkout found on a feature branch** (left over from before
+  this rule): say so before starting, and don't add work to that branch.
+- **After a PR merges:** fast-forward the primary checkout
+  (`git -C <primary> pull --ff-only`) so it matches `origin`.
 
-Why: worktrees are useful when you're already invested in the parallel-task
-workflow, but adding one from a clean main checkout is overhead the work
-rarely justifies. Match the existing setup instead of forcing one shape.
+Why: several primary checkouts are live config. `~/.claude/CLAUDE.md`
+links into `~/code/dotfiles`, and `~/.claude/commands/mc` links to
+`~/code/gruppo`, so a branch checked out there puts unmerged work into
+every session. On 2.12.2026 a `git checkout -b` in `~/code/gruppo` made
+an unmerged `/mc:autopilot` change live until its PR merged. When the
+primary checkout is always `main`, what's live is what's merged.
 
 ## Worktree commands — always `wt`, never `git worktree`
 
