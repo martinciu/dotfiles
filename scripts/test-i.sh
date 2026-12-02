@@ -166,6 +166,85 @@ SHIM
   assert_eq "$(bead_status "$fx")" "closed" "closed+EOF -> bead left closed"
   assert_not_contains "$(cat "$shimdir/s.log")" "7-fresh" "abort paths never reach s"
   rm -rf "$shimdir" "$fx"
+
+  # ─── shared helper (#425) ───────────────────────────────────────────
+  out=$("$I" 2>&1); rc=$?
+  assert_eq "$rc" "1" "no-arg i -> exit 1"
+  assert_eq "$out" "usage: i <issue-number> [slug]" "no-arg i -> clean usage line"
+  out=$("$I" "" 2>&1); rc=$?
+  assert_eq "$rc" "1" "empty-arg i -> exit 1"
+  assert_eq "$out" "usage: i <issue-number> [slug]" "empty-arg i -> clean usage line"
+
+  fx=$(make_fixture); shimdir=$(mktemp -d); write_shims "$shimdir" "$fx"
+  out=$( cd "$fx" && env PATH="$shimdir:$PATH" S_CLAUDE_CMD='claude "/bogus"' "$I" 7 envslug 2>&1 ); rc=$?
+  assert_eq "$rc" "0" "inherited S_CLAUDE_CMD -> exit 0"
+  assert_contains "$(cat "$shimdir/s.log")" 'S_CLAUDE_CMD=claude "/mc:brainstorm"' "inherited S_CLAUDE_CMD -> i still seeds /mc:brainstorm"
+  assert_not_contains "$(cat "$shimdir/s.log")" "/bogus" "inherited S_CLAUDE_CMD -> ignored"
+  rm -rf "$shimdir" "$fx"
+
+  # Error guards must survive the move (`local x=$(cmd) || …` would mask them).
+  fx=$(make_fixture); shimdir=$(mktemp -d); write_shims "$shimdir" "$fx"
+  printf '#!/opt/homebrew/bin/bash\nexit 1\n' >"$shimdir/gh"
+  out=$( cd "$fx" && env PATH="$shimdir:$PATH" "$I" 7 ghfail 2>&1 ); rc=$?
+  assert_eq "$rc" "1" "gh failure -> exit 1"
+  assert_contains "$out" "gh issue view #7 failed" "gh failure -> guard message"
+  assert_not_contains "$(cat "$shimdir/s.log" 2>/dev/null)" "7-ghfail" "gh failure -> s never called"
+  rm -rf "$shimdir" "$fx"
+  nogit=$(mktemp -d); shimdir=$(mktemp -d); write_shims "$shimdir" "$nogit"
+  out=$( cd "$nogit" && env PATH="$shimdir:$PATH" GIT_CEILING_DIRECTORIES="$(dirname "$nogit")" "$I" 7 x 2>&1 ); rc=$?
+  assert_eq "$rc" "1" "outside a git repo -> exit 1"
+  assert_contains "$out" "not in a git repo" "outside a git repo -> guard message"
+  assert_eq "$(cat "$shimdir/s.log" 2>/dev/null)" "" "outside a git repo -> s never called"
+  rm -rf "$shimdir" "$nogit"
+
+  HELPER="$REPO/bin/_issue-session"
+  out=$(bash "$HELPER" 2>&1); rc=$?
+  assert_eq "$rc" "0" "_issue-session run directly -> exit 0"
+  assert_eq "$out" "" "_issue-session run directly -> no output (defines only)"
+
+  # ─── bin/ap (#425) ──────────────────────────────────────────────────
+  AP="$REPO/bin/ap"
+  out=$("$AP" 2>&1); rc=$?
+  assert_eq "$rc" "1" "no-arg ap -> exit 1"
+  assert_eq "$out" "usage: ap <issue-number> [slug]" "no-arg ap -> clean usage line"
+  out=$("$AP" "" 2>&1); rc=$?
+  assert_eq "$rc" "1" "empty-arg ap -> exit 1"
+  assert_eq "$out" "usage: ap <issue-number> [slug]" "empty-arg ap -> clean usage line"
+  out=$("$AP" notanumber 2>&1); rc=$?
+  assert_contains "$out" "ap: issue must be a number" "non-numeric ap -> ap: prefix"
+
+  fx=$(make_fixture); shimdir=$(mktemp -d); write_shims "$shimdir" "$fx"
+  out=$( cd "$fx" && env PATH="$shimdir:$PATH" "$AP" 7 apslug 2>&1 ); rc=$?
+  assert_eq "$rc" "0" "ap fresh issue -> exit 0"
+  assert_eq "$(bead_status "$fx")" "open" "ap fresh issue -> bead t-7 created open"
+  assert_contains "$(bead_json "$fx")" "branch:7-apslug" "ap fresh issue -> branch label added"
+  assert_contains "$(cat "$shimdir/s.log")" "fixproject 7-apslug" "ap fresh issue -> s called with project + branch"
+  assert_contains "$(cat "$shimdir/s.log")" 'S_CLAUDE_CMD=claude "/mc:autopilot"' "ap fresh issue -> s seeded with /mc:autopilot"
+  assert_not_contains "$(cat "$shimdir/s.log")" "/mc:brainstorm" "ap fresh issue -> not seeded with /mc:brainstorm"
+
+  # Via a symlink elsewhere (like ~/.local/bin/ap), with a poisoned `i` on PATH.
+  linkdir=$(mktemp -d); ln -s "$AP" "$linkdir/ap"
+  printf '#!/opt/homebrew/bin/bash\necho PATH-i-called >>"%s/i.log"\n' "$shimdir" >"$shimdir/i"; chmod +x "$shimdir/i"
+  # Poisoned helpers too: bash `source <bare-name>` searches PATH, and after
+  # bootstrap ~/.local/bin holds the primary checkout's copies of both.
+  for h in _issue-session _slug-from-issue; do
+    printf '#!/opt/homebrew/bin/bash\necho PATH-%s-loaded >>"%s/helper.log"\n' "$h" "$shimdir" >"$shimdir/$h"; chmod +x "$shimdir/$h"
+  done
+  out=$( cd "$fx" && env PATH="$shimdir:$PATH" "$linkdir/ap" 7 viasym 2>&1 ); rc=$?
+  assert_eq "$rc" "0" "ap via symlink -> exit 0"
+  assert_contains "$(cat "$shimdir/s.log")" "fixproject 7-viasym" "ap via symlink -> s called"
+  assert_eq "$(cat "$shimdir/i.log" 2>/dev/null)" "" "ap via symlink -> never runs PATH i"
+  assert_eq "$(cat "$shimdir/helper.log" 2>/dev/null)" "" "ap via symlink -> never loads a PATH helper"
+
+  ( cd "$fx" && bd close t-7 >/dev/null 2>&1 )
+  : >"$shimdir/s.log"
+  out=$( cd "$fx" && printf '' | env PATH="$shimdir:$PATH" "$AP" 7 again 2>&1 ); rc=$?
+  assert_eq "$rc" "1" "ap closed+EOF -> exit 1"
+  assert_contains "$out" "ap: aborted" "ap closed+EOF -> abort text names ap"
+  assert_not_contains "$(cat "$shimdir/s.log")" "7-again" "ap closed+EOF -> s never reached"
+  assert_contains "$out" "ap: bead t-7 exists but is closed" "ap closed+EOF -> prompt names ap"
+  assert_eq "$(bead_status "$fx")" "closed" "ap closed+EOF -> bead left closed"
+  rm -rf "$shimdir" "$fx" "$linkdir"
 fi
 
 # ─── Summary ────────────────────────────────

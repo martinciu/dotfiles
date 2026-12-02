@@ -1,8 +1,9 @@
 #!/opt/homebrew/bin/bash
 # eval-slug.sh — measure how well a local `slm` model turns GitHub issues into
-# branch slugs (the job `bin/i` does). NOT a pass/fail gate: slm output is
-# non-deterministic and model-dependent, so this prints scores you read, and
-# always exits 0 (SKIP when LM Studio is unreachable).
+# branch slugs (the job `i` / `ap` do, via `bin/_issue-session`). NOT a
+# pass/fail gate: slm output is non-deterministic and model-dependent, so
+# this prints scores you read, and always exits 0 (SKIP when LM Studio is
+# unreachable).
 #
 #   scripts/eval-slug.sh              # 30-case curated quick set, current model
 #   scripts/eval-slug.sh --full       # all 188 cases
@@ -13,7 +14,7 @@
 # Ground truth: `scripts/eval-slug-fixtures.jsonl` — real merged ccpulse +
 # dotfiles PRs from BEFORE slm existed, so each `<issue>-<slug>` branch is a
 # human-authored gold slug paired with its issue's title+body. The runner
-# routes title+description through the SAME pipeline `bin/i` uses (the shared
+# routes title+description through the SAME pipeline `i` / `ap` use (the shared
 # `bin/_slug-from-issue` helper) and scores the result three ways:
 #   • keyword overlap  — token Jaccard vs gold (robust to word order and to
 #     gold-label typos like `uniqe-constraint`); the headline metric.
@@ -57,7 +58,7 @@ if ! curl -sf -o /dev/null --max-time 2 "$SLM_URL_DEFAULT/models" 2>/dev/null; t
   exit 0
 fi
 
-# The real pipeline: defines SLUG_SYS + slug_from_issue (shared with bin/i).
+# The real pipeline: defines SLUG_SYS + slug_from_issue (shared with bin/_issue-session).
 # shellcheck source=../bin/_slug-from-issue
 source "$HELPER"
 
