@@ -1,5 +1,5 @@
 #!/opt/homebrew/bin/bash
-# Smoke tests for bin/i — the closed-bead guard in particular.
+# Smoke tests for bin/i, bin/ap and their shared bin/_issue-session — the closed-bead guard in particular.
 # Invoked from scripts/test-helpers.sh; can also be run standalone.
 #
 # Harness: real `bd` against a scratch .beads per fixture; gh / sesh / s are
@@ -52,8 +52,8 @@ assert_not_contains() {
 }
 
 echo
-echo "bin/i"
-echo "─────"
+echo "bin/i + bin/ap"
+echo "──────────────"
 
 if [ ! -x "$I" ]; then
   echo "  SKIP — $I not present yet"
@@ -69,7 +69,7 @@ else
     fx=$(mktemp -d)
     ( cd "$fx" && git init -q . && bd init --stealth --prefix t- >/dev/null 2>&1 )
     # Physical path (resolves macOS /var -> /private/var) to match what
-    # bin/i computes via git rev-parse --path-format=absolute + pwd -P.
+    # bin/_issue-session computes via git rev-parse --path-format=absolute + pwd -P.
     cd "$fx" && pwd -P
   }
 
