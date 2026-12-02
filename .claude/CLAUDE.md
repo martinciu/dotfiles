@@ -158,6 +158,24 @@ How to apply:
   should be tracked" ask. Match the project's existing issue style (one
   emoji in title, structured body with emoji-prefixed headings/bullets)
   and reference parent issues with `Parent: #N`.
+- Classify every follow-up issue (a deferred review finding, or an
+  out-of-scope concern found mid-PR) as one of:
+  - **`quick-fix`** — no brainstorm needed: the whole issue can be done
+    inline as one PR, with no open design decision. The body carries the
+    fix sketch: `file:line`, Observed, Expected. Label it `quick-fix`.
+  - **needs brainstorm** — an open design question or unclear intent;
+    the body names the question. Never label it `quick-fix`.
+
+  If the repo has no `quick-fix` label, create it first; never modify an
+  existing one:
+
+  ```sh
+  gh label create quick-fix --description "No brainstorm needed — the whole issue can be done inline as one PR"
+  ```
+
+  Why: `/mc:autopilot` skips the brainstorm only for issues carrying
+  that label, so a missing label always costs a conversation and a wrong
+  one skips a needed one.
 - Use `bd create` only when the work is explicitly part of an `/mc:*`
   flow — a brainstorm spawning child tasks, an execute step needing a
   sub-issue, a fix queued for `mc:fix` to pick up.
