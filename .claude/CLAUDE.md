@@ -55,13 +55,12 @@ and never `rm -rf` a worktree directory by hand.
 Why: worktrunk's lifecycle hooks (`pre-start`, `post-start`,
 `pre-remove`, `post-remove`, etc.) only fire through `wt`. This
 setup relies on them — `[post-start] copy = "wt step copy-ignored"`
-carries gitignored content (`.superpowers/`, `.autonomo/`,
+carries gitignored content (`.superpowers/`,
 `.claude/settings.local.json`, etc.) into new worktrees, and
 `[pre-remove] save-shared` runs `wt step copy-ignored` in reverse
-to flow gitignored content (specs, plans, autonomo logs,
-`autonomo-workspace/`, anything else gitignored) back to the
-primary worktree before deletion. Bypassing `wt` silently skips
-both, which usually means lost specs/plans/logs.
+to flow gitignored content (specs, plans, anything else gitignored)
+back to the primary worktree before deletion. Bypassing `wt`
+silently skips both, which usually means lost specs/plans/logs.
 
 How to apply: when a task says "spawn a worktree for X", "switch
 to the foo worktree", or "remove/cleanup the worktree", reach for
@@ -140,12 +139,6 @@ How to apply:
   gitignored — these are never committed.
 - Never write to `docs/superpowers/`. Superpowers skills default to that
   path, but it is wrong here.
-- `/autonomo` run logs and bail reports go in `.autonomo/` (e.g.
-  `.autonomo/<slug>-<RUN_TIMESTAMP>.log` and
-  `.autonomo/<slug>-<RUN_TIMESTAMP>.md`). `.autonomo/` is gitignored —
-  these are never committed. The skill's SKILL.md hardcodes
-  `tmp/autonomo/` in its examples; override that path to `.autonomo/`
-  when running the skill.
 - Worktree directory: `.claude/worktrees/` (project-local; gitignored).
 
 ## Issue tracking — GitHub, not beads

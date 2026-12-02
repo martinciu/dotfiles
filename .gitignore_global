@@ -9,6 +9,7 @@
 # Planning artefacts and tooling state
 # (per ~/.claude/CLAUDE.md — never committed in any repo)
 .superpowers/
+# Retired autonomo plugin (martinciu/gruppo#99): old run logs still sit in some repos
 .autonomo/
 .scratch
 .secrets
