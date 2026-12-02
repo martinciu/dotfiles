@@ -170,7 +170,10 @@ SHIM
   # ─── shared helper (#425) ───────────────────────────────────────────
   out=$("$I" 2>&1); rc=$?
   assert_eq "$rc" "1" "no-arg i -> exit 1"
-  assert_contains "$out" "usage: i <issue-number> [slug]" "no-arg i -> usage names i"
+  assert_eq "$out" "usage: i <issue-number> [slug]" "no-arg i -> clean usage line"
+  out=$("$I" "" 2>&1); rc=$?
+  assert_eq "$rc" "1" "empty-arg i -> exit 1"
+  assert_eq "$out" "usage: i <issue-number> [slug]" "empty-arg i -> clean usage line"
 
   fx=$(make_fixture); shimdir=$(mktemp -d); write_shims "$shimdir" "$fx"
   out=$( cd "$fx" && env PATH="$shimdir:$PATH" S_CLAUDE_CMD='claude "/bogus"' "$I" 7 envslug 2>&1 ); rc=$?
@@ -187,11 +190,12 @@ SHIM
   assert_contains "$out" "gh issue view #7 failed" "gh failure -> guard message"
   assert_not_contains "$(cat "$shimdir/s.log" 2>/dev/null)" "7-ghfail" "gh failure -> s never called"
   rm -rf "$shimdir" "$fx"
-  nogit=$(mktemp -d)
-  out=$( cd "$nogit" && "$I" 7 x 2>&1 ); rc=$?
+  nogit=$(mktemp -d); shimdir=$(mktemp -d); write_shims "$shimdir" "$nogit"
+  out=$( cd "$nogit" && env PATH="$shimdir:$PATH" GIT_CEILING_DIRECTORIES="$(dirname "$nogit")" "$I" 7 x 2>&1 ); rc=$?
   assert_eq "$rc" "1" "outside a git repo -> exit 1"
   assert_contains "$out" "not in a git repo" "outside a git repo -> guard message"
-  rm -rf "$nogit"
+  assert_eq "$(cat "$shimdir/s.log" 2>/dev/null)" "" "outside a git repo -> s never called"
+  rm -rf "$shimdir" "$nogit"
 
   HELPER="$REPO/bin/_issue-session"
   out=$(bash "$HELPER" 2>&1); rc=$?
@@ -202,7 +206,10 @@ SHIM
   AP="$REPO/bin/ap"
   out=$("$AP" 2>&1); rc=$?
   assert_eq "$rc" "1" "no-arg ap -> exit 1"
-  assert_contains "$out" "usage: ap <issue-number> [slug]" "no-arg ap -> usage names ap"
+  assert_eq "$out" "usage: ap <issue-number> [slug]" "no-arg ap -> clean usage line"
+  out=$("$AP" "" 2>&1); rc=$?
+  assert_eq "$rc" "1" "empty-arg ap -> exit 1"
+  assert_eq "$out" "usage: ap <issue-number> [slug]" "empty-arg ap -> clean usage line"
   out=$("$AP" notanumber 2>&1); rc=$?
   assert_contains "$out" "ap: issue must be a number" "non-numeric ap -> ap: prefix"
 
@@ -230,8 +237,11 @@ SHIM
   assert_eq "$(cat "$shimdir/helper.log" 2>/dev/null)" "" "ap via symlink -> never loads a PATH helper"
 
   ( cd "$fx" && bd close t-7 >/dev/null 2>&1 )
+  : >"$shimdir/s.log"
   out=$( cd "$fx" && printf '' | env PATH="$shimdir:$PATH" "$AP" 7 again 2>&1 ); rc=$?
   assert_eq "$rc" "1" "ap closed+EOF -> exit 1"
+  assert_contains "$out" "ap: aborted" "ap closed+EOF -> abort text names ap"
+  assert_not_contains "$(cat "$shimdir/s.log")" "7-again" "ap closed+EOF -> s never reached"
   assert_contains "$out" "ap: bead t-7 exists but is closed" "ap closed+EOF -> prompt names ap"
   assert_eq "$(bead_status "$fx")" "closed" "ap closed+EOF -> bead left closed"
   rm -rf "$shimdir" "$fx" "$linkdir"
