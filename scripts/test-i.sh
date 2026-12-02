@@ -10,6 +10,8 @@ set -u
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 I="$REPO/bin/i"
+AP="$REPO/bin/ap"
+HELPER="$REPO/bin/_issue-session"
 
 pass=0
 fail=0
@@ -56,7 +58,11 @@ echo "bin/i + bin/ap"
 echo "──────────────"
 
 if [ ! -x "$I" ]; then
-  echo "  SKIP — $I not present yet"
+  echo "  SKIP — $I missing or not executable"
+elif [ ! -x "$AP" ]; then
+  echo "  SKIP — $AP missing or not executable"
+elif [ ! -f "$HELPER" ]; then
+  echo "  SKIP — $HELPER missing"
 elif ! command -v bd >/dev/null 2>&1; then
   echo "  SKIP — bd not installed"
 else
@@ -197,13 +203,11 @@ SHIM
   assert_eq "$(cat "$shimdir/s.log" 2>/dev/null)" "" "outside a git repo -> s never called"
   rm -rf "$shimdir" "$nogit"
 
-  HELPER="$REPO/bin/_issue-session"
   out=$(bash "$HELPER" 2>&1); rc=$?
   assert_eq "$rc" "0" "_issue-session run directly -> exit 0"
   assert_eq "$out" "" "_issue-session run directly -> no output (defines only)"
 
   # ─── bin/ap (#425) ──────────────────────────────────────────────────
-  AP="$REPO/bin/ap"
   out=$("$AP" 2>&1); rc=$?
   assert_eq "$rc" "1" "no-arg ap -> exit 1"
   assert_eq "$out" "usage: ap <issue-number> [slug]" "no-arg ap -> clean usage line"
