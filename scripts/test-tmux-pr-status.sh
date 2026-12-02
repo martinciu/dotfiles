@@ -132,8 +132,11 @@ echo
 echo "tmux-pr-detect"
 echo "──────────────"
 
+# Tracked file: missing = FAIL; only a missing tool SKIPs (#431).
 if [ ! -x "$DETECT" ]; then
-  echo "  SKIP — $DETECT not present yet"
+  fail=$((fail+1))
+  fail_msgs+=("FAIL  $DETECT missing or not executable")
+  echo "  FAIL  $DETECT missing or not executable"
 else
   # Test 1: non-git dir → empty output, gh never invoked.
   setup_sandbox "" open
@@ -205,8 +208,11 @@ echo
 echo "tmux-status-right"
 echo "─────────────────"
 
+# Tracked file: missing = FAIL; only a missing tool SKIPs (#431).
 if [ ! -x "$ORCHESTRATOR" ]; then
-  echo "  SKIP — $ORCHESTRATOR not present yet"
+  fail=$((fail+1))
+  fail_msgs+=("FAIL  $ORCHESTRATOR missing or not executable")
+  echo "  FAIL  $ORCHESTRATOR missing or not executable"
 else
   # Test 6: no PR → output omits tri_r (flush-right git chip).
   setup_sandbox "" none
