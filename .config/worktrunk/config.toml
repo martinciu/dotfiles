@@ -248,7 +248,7 @@ worktree-path = "{{ repo_path }}/.claude/worktrees/{{ branch | sanitize }}"
 # See `wt hook` (https://worktrunk.dev/hook/) for hook types, execution order, template variables, and examples. User hooks apply to all projects; project hooks (https://worktrunk.dev/config/#project-configuration) apply only to that repository.
 
 # Copy gitignored content from the primary worktree into each new
-# worktree at start. Picks up `.superpowers/`, `.autonomo/`, and any
+# worktree at start. Picks up `.superpowers/` and any
 # other gitignored paths automatically — no per-path hooks needed.
 #
 # `mise trust` is chained onto this *same* hook (not a second post-start
@@ -273,8 +273,8 @@ worktree-path = "{{ repo_path }}/.claude/worktrees/{{ branch | sanitize }}"
 copy = "wt step copy-ignored; mise trust --all 2>/dev/null || true"
 
 # Before wt remove deletes a worktree, save any new gitignored
-# content (planning artefacts under .superpowers/, autonomo logs
-# under .autonomo/, and any other gitignored top-level dirs the
+# content (planning artefacts under .superpowers/ and any other
+# gitignored top-level dirs the
 # worktree picked up during its lifetime) back to the primary
 # worktree. Mirrors the [post-start] hook above: same `wt step
 # copy-ignored`, same default-skip-existing semantics — files
