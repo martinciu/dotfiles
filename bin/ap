@@ -1,0 +1,13 @@
+#!/opt/homebrew/bin/bash
+# ap — issue-driven worktree session seeded with /mc:autopilot (an `s` wrapper).
+#
+#   ap <issue> [slug]
+#
+# Same flow as `i` (bead create/adopt, branch label, `s` worktree + tmux), but
+# the session starts `/mc:autopilot` instead of `/mc:brainstorm`. All logic
+# lives in the sibling `_issue-session`. Resolve our real path first — we run
+# through the ~/.local/bin/ap symlink — and never call `i` via PATH (it points
+# at the primary checkout, so a worktree `ap` would run stale code).
+set -euo pipefail
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/_issue-session"
+issue_session ap /mc:autopilot "$@"

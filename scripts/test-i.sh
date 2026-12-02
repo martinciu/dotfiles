@@ -197,6 +197,38 @@ SHIM
   out=$(bash "$HELPER" 2>&1); rc=$?
   assert_eq "$rc" "0" "_issue-session run directly -> exit 0"
   assert_eq "$out" "" "_issue-session run directly -> no output (defines only)"
+
+  # ─── bin/ap (#425) ──────────────────────────────────────────────────
+  AP="$REPO/bin/ap"
+  out=$("$AP" 2>&1); rc=$?
+  assert_eq "$rc" "1" "no-arg ap -> exit 1"
+  assert_contains "$out" "usage: ap <issue-number> [slug]" "no-arg ap -> usage names ap"
+  out=$("$AP" notanumber 2>&1); rc=$?
+  assert_contains "$out" "ap: issue must be a number" "non-numeric ap -> ap: prefix"
+
+  fx=$(make_fixture); shimdir=$(mktemp -d); write_shims "$shimdir" "$fx"
+  out=$( cd "$fx" && env PATH="$shimdir:$PATH" "$AP" 7 apslug 2>&1 ); rc=$?
+  assert_eq "$rc" "0" "ap fresh issue -> exit 0"
+  assert_eq "$(bead_status "$fx")" "open" "ap fresh issue -> bead t-7 created open"
+  assert_contains "$(bead_json "$fx")" "branch:7-apslug" "ap fresh issue -> branch label added"
+  assert_contains "$(cat "$shimdir/s.log")" "fixproject 7-apslug" "ap fresh issue -> s called with project + branch"
+  assert_contains "$(cat "$shimdir/s.log")" 'S_CLAUDE_CMD=claude "/mc:autopilot"' "ap fresh issue -> s seeded with /mc:autopilot"
+  assert_not_contains "$(cat "$shimdir/s.log")" "/mc:brainstorm" "ap fresh issue -> not seeded with /mc:brainstorm"
+
+  # Via a symlink elsewhere (like ~/.local/bin/ap), with a poisoned `i` on PATH.
+  linkdir=$(mktemp -d); ln -s "$AP" "$linkdir/ap"
+  printf '#!/opt/homebrew/bin/bash\necho PATH-i-called >>"%s/i.log"\n' "$shimdir" >"$shimdir/i"; chmod +x "$shimdir/i"
+  out=$( cd "$fx" && env PATH="$shimdir:$PATH" "$linkdir/ap" 7 viasym 2>&1 ); rc=$?
+  assert_eq "$rc" "0" "ap via symlink -> exit 0"
+  assert_contains "$(cat "$shimdir/s.log")" "fixproject 7-viasym" "ap via symlink -> s called"
+  assert_eq "$(cat "$shimdir/i.log" 2>/dev/null)" "" "ap via symlink -> never runs PATH i"
+
+  ( cd "$fx" && bd close t-7 >/dev/null 2>&1 )
+  out=$( cd "$fx" && printf '' | env PATH="$shimdir:$PATH" "$AP" 7 again 2>&1 ); rc=$?
+  assert_eq "$rc" "1" "ap closed+EOF -> exit 1"
+  assert_contains "$out" "ap: bead t-7 exists but is closed" "ap closed+EOF -> prompt names ap"
+  assert_eq "$(bead_status "$fx")" "closed" "ap closed+EOF -> bead left closed"
+  rm -rf "$shimdir" "$fx" "$linkdir"
 fi
 
 # ─── Summary ────────────────────────────────
