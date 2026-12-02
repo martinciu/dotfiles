@@ -1,5 +1,5 @@
 .opencode
-.claude/settings.local.json
+**/.claude/settings.local.json
 .claude/todos.json
 .claude/worktrees/
 .claude/logs/
