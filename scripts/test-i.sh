@@ -57,12 +57,19 @@ echo
 echo "bin/i + bin/ap"
 echo "──────────────"
 
+# Tracked file: missing = FAIL; only a missing tool SKIPs (#431).
 if [ ! -x "$I" ]; then
-  echo "  SKIP — $I missing or not executable"
+  fail=$((fail+1))
+  fail_msgs+=("FAIL  $I missing or not executable")
+  echo "  FAIL  $I missing or not executable"
 elif [ ! -x "$AP" ]; then
-  echo "  SKIP — $AP missing or not executable"
+  fail=$((fail+1))
+  fail_msgs+=("FAIL  $AP missing or not executable")
+  echo "  FAIL  $AP missing or not executable"
 elif [ ! -f "$HELPER" ]; then
-  echo "  SKIP — $HELPER missing"
+  fail=$((fail+1))
+  fail_msgs+=("FAIL  $HELPER missing")
+  echo "  FAIL  $HELPER missing"
 elif ! command -v bd >/dev/null 2>&1; then
   echo "  SKIP — bd not installed"
 else
