@@ -11,9 +11,10 @@ if ! command -v fish >/dev/null 2>&1; then
   exit 0
 fi
 
+# Tracked file: missing = FAIL; only a missing tool SKIPs (#431).
 if [ ! -d "$FISH_DIR" ]; then
-  echo "⏭️  $FISH_DIR not present yet — skipping"
-  exit 0
+  echo "❌ $FISH_DIR missing"
+  exit 1
 fi
 
 # 1. Parse-check every tracked .fish file (no execution).

@@ -56,8 +56,11 @@ echo
 echo "tmux-git-status"
 echo "───────────────"
 
+# Tracked file: missing = FAIL; only a missing tool SKIPs (#431).
 if [ ! -x "$GIT_STATUS" ]; then
-  echo "  SKIP — $GIT_STATUS not present yet"
+  fail=$((fail+1))
+  fail_msgs+=("FAIL  $GIT_STATUS missing or not executable")
+  echo "  FAIL  $GIT_STATUS missing or not executable"
 else
   fixture=$(mktemp -d)
   (

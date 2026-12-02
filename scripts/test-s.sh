@@ -59,8 +59,11 @@ echo
 echo "bin/s"
 echo "─────"
 
+# Tracked file: missing = FAIL; only a missing tool SKIPs (#431).
 if [ ! -x "$S" ]; then
-  echo "  SKIP — $S not present yet"
+  fail=$((fail+1))
+  fail_msgs+=("FAIL  $S missing or not executable")
+  echo "  FAIL  $S missing or not executable"
 else
   # too many args -> usage
   out=$(env -u TMUX "$S" a b c 2>&1); rc=$?
