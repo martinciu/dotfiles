@@ -417,7 +417,7 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   gets a `Channel Error` from LM Studio; new shells self-heal. 9B model:
   quick/local, not authoritative. **Out of sandbox scope** (LM Studio is a Mac
   server; in-container `localhost` isn't the host). Smoke:
-  `scripts/test-slm.sh`. **Slug-quality eval** for the `i` branch-slug job:
+  `scripts/test-slm.sh`. **Slug-quality eval** for the `i`/`ap` branch-slug job:
   `scripts/eval-slug.sh` (`--full`/`-n`/`-m`; `SLM_MODEL=… ` to rank a
   candidate) scores slm output against `scripts/eval-slug-fixtures.jsonl` —
   188 real pre-slm merged ccpulse+dotfiles PRs whose `<issue>-<slug>` branch
