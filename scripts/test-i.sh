@@ -218,10 +218,16 @@ SHIM
   # Via a symlink elsewhere (like ~/.local/bin/ap), with a poisoned `i` on PATH.
   linkdir=$(mktemp -d); ln -s "$AP" "$linkdir/ap"
   printf '#!/opt/homebrew/bin/bash\necho PATH-i-called >>"%s/i.log"\n' "$shimdir" >"$shimdir/i"; chmod +x "$shimdir/i"
+  # Poisoned helpers too: bash `source <bare-name>` searches PATH, and after
+  # bootstrap ~/.local/bin holds the primary checkout's copies of both.
+  for h in _issue-session _slug-from-issue; do
+    printf '#!/opt/homebrew/bin/bash\necho PATH-%s-loaded >>"%s/helper.log"\n' "$h" "$shimdir" >"$shimdir/$h"; chmod +x "$shimdir/$h"
+  done
   out=$( cd "$fx" && env PATH="$shimdir:$PATH" "$linkdir/ap" 7 viasym 2>&1 ); rc=$?
   assert_eq "$rc" "0" "ap via symlink -> exit 0"
   assert_contains "$(cat "$shimdir/s.log")" "fixproject 7-viasym" "ap via symlink -> s called"
   assert_eq "$(cat "$shimdir/i.log" 2>/dev/null)" "" "ap via symlink -> never runs PATH i"
+  assert_eq "$(cat "$shimdir/helper.log" 2>/dev/null)" "" "ap via symlink -> never loads a PATH helper"
 
   ( cd "$fx" && bd close t-7 >/dev/null 2>&1 )
   out=$( cd "$fx" && printf '' | env PATH="$shimdir:$PATH" "$AP" 7 again 2>&1 ); rc=$?
