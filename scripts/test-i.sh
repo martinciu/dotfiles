@@ -166,6 +166,37 @@ SHIM
   assert_eq "$(bead_status "$fx")" "closed" "closed+EOF -> bead left closed"
   assert_not_contains "$(cat "$shimdir/s.log")" "7-fresh" "abort paths never reach s"
   rm -rf "$shimdir" "$fx"
+
+  # ─── shared helper (#425) ───────────────────────────────────────────
+  out=$("$I" 2>&1); rc=$?
+  assert_eq "$rc" "1" "no-arg i -> exit 1"
+  assert_contains "$out" "usage: i <issue-number> [slug]" "no-arg i -> usage names i"
+
+  fx=$(make_fixture); shimdir=$(mktemp -d); write_shims "$shimdir" "$fx"
+  out=$( cd "$fx" && env PATH="$shimdir:$PATH" S_CLAUDE_CMD='claude "/bogus"' "$I" 7 envslug 2>&1 ); rc=$?
+  assert_eq "$rc" "0" "inherited S_CLAUDE_CMD -> exit 0"
+  assert_contains "$(cat "$shimdir/s.log")" 'S_CLAUDE_CMD=claude "/mc:brainstorm"' "inherited S_CLAUDE_CMD -> i still seeds /mc:brainstorm"
+  assert_not_contains "$(cat "$shimdir/s.log")" "/bogus" "inherited S_CLAUDE_CMD -> ignored"
+  rm -rf "$shimdir" "$fx"
+
+  # Error guards must survive the move (`local x=$(cmd) || …` would mask them).
+  fx=$(make_fixture); shimdir=$(mktemp -d); write_shims "$shimdir" "$fx"
+  printf '#!/opt/homebrew/bin/bash\nexit 1\n' >"$shimdir/gh"
+  out=$( cd "$fx" && env PATH="$shimdir:$PATH" "$I" 7 ghfail 2>&1 ); rc=$?
+  assert_eq "$rc" "1" "gh failure -> exit 1"
+  assert_contains "$out" "gh issue view #7 failed" "gh failure -> guard message"
+  assert_not_contains "$(cat "$shimdir/s.log" 2>/dev/null)" "7-ghfail" "gh failure -> s never called"
+  rm -rf "$shimdir" "$fx"
+  nogit=$(mktemp -d)
+  out=$( cd "$nogit" && "$I" 7 x 2>&1 ); rc=$?
+  assert_eq "$rc" "1" "outside a git repo -> exit 1"
+  assert_contains "$out" "not in a git repo" "outside a git repo -> guard message"
+  rm -rf "$nogit"
+
+  HELPER="$REPO/bin/_issue-session"
+  out=$(bash "$HELPER" 2>&1); rc=$?
+  assert_eq "$rc" "0" "_issue-session run directly -> exit 0"
+  assert_eq "$out" "" "_issue-session run directly -> no output (defines only)"
 fi
 
 # ─── Summary ────────────────────────────────

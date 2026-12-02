@@ -424,7 +424,8 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   is a human-authored gold slug (30 curated `quick:true`); keyword-overlap
   headline + exact + ≤3-word sanity; LM Studio-gated SKIP, never a CI gate.
   The slug pipeline is **shared** in `bin/_slug-from-issue` (sourced by both
-  `bin/i` and the eval, so what ships is what's measured).
+  `bin/_issue-session` — `i`/`ap` — and the eval, so what ships is what's
+  measured).
 - **`hyperfine`** for benchmarks (warmups / A-B), additive to `time`. Raw.
 - **`duf`/`dust`/`dua` are modern `df`/`du`/`du`-aggregate companions** (raw, no
   alias; `du`/`df` stay for scripts). `dua i` opens a TUI deleter.
