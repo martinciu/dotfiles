@@ -6,15 +6,15 @@ set -euo pipefail
 DOTFILES="$(cd "$(dirname "$0")/.." && pwd)"
 FISH_DIR="$DOTFILES/.config/fish"
 
-if ! command -v fish >/dev/null 2>&1; then
-  echo "⏭️  fish not installed — skipping (brew install fish)"
-  exit 0
-fi
-
 # Tracked file: missing = FAIL; only a missing tool SKIPs (#431).
 if [ ! -d "$FISH_DIR" ]; then
   echo "❌ $FISH_DIR missing"
   exit 1
+fi
+
+if ! command -v fish >/dev/null 2>&1; then
+  echo "⏭️  fish not installed — skipping (brew install fish)"
+  exit 0
 fi
 
 # 1. Parse-check every tracked .fish file (no execution).
