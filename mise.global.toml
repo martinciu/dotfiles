@@ -6,6 +6,11 @@ ruby = "3.4.8"
 "npm:@mermaid-js/mermaid-cli" = { version = "latest", npm_args = "--ignore-scripts=false" }
 "npm:ccstatusline" = "latest"
 go = "1.25.10"
+# gopls (Go language server, used by Claude Code's gopls-lsp plugin) through the
+# go backend: its own install dir, so it survives a repo pinning a newer Go. A
+# `go install`ed gopls lives under one go@<ver> and the mise shim stops finding
+# it as soon as a repo's .mise.toml activates a different Go.
+"go:golang.org/x/tools/gopls" = "latest"
 "npm:pnpm" = "latest"
 # basalt (Obsidian vault TUI): the repo also tags basalt-core releases — tag_regex
 # pins version resolution and asset-matching to the TUI crate. No brew formula;
