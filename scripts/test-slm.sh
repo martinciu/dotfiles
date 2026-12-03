@@ -7,17 +7,18 @@ set -uo pipefail
 DOTFILES="$(cd "$(dirname "$0")/.." && pwd)"
 SLM_FN="$DOTFILES/.config/fish/functions/slm.fish"
 
+# Tracked file: missing = FAIL; only a missing tool SKIPs (#431).
+if [ ! -f "$SLM_FN" ]; then
+  echo "❌ $SLM_FN not present"
+  exit 1
+fi
+
 for tool in fish jq curl; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "⏭️  $tool not installed — skipping slm smoke"
     exit 0
   fi
 done
-
-if [ ! -f "$SLM_FN" ]; then
-  echo "❌ $SLM_FN not present"
-  exit 1
-fi
 
 pass=0
 fail=0
