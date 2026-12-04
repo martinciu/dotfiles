@@ -1,0 +1,304 @@
+#!/opt/homebrew/bin/bash
+# _quickfix-factory — shared library of the quickfix-factory daemon.
+#
+# SOURCED, not executed (mode 644; it is linked onto PATH like every bin/*
+# entry, harmlessly). The CLI `quickfix-factory` and
+# scripts/test-quickfix-factory.sh source the same file, so what ships is what
+# is tested. Running this file directly only defines things.
+#
+# The daemon takes one open, owner-authored `quick-fix` GitHub issue per pass
+# and runs it headless. This library holds its decisions; the CLI is glue.
+#
+#   qff_log <msg>                  append a timestamped line to factory.log
+#   qff_classify <result_text>     the run's last `FACTORY:` line, parsed:
+#                                  merge-ready <PR> | needs-you <PR> <reason>
+#                                  | stopped <reason> | none
+#   qff_may_merge <repo_name>      rc 0 unless the repo is on QFF_NO_MERGE
+#   qff_project_for <checkout>     sesh project Name for a checkout Path
+#   qff_checkout_for <owner/repo>  the sesh checkout whose origin is that repo
+#   qff_foreign_commenter <owner/repo> <n>
+#                                  rc 0 + login of the first comment by anyone
+#                                  but the owner / a trusted bot; 1 none; 2 the
+#                                  comments could not be read
+#   qff_skip_reason <owner/repo> <n> <checkout> <issue_json>
+#                                  rc 0, silent: eligible; else rc 1 + reason
+#   qff_next_issue [--issue <owner/repo>#<n>]
+#                                  the oldest eligible issue, or nothing
+#
+# Conventions:
+#   • Every QFF_* knob has its default HERE (`: "${QFF_X:=default}"`), so the
+#     CLI and the tests share them; the environment overrides any of them.
+#     Sourcing creates nothing on disk.
+#   • The library never calls `set -e` / `exit` — it `return`s. Every function
+#     is correct under the caller's `set -euo pipefail` AND when called as
+#     `x=$(qff_fn …) || …` (errexit is off inside both), so each command whose
+#     failure matters is guarded explicitly.
+#   • The queue filter fails closed: an error in any check is a skip with a
+#     reason naming the check, never an eligible issue.
+#   • Sibling scripts are reached through QFF_BIN_DIR, never through PATH (the
+#     PATH copies point at the primary checkout).
+# Requires: bash 5, gh, git, jq, sesh, bd.
+
+: "${QFF_OWNER:=martinciu}"
+: "${QFF_NO_MERGE:=gruppo dotfiles}"
+: "${QFF_DAILY_CAP:=5}"
+: "${QFF_TIMEOUT:=5400}"
+: "${QFF_STATE_DIR:=$HOME/.config/quickfix-factory}"
+: "${QFF_LOG_DIR:=$HOME/Library/Logs/quickfix-factory}"
+: "${QFF_TRUSTED_COMMENTERS:=claude[bot]}"
+: "${QFF_BIN_DIR:=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")}"
+
+# Append "<date> <time> <msg>" to $QFF_LOG_DIR/factory.log. A diagnostic must
+# never break the caller: an unwritable log dir is silently ignored.
+qff_log() {
+  mkdir -p "$QFF_LOG_DIR" 2>/dev/null || return 0
+  printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$QFF_LOG_DIR/factory.log" 2>/dev/null || true
+  return 0
+}
+
+# The headless run's verdict, from the LAST line of <result_text> that starts
+# with "FACTORY: ". Exactly three shapes are accepted (— is U+2014):
+#   FACTORY: merge-ready PR #<N>
+#   FACTORY: needs-you PR #<N> — <reason>
+#   FACTORY: stopped — <step>: <reason>
+# Anything else on that last line (even if an earlier line was valid), or no
+# such line at all, is `none`. A merge hangs on `merge-ready`, so it is only
+# ever the exact line; trailing whitespace / CR is the single tolerance.
+qff_classify() {
+  local text="${1-}" line last="" n reason
+  local re_ready='^FACTORY: merge-ready PR #([0-9]+)$'
+  local re_needs='^FACTORY: needs-you PR #([0-9]+) — (.+)$'
+  local re_stopped='^FACTORY: stopped — (.+)$'
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $line == 'FACTORY: '* ]]; then last=$line; fi
+  done <<<"$text"
+  if [[ -z $last ]]; then echo none; return 0; fi
+  last=${last%"${last##*[![:space:]]}"}   # trailing whitespace / CR
+  if [[ $last =~ $re_ready ]]; then
+    echo "merge-ready ${BASH_REMATCH[1]}"
+  elif [[ $last =~ $re_needs ]]; then
+    n=${BASH_REMATCH[1]} reason=${BASH_REMATCH[2]}
+    echo "needs-you $n $reason"
+  elif [[ $last =~ $re_stopped ]]; then
+    reason=${BASH_REMATCH[1]}
+    echo "stopped $reason"
+  else
+    echo none
+  fi
+  return 0
+}
+
+# rc 1 when <repo_name> is a word of $QFF_NO_MERGE (repos the factory may
+# open PRs for but never merge), else 0. An "owner/repo" argument is reduced
+# to its repo name, so a caller's slip fails safe rather than open.
+qff_may_merge() {
+  local repo="${1-}" w
+  local -a words
+  repo=${repo##*/}
+  read -ra words <<<"$QFF_NO_MERGE" || true
+  for w in "${words[@]}"; do
+    if [[ $w == "$repo" ]]; then return 1; fi
+  done
+  return 0
+}
+
+# The sesh project Name whose Path equals <checkout> — what `s` resolves.
+# Empty + rc 1 when there is none (or sesh fails).
+qff_project_for() {
+  local dir="${1-}" json name
+  if [[ -z $dir ]]; then return 1; fi
+  json=$(sesh list -c -j 2>/dev/null) || return 1
+  name=$(printf '%s' "$json" | jq -r --arg p "$dir" \
+    '[.[] | select(.Path == $p) | .Name][0] // empty' 2>/dev/null) || return 1
+  if [[ -z $name ]]; then return 1; fi
+  printf '%s\n' "$name"
+}
+
+# The sesh entry's Path whose `origin` is <owner/repo> on GitHub — ssh or
+# https, with or without .git, case-insensitive. The match is anchored on the
+# whole repo name (martinciu/ccpulse never matches martinciu/ccpulse-x) and
+# literal ('.' is not a wildcard). Entries that aren't git repos are ignored.
+# Empty + rc 1 when there is none.
+qff_checkout_for() {
+  local slug="${1-}" json listed path url
+  local -a paths
+  if [[ -z $slug ]]; then return 1; fi
+  slug=${slug,,}
+  json=$(sesh list -c -j 2>/dev/null) || return 1
+  listed=$(printf '%s' "$json" | jq -r '.[] | .Path // empty' 2>/dev/null) || return 1
+  mapfile -t paths <<<"$listed"
+  for path in "${paths[@]}"; do
+    if [[ -z $path ]]; then continue; fi
+    url=$(git -C "$path" remote get-url origin 2>/dev/null) || continue
+    url=${url,,}
+    url=${url%/}
+    url=${url%.git}
+    if [[ $url == *"github.com:$slug" || $url == *"github.com/$slug" ]]; then
+      printf '%s\n' "$path"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# rc 0 when <login> may comment on a factory issue: the owner or one of the
+# words in $QFF_TRUSTED_COMMENTERS (literal compare, no globbing).
+_qff_trusted_login() {
+  local login="${1-}" t
+  local -a trusted
+  if [[ $login == "$QFF_OWNER" ]]; then return 0; fi
+  read -ra trusted <<<"$QFF_TRUSTED_COMMENTERS" || true
+  for t in "${trusted[@]}"; do
+    if [[ $login == "$t" ]]; then return 0; fi
+  done
+  return 1
+}
+
+# The first comment on <owner/repo>#<n> by anyone but the owner / a trusted
+# commenter. rc 0 + its login on stdout; rc 1 + nothing when every comment is
+# trusted; rc 2 when the comments could not be read (callers fail closed).
+qff_foreign_commenter() {
+  local repo="${1-}" n="${2-}" raw logins login
+  raw=$(gh api "repos/$repo/issues/$n/comments" --paginate 2>/dev/null) || return 2
+  logins=$(printf '%s' "$raw" | jq -r '.[] | (.user.login // "unknown")' 2>/dev/null) || return 2
+  while IFS= read -r login; do
+    if [[ -z $login ]]; then continue; fi
+    if ! _qff_trusted_login "$login"; then
+      printf '%s\n' "$login"
+      return 0
+    fi
+  done <<<"$logins"
+  return 1
+}
+
+# Why an issue must NOT be claimed, or nothing when it may be. rc 0 and
+# silent: eligible. rc 1 and one line on stdout: the first reason that applies,
+# checked cheapest-first in this order:
+#   author <login>            not written by the owner
+#   label <factory:x>         the factory already touched it
+#   no beads                  the checkout has no beads database
+#   comment by <login>        someone but the owner / a trusted bot commented
+#   local branch <b>          a local branch <n> / <n>-* — the owner is on it
+#   remote branch <b>         origin has refs/heads/<n>-* (e.g. the CI router)
+#   open PR #<m>              an open PR whose head is <n> / <n>-*
+# A failing check never means "eligible": it is a skip whose reason names the
+# check (issue unreadable, comments unavailable, local branch check failed,
+# remote check failed, PR check failed).
+qff_skip_reason() {
+  local repo="${1-}" n="${2-}" checkout="${3-}" json="${4-}"
+  local login label out b m crc
+  if [[ ! $n =~ ^[0-9]+$ ]]; then echo "bad issue number"; return 1; fi
+
+  if ! printf '%s' "$json" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    echo "issue unreadable"; return 1
+  fi
+  login=$(printf '%s' "$json" | jq -r '.author.login // ""' 2>/dev/null) \
+    || { echo "issue unreadable"; return 1; }
+  if [[ $login != "$QFF_OWNER" ]]; then echo "author ${login:-unknown}"; return 1; fi
+
+  label=$(printf '%s' "$json" | jq -r \
+    '[(.labels // [])[] | (.name // "") | select(startswith("factory:"))][0] // empty' 2>/dev/null) \
+    || { echo "issue unreadable"; return 1; }
+  if [[ -n $label ]]; then echo "label $label"; return 1; fi
+
+  if ! bd -C "$checkout" status >/dev/null 2>&1 </dev/null; then
+    echo "no beads"; return 1
+  fi
+
+  if login=$(qff_foreign_commenter "$repo" "$n"); then crc=0; else crc=$?; fi
+  case $crc in
+    0) echo "comment by $login"; return 1 ;;
+    1) ;;
+    *) echo "comments unavailable"; return 1 ;;
+  esac
+
+  out=$(git -C "$checkout" for-each-ref --format='%(refname:short)' \
+    "refs/heads/$n" "refs/heads/$n-*" 2>/dev/null) \
+    || { echo "local branch check failed"; return 1; }
+  b=${out%%$'\n'*}
+  if [[ -n $b ]]; then echo "local branch $b"; return 1; fi
+
+  # The FULL ref glob: a bare "<n>-*" also matches refs/heads/foo/<n>-z.
+  out=$(GIT_TERMINAL_PROMPT=0 git -C "$checkout" ls-remote --heads origin \
+    "refs/heads/$n-*" 2>/dev/null </dev/null) \
+    || { echo "remote check failed"; return 1; }
+  b=${out%%$'\n'*}
+  if [[ -n $b ]]; then
+    b=${b#*$'\t'}
+    echo "remote branch ${b#refs/heads/}"; return 1
+  fi
+
+  out=$(gh pr list -R "$repo" --state open --json number,headRefName --limit 200 2>/dev/null) \
+    || { echo "PR check failed"; return 1; }
+  m=$(printf '%s' "$out" | jq -r --arg n "$n" \
+    '[.[] | select((.headRefName // "") as $h | $h == $n or ($h | startswith($n + "-")))][0].number // empty' \
+    2>/dev/null) || { echo "PR check failed"; return 1; }
+  if [[ -n $m ]]; then echo "open PR #$m"; return 1; fi
+  return 0
+}
+
+# The oldest eligible issue, as one line "<owner/repo>\t<n>\t<checkout>"; rc 0
+# and nothing when none is eligible; rc 2 when the search / `issue view`
+# itself failed (or the arguments are wrong). Each skipped issue is logged:
+# "skip: <owner/repo>#<n> — <reason>", including "no checkout" (no sesh entry
+# for its repo). Stops at the first eligible issue.
+#
+#   --issue <owner/repo>#<n>   skip the search and its open-state / quick-fix
+#                              label filtering (the issue is read with
+#                              `gh issue view`), but still apply the skip
+#                              reasons above — for trying one named issue.
+qff_next_issue() {
+  local only="" raw sorted line repo n json checkout reason
+  local re_issue='^([^/#[:space:]]+/[^/#[:space:]]+)#([0-9]+)$'
+  local -a lines
+  while (($#)); do
+    case $1 in
+      --issue)
+        if (($# < 2)); then
+          echo "qff_next_issue: --issue needs <owner/repo>#<n>" >&2; return 2
+        fi
+        only=$2; shift 2 ;;
+      *)
+        echo "qff_next_issue: unknown argument: $1" >&2; return 2 ;;
+    esac
+  done
+
+  if [[ -n $only ]]; then
+    if [[ ! $only =~ $re_issue ]]; then
+      echo "qff_next_issue: --issue wants <owner/repo>#<n>, got: $only" >&2; return 2
+    fi
+    repo=${BASH_REMATCH[1]} n=${BASH_REMATCH[2]}
+    raw=$(gh issue view "$n" -R "$repo" --json number,author,labels,createdAt) \
+      || { qff_log "issue view failed: $repo#$n"; return 2; }
+    json=$(printf '%s' "$raw" | jq -c .) \
+      || { qff_log "issue view unreadable: $repo#$n"; return 2; }
+    lines=("$repo"$'\t'"$n"$'\t'"$json")
+  else
+    raw=$(gh search issues --owner "$QFF_OWNER" --label quick-fix --state open \
+      --json repository,number,author,labels,createdAt --limit 100) \
+      || { qff_log "search failed"; return 2; }
+    # One "<repo>\t<n>\t<compact issue json>" line per issue, oldest first.
+    # Compact JSON holds no raw tab or newline, so the line splits safely.
+    sorted=$(printf '%s' "$raw" | jq -r '
+      [.[] | select((.repository.nameWithOwner // "") != "" and .number != null)]
+      | sort_by([.createdAt // "", .repository.nameWithOwner, .number])
+      | .[] | [.repository.nameWithOwner, (.number | tostring), tojson] | join("\t")' 2>/dev/null) \
+      || { qff_log "search output unreadable"; return 2; }
+    mapfile -t lines <<<"$sorted"
+  fi
+
+  for line in "${lines[@]}"; do
+    if [[ -z $line ]]; then continue; fi
+    IFS=$'\t' read -r repo n json <<<"$line"
+    if ! checkout=$(qff_checkout_for "$repo"); then
+      qff_log "skip: $repo#$n — no checkout"
+      continue
+    fi
+    if reason=$(qff_skip_reason "$repo" "$n" "$checkout" "$json"); then
+      printf '%s\t%s\t%s\n' "$repo" "$n" "$checkout"
+      return 0
+    fi
+    qff_log "skip: $repo#$n — ${reason:-not eligible}"
+  done
+  return 0
+}

@@ -285,6 +285,11 @@ if ! bash "$(dirname "$0")/test-i.sh"; then
   fail_msgs+=("FAIL  scripts/test-i.sh reported failures")
 fi
 
+if ! bash "$(dirname "$0")/test-quickfix-factory.sh"; then
+  fail=$((fail+1))
+  fail_msgs+=("FAIL  scripts/test-quickfix-factory.sh reported failures")
+fi
+
 # ─── Summary ────────────────────────────────
 echo
 echo "─────────────────"

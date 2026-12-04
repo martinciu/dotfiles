@@ -1,0 +1,701 @@
+#!/opt/homebrew/bin/bash
+# Smoke tests for bin/_quickfix-factory (the quickfix-factory library).
+# Invoked from scripts/test-helpers.sh; can also be run standalone.
+#
+# Harness: the library is SOURCED into this shell so the functions are
+# exercised in their real call shapes (`x=$(qff_fn …) || …`, and under
+# `set -euo pipefail` in a child shell). gh / sesh / bd are PATH shims that
+# read fixture files from their own dir and fail like the real tools when
+# asked to; git is real, against temp repos with a bare-repo origin.
+# Nothing here touches real GitHub, tmux, or ~/.config: HOME, QFF_STATE_DIR
+# and QFF_LOG_DIR all point into one temp tree that the EXIT trap removes.
+#
+# Layout: harness + shared helpers first, then one `# ─── section ───` block
+# per library area. New sections go ABOVE the "sections end here" marker.
+set -u
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+LIB="$REPO/bin/_quickfix-factory"
+
+pass=0
+fail=0
+fail_msgs=()
+
+assert_eq() {
+  local got="$1" want="$2" desc="$3"
+  if [ "$got" = "$want" ]; then
+    pass=$((pass+1))
+    echo "  PASS  $desc"
+  else
+    fail=$((fail+1))
+    fail_msgs+=("FAIL  $desc"$'\n'"        got:  '$got'"$'\n'"        want: '$want'")
+    echo "  FAIL  $desc"
+  fi
+}
+
+assert_contains() {
+  local got="$1" needle="$2" desc="$3"
+  if printf '%s' "$got" | grep -q -F -- "$needle"; then
+    pass=$((pass+1))
+    echo "  PASS  $desc"
+  else
+    fail=$((fail+1))
+    fail_msgs+=("FAIL  $desc"$'\n'"        got:  '$got'"$'\n'"        needle: '$needle'")
+    echo "  FAIL  $desc"
+  fi
+}
+
+assert_not_contains() {
+  local got="$1" needle="$2" desc="$3"
+  if printf '%s' "$got" | grep -q -F -- "$needle"; then
+    fail=$((fail+1))
+    fail_msgs+=("FAIL  $desc"$'\n'"        got:  '$got'"$'\n'"        unwanted: '$needle'")
+    echo "  FAIL  $desc"
+  else
+    pass=$((pass+1))
+    echo "  PASS  $desc"
+  fi
+}
+
+echo
+echo "bin/_quickfix-factory"
+echo "─────────────────────"
+
+# ─── hermetic environment (R11) ─────────────
+ORIG_PATH="$PATH"
+T=$(mktemp -d "${TMPDIR:-/tmp}/qff-test.XXXXXX") || exit 1
+trap 'rm -rf "$T"' EXIT
+export HOME="$T/home"
+mkdir -p "$HOME"
+export QFF_STATE_DIR="$T/state" QFF_LOG_DIR="$T/logs"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_TERMINAL_PROMPT=0
+export GIT_CEILING_DIRECTORIES="$T"   # a "not a repo" fixture must not find an enclosing repo
+unset TMUX
+
+# Tracked file: missing = FAIL (once). The tests still run, so each one
+# fails on its own ("command not found") instead of the suite going silent.
+if [ -f "$LIB" ]; then
+  # shellcheck source=../bin/_quickfix-factory
+  source "$LIB"
+else
+  fail=$((fail+1))
+  fail_msgs+=("FAIL  $LIB missing")
+  echo "  FAIL  $LIB missing"
+fi
+
+# ─── shared shim + fixture helpers ──────────
+# Tasks that extend this file reuse these. new_world makes a fresh shim dir
+# ($SHIM) holding gh / sesh / bd shims, puts it first on PATH and clears the
+# state + log dirs. Shims log every call to <shim>.log under $SHIM.
+#
+#   gh   search issues  → $SHIM/search.json            (search.fail → exit 1)
+#        issue view     → $SHIM/issue-view.json        (issue-view.fail)
+#        api …/<n>/comments → $SHIM/comments-<n>.json, else comments.json,
+#                          else []                     (comments.fail)
+#        pr list        → $SHIM/prs.json, else []      (prs.fail)
+#   sesh list -c -j     → $SHIM/sesh.json              (sesh.fail)
+#   bd -C <dir> status  → exit 0 unless <dir> is listed in $SHIM/bd.fail
+write_gh_shim() {
+  cat >"$SHIM/gh" <<'SHIM'
+#!/opt/homebrew/bin/bash
+d=$(cd "$(dirname "$0")" && pwd)
+echo "$*" >>"$d/gh.log"
+die() { echo "gh: $1" >&2; exit 1; }
+case "$1" in
+  search) [ -e "$d/search.fail" ] && die "HTTP 401: Bad credentials"
+          cat "$d/search.json" ;;
+  issue)  [ -e "$d/issue-view.fail" ] && die "Could not resolve to an Issue"
+          cat "$d/issue-view.json" ;;
+  pr)     [ -e "$d/prs.fail" ] && die "HTTP 502"
+          if [ -f "$d/prs.json" ]; then cat "$d/prs.json"; else echo '[]'; fi ;;
+  api)    [ -e "$d/comments.fail" ] && die "HTTP 502"
+          n=${2%/comments}; n=${n##*/}
+          if [ -f "$d/comments-$n.json" ]; then cat "$d/comments-$n.json"
+          elif [ -f "$d/comments.json" ]; then cat "$d/comments.json"
+          else echo '[]'; fi ;;
+  *)      echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
+esac
+SHIM
+  chmod +x "$SHIM/gh"
+}
+
+write_sesh_shim() {
+  cat >"$SHIM/sesh" <<'SHIM'
+#!/opt/homebrew/bin/bash
+d=$(cd "$(dirname "$0")" && pwd)
+echo "$*" >>"$d/sesh.log"
+if [ "$1" = list ]; then
+  [ -e "$d/sesh.fail" ] && { echo "sesh: boom" >&2; exit 1; }
+  if [ -f "$d/sesh.json" ]; then cat "$d/sesh.json"; else echo '[]'; fi
+  exit 0
+fi
+echo "sesh shim: unsupported args: $*" >&2; exit 99
+SHIM
+  chmod +x "$SHIM/sesh"
+}
+
+write_bd_shim() {
+  cat >"$SHIM/bd" <<'SHIM'
+#!/opt/homebrew/bin/bash
+d=$(cd "$(dirname "$0")" && pwd)
+echo "$*" >>"$d/bd.log"
+if [ "$1" = -C ] && [ "$3" = status ]; then
+  if [ -f "$d/bd.fail" ] && grep -qxF -- "$2" "$d/bd.fail"; then
+    echo "bd: no beads database found" >&2; exit 1
+  fi
+  exit 0
+fi
+echo "bd shim: unsupported args: $*" >&2; exit 99
+SHIM
+  chmod +x "$SHIM/bd"
+}
+
+new_world() {
+  SHIM=$(mktemp -d "$T/shim.XXXXXX")
+  write_gh_shim; write_sesh_shim; write_bd_shim
+  PATH="$SHIM:$ORIG_PATH"
+  rm -rf "$QFF_STATE_DIR" "$QFF_LOG_DIR"
+}
+
+# set_sesh <name> <path> [<name> <path> …] → what `sesh list -c -j` prints.
+set_sesh() {
+  jq -nc '[$ARGS.positional as $p | range(0; $p|length; 2) | {Name:$p[.], Path:$p[.+1]}]' \
+    --args "$@" >"$SHIM/sesh.json"
+}
+
+# mk_repo <root> <owner/repo> → prints the checkout path. origin is a real
+# bare repo whose path ends in github.com/<owner/repo>.git, so
+# qff_checkout_for's remote match works against a repo ls-remote can reach.
+mk_repo() {
+  local root="$1" slug="$2" bare co
+  bare="$root/github.com/$slug.git"
+  co="$root/checkouts/${slug#*/}"
+  mkdir -p "$(dirname "$bare")" "$co"
+  git init -q --bare -b main "$bare"
+  git init -q -b main "$co"
+  git -C "$co" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
+  git -C "$co" remote add origin "$bare"
+  git -C "$co" push -q origin main
+  printf '%s\n' "$co"
+}
+
+# issue_obj <owner/repo> <n> <author> <createdAt> [label …] → one gh-style
+# issue object (same shape for `search issues` and `issue view`).
+issue_obj() {
+  local repo="$1" n="$2" author="$3" created="$4"
+  shift 4
+  jq -nc --arg r "$repo" --argjson n "$n" --arg a "$author" --arg c "$created" \
+    '{repository:{name:($r|split("/")[1]), nameWithOwner:$r}, number:$n,
+      author:{login:$a, is_bot:false}, labels:($ARGS.positional|map({name:.})),
+      createdAt:$c}' --args "$@"
+}
+
+# set_search <issue_obj …> → the `gh search issues` result array.
+set_search() { printf '%s\n' "$@" | jq -s . >"$SHIM/search.json"; }
+
+# set_comments <file-suffix> <login …> → comments fixture. Suffix is an issue
+# number (comments-<n>.json) or "" for the default (comments.json).
+set_comments() {
+  local suffix="$1" f
+  shift
+  if [ -n "$suffix" ]; then f="$SHIM/comments-$suffix.json"; else f="$SHIM/comments.json"; fi
+  jq -nc '$ARGS.positional | map({user:{login:.}, body:"x"})' --args "$@" >"$f"
+}
+
+TAB=$'\t'
+EM='—'
+
+# ─── section: library defaults ──────────────
+echo
+echo "defaults"
+
+out=$(env -i HOME=/nohome PATH="$ORIG_PATH" "$BASH" -c \
+  'source "$1"; printf "%s|%s|%s|%s|%s|%s|%s" "$QFF_OWNER" "$QFF_NO_MERGE" "$QFF_DAILY_CAP" "$QFF_TIMEOUT" "$QFF_STATE_DIR" "$QFF_LOG_DIR" "$QFF_TRUSTED_COMMENTERS"' _ "$LIB")
+assert_eq "$out" "martinciu|gruppo dotfiles|5|5400|/nohome/.config/quickfix-factory|/nohome/Library/Logs/quickfix-factory|claude[bot]" \
+  "defaults: every QFF_* variable has its table default"
+
+out=$(env -i HOME=/nohome PATH="$ORIG_PATH" QFF_OWNER=bob QFF_NO_MERGE=foo QFF_DAILY_CAP=9 "$BASH" -c \
+  'source "$1"; printf "%s|%s|%s" "$QFF_OWNER" "$QFF_NO_MERGE" "$QFF_DAILY_CAP"' _ "$LIB")
+assert_eq "$out" "bob|foo|9" "defaults: env overrides win"
+
+mkdir -p "$T/h2"
+env -i HOME="$T/h2" PATH="$ORIG_PATH" "$BASH" -c 'source "$1"' _ "$LIB"
+assert_eq "$(ls -A "$T/h2")" "" "defaults: sourcing creates no directories"
+
+mkdir -p "$T/linkdir"
+ln -sf "$LIB" "$T/linkdir/_quickfix-factory"
+want=$(cd "$REPO/bin" && pwd -P)
+out=$(env -i HOME=/nohome PATH="$ORIG_PATH" "$BASH" -c 'source "$1"; printf "%s" "$QFF_BIN_DIR"' _ "$T/linkdir/_quickfix-factory")
+assert_eq "$out" "$want" "defaults: QFF_BIN_DIR is the library's real dir, even sourced through a symlink"
+out=$(env -i HOME=/nohome PATH="$ORIG_PATH" QFF_BIN_DIR=/shims "$BASH" -c 'source "$1"; printf "%s" "$QFF_BIN_DIR"' _ "$LIB")
+assert_eq "$out" "/shims" "defaults: QFF_BIN_DIR env override wins"
+
+if [ -f "$LIB" ] && [ ! -x "$LIB" ]; then
+  pass=$((pass+1)); echo "  PASS  library file is not executable (sourced, not run)"
+else
+  fail=$((fail+1)); fail_msgs+=("FAIL  library file must exist and not be executable")
+  echo "  FAIL  library file must exist and not be executable"
+fi
+
+# ─── section: qff_log ───────────────────────
+echo
+echo "qff_log"
+
+rm -rf "$QFF_LOG_DIR"
+qff_log "hello — world"; rc=$?
+assert_eq "$rc" "0" "log: rc 0"
+line=$(cat "$QFF_LOG_DIR/factory.log" 2>/dev/null)
+if printf '%s' "$line" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} hello — world$'; then
+  pass=$((pass+1)); echo "  PASS  log: creates the dir and appends '<date> <time> <msg>'"
+else
+  fail=$((fail+1)); fail_msgs+=("FAIL  log line format"$'\n'"        got: '$line'")
+  echo "  FAIL  log: creates the dir and appends '<date> <time> <msg>'"
+fi
+qff_log "second"
+assert_eq "$(wc -l <"$QFF_LOG_DIR/factory.log" | tr -d ' ')" "2" "log: appends, never truncates"
+
+# An unwritable log dir must not make the library fail (it is a diagnostic).
+printf x >"$T/afile"
+out=$(QFF_LOG_DIR="$T/afile/logs" qff_log "nope" 2>&1); rc=$?
+assert_eq "$rc" "0" "log: unwritable log dir -> still rc 0"
+assert_eq "$out" "" "log: unwritable log dir -> silent"
+
+# ─── section: qff_classify ──────────────────
+echo
+echo "qff_classify"
+
+assert_eq "$(qff_classify $'did things\nFACTORY: merge-ready PR #12')" "merge-ready 12" \
+  "classify: merge-ready"
+assert_eq "$(qff_classify $'FACTORY: merge-ready PR #1\nmore work\nFACTORY: needs-you PR #2 — Smoke test not run: tui')" \
+  "needs-you 2 Smoke test not run: tui" "classify: last FACTORY line wins"
+assert_eq "$(qff_classify "FACTORY: stopped — Step 1: the issue has no usable sketch")" \
+  "stopped Step 1: the issue has no usable sketch" "classify: stopped"
+assert_eq "$(qff_classify "")" "none" "classify: empty input -> none"
+assert_eq "$(qff_classify $'all done\nno marker here')" "none" "classify: no FACTORY line -> none"
+assert_eq "$(qff_classify $'FACTORY: merge-ready PR #12\n\n  \n')" "merge-ready 12" \
+  "classify: trailing blank lines after the FACTORY line are fine"
+assert_eq "$(qff_classify $'FACTORY: merge-ready PR #12  \r\n')" "merge-ready 12" \
+  "classify: trailing whitespace / CR on merge-ready is tolerated"
+
+# merge-ready is only ever the exact line (a merge hangs on this).
+assert_eq "$(qff_classify "FACTORY: merge-ready PR #12 and then some")" "none" \
+  "classify: merge-ready with trailing text -> none"
+assert_eq "$(qff_classify "FACTORY: merge-ready PR 12")" "none" \
+  "classify: merge-ready without '#' -> none"
+assert_eq "$(qff_classify "FACTORY: merge-ready PR #")" "none" \
+  "classify: merge-ready without a number -> none"
+assert_eq "$(qff_classify "FACTORY: merge-ready PR #12a")" "none" \
+  "classify: merge-ready with a non-numeric suffix -> none"
+assert_eq "$(qff_classify "FACTORY: merge-ready")" "none" \
+  "classify: bare merge-ready -> none"
+assert_eq "$(qff_classify "FACTORY: merge-ready PR #12 — ok")" "none" \
+  "classify: merge-ready with a reason -> none"
+assert_eq "$(qff_classify "FACTORY:merge-ready PR #12")" "none" \
+  "classify: no space after 'FACTORY:' -> none"
+assert_eq "$(qff_classify "  FACTORY: merge-ready PR #12")" "none" \
+  "classify: indented FACTORY line is not a line start -> none"
+assert_eq "$(qff_classify "see FACTORY: merge-ready PR #12")" "none" \
+  "classify: FACTORY mid-line -> none"
+
+# A malformed LAST line does not fall back to an earlier valid one.
+assert_eq "$(qff_classify $'FACTORY: merge-ready PR #1\nFACTORY: merge-ready PR #2 soon')" "none" \
+  "classify: malformed last FACTORY line -> none (no fallback to an earlier one)"
+assert_eq "$(qff_classify "FACTORY: needs-you PR #2 - ascii hyphen")" "none" \
+  "classify: needs-you with an ASCII hyphen instead of the em dash -> none"
+assert_eq "$(qff_classify "FACTORY: needs-you PR #2 $EM ")" "none" \
+  "classify: needs-you with an empty reason -> none"
+assert_eq "$(qff_classify "FACTORY: stopped $EM ")" "none" \
+  "classify: stopped with an empty reason -> none"
+assert_eq "$(qff_classify "FACTORY: stopped")" "none" "classify: bare stopped -> none"
+assert_eq "$(qff_classify "FACTORY: whatever else")" "none" "classify: unknown FACTORY verb -> none"
+assert_eq "$(qff_classify $'FACTORY: needs-you PR #7 — CI is red — twice\r')" "needs-you 7 CI is red — twice" \
+  "classify: a reason may contain an em dash; CR is stripped"
+
+# ─── section: qff_may_merge ─────────────────
+echo
+echo "qff_may_merge"
+
+qff_may_merge gruppo;   assert_eq "$?" "1" "may_merge: gruppo -> rc 1"
+qff_may_merge dotfiles; assert_eq "$?" "1" "may_merge: dotfiles -> rc 1"
+qff_may_merge ccpulse;  assert_eq "$?" "0" "may_merge: ccpulse -> rc 0"
+qff_may_merge gruppo-x; assert_eq "$?" "0" "may_merge: a name that merely starts with a listed one -> rc 0"
+qff_may_merge martinciu/gruppo; assert_eq "$?" "1" "may_merge: owner/repo form is reduced to the repo name -> rc 1"
+( QFF_NO_MERGE="foo"; qff_may_merge gruppo ); assert_eq "$?" "0" "may_merge: QFF_NO_MERGE override replaces the list"
+( QFF_NO_MERGE="foo bar"; qff_may_merge bar ); assert_eq "$?" "1" "may_merge: QFF_NO_MERGE override is a space-separated word list"
+
+# ─── section: qff_project_for / qff_checkout_for ──
+echo
+echo "qff_project_for / qff_checkout_for"
+
+new_world
+mkdir -p "$T/notarepo"
+R="$T/lookup"
+DECOY=$(mk_repo "$R" martinciu/ccpulse-x)
+C_CCP=$(mk_repo "$R" martinciu/ccpulse)
+C_STR=$(mk_repo "$R" martinciu/strava-timeline)
+# Remote URL forms that never get contacted: ssh, https, https without .git.
+SSHR="$T/lookup/ssh"; mkdir -p "$SSHR"; git init -q -b main "$SSHR"
+git -C "$SSHR" remote add origin git@github.com:martinciu/fitcat.git
+HTTPR="$T/lookup/http"; mkdir -p "$HTTPR"; git init -q -b main "$HTTPR"
+git -C "$HTTPR" remote add origin https://github.com/martinciu/watch-face-test
+OWNX="$T/lookup/ownx"; mkdir -p "$OWNX"; git init -q -b main "$OWNX"
+git -C "$OWNX" remote add origin https://github.com/xmartinciu/ccpulse.git
+DOTX="$T/lookup/dotx"; mkdir -p "$DOTX"; git init -q -b main "$DOTX"
+git -C "$DOTX" remote add origin https://github.com/martinciu/ciunelisXpl.git
+DOTR="$T/lookup/dot"; mkdir -p "$DOTR"; git init -q -b main "$DOTR"
+git -C "$DOTR" remote add origin https://github.com/martinciu/ciunelis.pl.git
+# The decoy and the non-repo come first so a loose or fragile match would hit them.
+set_sesh decoy "$DECOY" ownx "$OWNX" notarepo "$T/notarepo" missing "$T/does-not-exist" \
+  ccpulse "$C_CCP" strava "$C_STR" fitcat "$SSHR" watch "$HTTPR" dotx "$DOTX" dot "$DOTR"
+
+assert_eq "$(qff_project_for "$C_CCP")" "ccpulse" "project_for: Path equal -> sesh Name"
+assert_eq "$(qff_project_for "$HTTPR")" "watch" "project_for: another entry"
+out=$(qff_project_for "$T/elsewhere"); rc=$?
+assert_eq "$rc:$out" "1:" "project_for: no such Path -> empty, rc 1"
+out=$(qff_project_for "$C_CCP/"); rc=$?
+assert_eq "$rc:$out" "1:" "project_for: exact Path equality (trailing slash is a different path)"
+
+assert_eq "$(qff_checkout_for martinciu/ccpulse)" "$C_CCP" \
+  "checkout_for: anchored — ccpulse is matched by neither ccpulse-x nor xmartinciu/ccpulse listed first"
+assert_eq "$(qff_checkout_for martinciu/ccpulse-x)" "$DECOY" "checkout_for: the -x repo finds its own checkout"
+assert_eq "$(qff_checkout_for martinciu/strava-timeline)" "$C_STR" "checkout_for: https remote with .git"
+assert_eq "$(qff_checkout_for martinciu/fitcat)" "$SSHR" "checkout_for: ssh remote (github.com:owner/repo.git)"
+assert_eq "$(qff_checkout_for martinciu/watch-face-test)" "$HTTPR" "checkout_for: https remote without .git"
+assert_eq "$(qff_checkout_for martinciu/ciunelis.pl)" "$DOTR" "checkout_for: '.' in a repo name is literal, not a wildcard"
+assert_eq "$(qff_checkout_for Martinciu/CCPulse)" "$C_CCP" "checkout_for: owner/repo match is case-insensitive"
+out=$(qff_checkout_for martinciu/nothing); rc=$?
+assert_eq "$rc:$out" "1:" "checkout_for: unknown repo -> empty, rc 1"
+out=$(qff_checkout_for martinciu/ccp); rc=$?
+assert_eq "$rc:$out" "1:" "checkout_for: a prefix of a repo name does not match"
+out=$(qff_checkout_for ""); rc=$?
+assert_eq "$rc:$out" "1:" "checkout_for: empty argument -> empty, rc 1"
+touch "$SHIM/sesh.fail"
+out=$(qff_checkout_for martinciu/ccpulse); rc=$?
+assert_eq "$rc:$out" "1:" "checkout_for: sesh failing -> empty, rc 1"
+out=$(qff_project_for "$C_CCP"); rc=$?
+assert_eq "$rc:$out" "1:" "project_for: sesh failing -> empty, rc 1"
+rm -f "$SHIM/sesh.fail"
+
+# ─── section: qff_skip_reason ───────────────
+echo
+echo "qff_skip_reason"
+
+new_world
+SR=0
+# fresh_co → a brand-new repo + origin per case (CO), so branch fixtures never leak.
+fresh_co() { SR=$((SR+1)); CO=$(mk_repo "$T/sr$SR" martinciu/ccpulse); ORIGIN="$T/sr$SR/github.com/martinciu/ccpulse.git"; }
+skip() { qff_skip_reason martinciu/ccpulse 547 "${CO}" "$1"; }
+J_OK=$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T10:00:00Z bug quick-fix)
+
+fresh_co
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "0:" "skip: a clean issue is eligible (rc 0, no output)"
+
+out=$(skip "$(issue_obj martinciu/ccpulse 547 someone 2026-11-01T10:00:00Z quick-fix)"); rc=$?
+assert_eq "$rc:$out" "1:author someone" "skip: foreign author -> 'author someone'"
+for lbl in factory:needs-you factory:working factory:ready; do
+  out=$(skip "$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T10:00:00Z quick-fix "$lbl")"); rc=$?
+  assert_eq "$rc:$out" "1:label $lbl" "skip: factory label -> 'label $lbl'"
+done
+out=$(skip "$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T10:00:00Z quick-fix factory-ish)"); rc=$?
+assert_eq "$rc:$out" "0:" "skip: a label that merely resembles factory:* is not a skip"
+
+printf '%s\n' "$CO" >"$SHIM/bd.fail"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:no beads" "skip: bd status fails in the checkout -> 'no beads'"
+rm -f "$SHIM/bd.fail"
+assert_contains "$(cat "$SHIM/bd.log")" "-C $CO status" "skip: beads probed with 'bd -C <checkout> status'"
+
+set_comments "" bob
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:comment by bob" "skip: foreign comment -> 'comment by bob'"
+set_comments "" martinciu claude[bot]
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "0:" "skip: owner + claude[bot] comments -> still eligible"
+set_comments "" martinciu claude[bot] bob claude[bot]
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:comment by bob" "skip: a foreign comment among trusted ones is still found"
+printf '%s' '[{"user":{"login":"martinciu"}}][{"user":{"login":"bob"}}]' >"$SHIM/comments.json"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:comment by bob" "skip: paginated comments (arrays back to back) are all read"
+printf '%s' '[{"user":null}]' >"$SHIM/comments.json"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:comment by unknown" "skip: a comment with no user is not trusted"
+( QFF_TRUSTED_COMMENTERS="helper[bot] other"; set_comments "" helper[bot] other
+  skip "$J_OK" >/dev/null ); assert_eq "$?" "0" "skip: QFF_TRUSTED_COMMENTERS override is a word list"
+( QFF_TRUSTED_COMMENTERS="helper[bot]"; set_comments "" claude[bot]
+  skip "$J_OK" >/dev/null ); assert_eq "$?" "1" "skip: ... and replaces the default trusted list"
+rm -f "$SHIM/comments.json"
+assert_contains "$(cat "$SHIM/gh.log")" "api repos/martinciu/ccpulse/issues/547/comments --paginate" \
+  "skip: comments read via 'gh api repos/<repo>/issues/<n>/comments --paginate'"
+
+fresh_co; git -C "$CO" branch 547-dst
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:local branch 547-dst" "skip: local branch 547-dst -> 'local branch 547-dst'"
+fresh_co; git -C "$CO" branch 547
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:local branch 547" "skip: local branch named exactly <n> counts"
+
+fresh_co; git -C "$CO" push -q origin main:refs/heads/547-x
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:remote branch 547-x" "skip: origin has refs/heads/547-x -> 'remote branch 547-x'"
+
+fresh_co; printf '%s' '[{"number":88,"headRefName":"547-y"}]' >"$SHIM/prs.json"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:open PR #88" "skip: open PR with head 547-y -> 'open PR #88'"
+printf '%s' '[{"number":89,"headRefName":"547"}]' >"$SHIM/prs.json"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:open PR #89" "skip: open PR with head exactly <n> counts"
+assert_contains "$(cat "$SHIM/gh.log")" "pr list -R martinciu/ccpulse --state open --json number,headRefName" \
+  "skip: PRs read via 'gh pr list -R <repo> --state open --json number,headRefName'"
+rm -f "$SHIM/prs.json"
+
+# Anchored matching (R15 spirit): look-alike branches / heads must not count.
+fresh_co
+git -C "$CO" branch 5470-foo
+git -C "$CO" branch 5471
+git -C "$CO" branch x547-foo
+git -C "$CO" branch feature/547-foo   # local: no leading <n> segment
+git -C "$CO" push -q origin main:refs/heads/foo/547-z
+git -C "$CO" push -q origin main:refs/heads/5470-q
+git -C "$CO" push -q origin main:refs/heads/5471
+printf '%s' '[{"number":1,"headRefName":"5470-x"},{"number":2,"headRefName":"foo/547-y"},{"number":3,"headRefName":"x547"},{"number":4,"headRefName":"main"}]' >"$SHIM/prs.json"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "0:" "skip: look-alike local/remote branches and PR heads (5470-*, foo/547-*, x547) do not count"
+rm -f "$SHIM/prs.json"
+
+# Reason order: author, label, no beads, comment, local, remote, PR.
+fresh_co; git -C "$CO" branch 547-a; git -C "$CO" push -q origin main:refs/heads/547-b
+printf '%s' '[{"number":5,"headRefName":"547-c"}]' >"$SHIM/prs.json"
+set_comments "" bob
+printf '%s\n' "$CO" >"$SHIM/bd.fail"
+JB=$(issue_obj martinciu/ccpulse 547 someone 2026-11-01T10:00:00Z factory:ready)
+out=$(skip "$JB"); assert_eq "$out" "author someone" "skip order: author before label"
+JB=$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T10:00:00Z factory:ready)
+out=$(skip "$JB"); assert_eq "$out" "label factory:ready" "skip order: label before no-beads"
+out=$(skip "$J_OK"); assert_eq "$out" "no beads" "skip order: no-beads before comment"
+rm -f "$SHIM/bd.fail"
+out=$(skip "$J_OK"); assert_eq "$out" "comment by bob" "skip order: comment before local branch"
+set_comments ""
+out=$(skip "$J_OK"); assert_eq "$out" "local branch 547-a" "skip order: local branch before remote branch"
+git -C "$CO" branch -q -D 547-a
+out=$(skip "$J_OK"); assert_eq "$out" "remote branch 547-b" "skip order: remote branch before open PR"
+git -C "$CO" push -q origin --delete 547-b
+out=$(skip "$J_OK"); assert_eq "$out" "open PR #5" "skip order: open PR last"
+rm -f "$SHIM/prs.json"
+
+# Fail closed (R16): a failing check is never "eligible".
+fresh_co
+touch "$SHIM/comments.fail"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:comments unavailable" "fail-closed: gh api comments fails -> 'comments unavailable'"
+rm -f "$SHIM/comments.fail"
+printf '%s' 'this is not json' >"$SHIM/comments.json"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:comments unavailable" "fail-closed: unparseable comments -> 'comments unavailable'"
+rm -f "$SHIM/comments.json"
+touch "$SHIM/prs.fail"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:PR check failed" "fail-closed: gh pr list fails -> 'PR check failed'"
+rm -f "$SHIM/prs.fail"
+printf '%s' 'this is not json' >"$SHIM/prs.json"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:PR check failed" "fail-closed: unparseable PR list -> 'PR check failed'"
+rm -f "$SHIM/prs.json"
+git -C "$CO" remote set-url origin "$T/nowhere/github.com/martinciu/ccpulse.git"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:remote check failed" "fail-closed: origin unreachable -> 'remote check failed'"
+CO="$T/notarepo"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:local branch check failed" "fail-closed: checkout is not a git repo -> 'local branch check failed'"
+fresh_co
+out=$(skip "this is not json"); rc=$?
+assert_eq "$rc:$out" "1:issue unreadable" "fail-closed: unparseable issue JSON -> 'issue unreadable'"
+out=$(skip ""); rc=$?
+assert_eq "$rc:$out" "1:issue unreadable" "fail-closed: empty issue JSON -> 'issue unreadable'"
+out=$(qff_skip_reason martinciu/ccpulse "5x" "$CO" "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:bad issue number" "fail-closed: non-numeric issue number -> 'bad issue number'"
+
+# ─── section: qff_next_issue ────────────────
+echo
+echo "qff_next_issue"
+
+new_world
+NR="$T/next"
+CO_CCP=$(mk_repo "$NR" martinciu/ccpulse)
+CO_STR=$(mk_repo "$NR" martinciu/strava-timeline)
+CO_FIT=$(mk_repo "$NR" martinciu/fitcat)
+set_sesh ccpulse "$CO_CCP" strava "$CO_STR" fitcat "$CO_FIT"
+
+# oldest eligible wins; an older ineligible issue is skipped and logged.
+set_search \
+  "$(issue_obj martinciu/ccpulse 10 martinciu 2026-11-01T00:00:00Z quick-fix)" \
+  "$(issue_obj martinciu/strava-timeline 11 martinciu 2026-10-01T00:00:00Z quick-fix bug)" \
+  "$(issue_obj martinciu/fitcat 12 someone 2026-09-01T00:00:00Z quick-fix)"
+out=$(qff_next_issue); rc=$?
+assert_eq "$rc" "0" "next: rc 0"
+assert_eq "$out" "martinciu/strava-timeline${TAB}11${TAB}$CO_STR" \
+  "next: oldest eligible wins (older ineligible skipped)"
+assert_contains "$(cat "$QFF_LOG_DIR/factory.log")" "skip: martinciu/fitcat#12 $EM author someone" \
+  "next: logs 'skip: <repo>#<n> — <reason>' for the skipped issue"
+assert_contains "$(cat "$SHIM/gh.log")" \
+  "search issues --owner martinciu --label quick-fix --state open --json repository,number,author,labels,createdAt --limit 100" \
+  "next: searches the owner's open quick-fix issues"
+assert_not_contains "$(cat "$SHIM/gh.log")" "issues/10/comments" "next: stops at the first eligible issue"
+
+# creation order is by createdAt, not by search order.
+set_search \
+  "$(issue_obj martinciu/ccpulse 10 martinciu 2026-11-01T00:00:00Z quick-fix)" \
+  "$(issue_obj martinciu/strava-timeline 11 martinciu 2026-10-01T00:00:00Z quick-fix)"
+out=$(qff_next_issue)
+assert_eq "$out" "martinciu/strava-timeline${TAB}11${TAB}$CO_STR" "next: sorted by createdAt, not by result order"
+
+# nothing eligible → nothing, rc 0, every skip logged.
+rm -rf "$QFF_LOG_DIR"
+set_search \
+  "$(issue_obj martinciu/ccpulse 10 martinciu 2026-11-01T00:00:00Z quick-fix factory:working)" \
+  "$(issue_obj martinciu/fitcat 12 someone 2026-09-01T00:00:00Z quick-fix)"
+out=$(qff_next_issue); rc=$?
+assert_eq "$rc:$out" "0:" "next: nothing eligible -> rc 0, empty stdout"
+log=$(cat "$QFF_LOG_DIR/factory.log")
+assert_contains "$log" "skip: martinciu/ccpulse#10 $EM label factory:working" "next: logs every skip (label)"
+assert_contains "$log" "skip: martinciu/fitcat#12 $EM author someone" "next: logs every skip (author)"
+
+# a repo with no sesh entry → 'no checkout', and the next issue is considered.
+rm -rf "$QFF_LOG_DIR"
+set_search \
+  "$(issue_obj martinciu/ghost 5 martinciu 2026-08-01T00:00:00Z quick-fix)" \
+  "$(issue_obj martinciu/ccpulse 10 martinciu 2026-11-01T00:00:00Z quick-fix)"
+out=$(qff_next_issue)
+assert_eq "$out" "martinciu/ccpulse${TAB}10${TAB}$CO_CCP" "next: an issue in a repo without a checkout is passed over"
+assert_contains "$(cat "$QFF_LOG_DIR/factory.log")" "skip: martinciu/ghost#5 $EM no checkout" "next: logs 'no checkout'"
+
+# a fail-closed check inside the filter → the issue is skipped, not claimed.
+rm -rf "$QFF_LOG_DIR"
+set_search "$(issue_obj martinciu/ccpulse 10 martinciu 2026-11-01T00:00:00Z quick-fix)"
+touch "$SHIM/comments.fail"
+out=$(qff_next_issue); rc=$?
+assert_eq "$rc:$out" "0:" "next: comments unavailable -> nothing claimed"
+assert_contains "$(cat "$QFF_LOG_DIR/factory.log")" "skip: martinciu/ccpulse#10 $EM comments unavailable" \
+  "next: ... and the reason is logged"
+rm -f "$SHIM/comments.fail"
+
+# empty result / search failures.
+printf '[]' >"$SHIM/search.json"
+out=$(qff_next_issue); rc=$?
+assert_eq "$rc:$out" "0:" "next: empty search result -> rc 0, empty stdout"
+touch "$SHIM/search.fail"
+out=$(qff_next_issue 2>/dev/null); rc=$?
+assert_eq "$rc:$out" "2:" "next: gh search fails -> rc 2, empty stdout"
+rm -f "$SHIM/search.fail"
+printf '%s' 'garbage' >"$SHIM/search.json"
+out=$(qff_next_issue 2>/dev/null); rc=$?
+assert_eq "$rc:$out" "2:" "next: unparseable search output -> rc 2, empty stdout"
+
+# --issue: bypass the search, not the filter.
+new_world
+CO_CCP=$(mk_repo "$T/next2" martinciu/ccpulse)
+set_sesh ccpulse "$CO_CCP"
+issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T00:00:00Z bug >"$SHIM/issue-view.json"   # no quick-fix label
+set_comments 547 bob
+out=$(qff_next_issue --issue martinciu/ccpulse#547); rc=$?
+assert_eq "$rc:$out" "0:" "next: --issue with a foreign comment -> nothing (filter still runs)"
+assert_contains "$(cat "$SHIM/gh.log")" "issue view 547 -R martinciu/ccpulse --json number,author,labels,createdAt" \
+  "next: --issue reads the issue via 'gh issue view'"
+assert_not_contains "$(cat "$SHIM/gh.log")" "search" "next: --issue never runs the search"
+assert_contains "$(cat "$QFF_LOG_DIR/factory.log")" "skip: martinciu/ccpulse#547 $EM comment by bob" "next: --issue skip is logged"
+
+set_comments 547 martinciu
+out=$(qff_next_issue --issue martinciu/ccpulse#547); rc=$?
+assert_eq "$rc:$out" "0:martinciu/ccpulse${TAB}547${TAB}$CO_CCP" \
+  "next: --issue eligible -> printed (no quick-fix label / open-state requirement)"
+
+touch "$SHIM/issue-view.fail"
+out=$(qff_next_issue --issue martinciu/ccpulse#547 2>/dev/null); rc=$?
+assert_eq "$rc:$out" "2:" "next: --issue, gh issue view fails -> rc 2"
+rm -f "$SHIM/issue-view.fail"
+out=$(qff_next_issue --issue nonsense 2>&1); rc=$?
+assert_eq "$rc" "2" "next: --issue with a malformed argument -> rc 2"
+assert_contains "$out" "--issue" "next: ... and says what it wanted"
+out=$(qff_next_issue --issue 2>&1); rc=$?
+assert_eq "$rc" "2" "next: --issue without a value -> rc 2"
+out=$(qff_next_issue --bogus 2>&1); rc=$?
+assert_eq "$rc" "2" "next: unknown option -> rc 2"
+
+issue_obj martinciu/stranger 3 martinciu 2026-11-01T00:00:00Z >"$SHIM/issue-view.json"
+rm -rf "$QFF_LOG_DIR"
+out=$(qff_next_issue --issue martinciu/stranger#3); rc=$?
+assert_eq "$rc:$out" "0:" "next: --issue in a repo without a checkout -> nothing"
+assert_contains "$(cat "$QFF_LOG_DIR/factory.log")" "skip: martinciu/stranger#3 $EM no checkout" "next: --issue 'no checkout' is logged"
+
+# ─── section: strict mode + call shapes (R17) ──
+# The functions run inside `x=$(…) || …` and under the caller's
+# `set -euo pipefail`, where errexit is off or fatal respectively — so each
+# failing check must be handled explicitly. The child script exercises both.
+echo
+echo "strict mode / call shapes"
+
+cat >"$T/strict.sh" <<'CHILD'
+set -euo pipefail
+source "$1"
+checkout=$2 json=$3
+r=$(qff_classify "FACTORY: merge-ready PR #3")
+echo "classify=$r"
+r=$(qff_classify "")
+echo "classify-none=$r"
+if qff_may_merge gruppo; then echo "may=yes"; else echo "may=no"; fi
+qff_may_merge ccpulse
+echo "may-ccpulse=ok"
+reason=$(qff_skip_reason martinciu/ccpulse 547 "$checkout" "$json") && rc=0 || rc=$?
+echo "skip=$rc:$reason"
+rc=0; line=$(qff_next_issue 2>/dev/null) || rc=$?
+echo "next=$rc:$line"
+CHILD
+
+new_world
+CO=$(mk_repo "$T/strict" martinciu/ccpulse)
+set_sesh ccpulse "$CO"
+set_search "$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T00:00:00Z quick-fix)"
+run_strict() { PATH="$SHIM:$ORIG_PATH" "$BASH" "$T/strict.sh" "$LIB" "$CO" "$1" 2>&1; }
+
+out=$(run_strict "$J_OK")
+assert_contains "$out" "classify=merge-ready 3" "strict: classify under set -euo pipefail"
+assert_contains "$out" "classify-none=none" "strict: classify 'none' does not trip errexit"
+assert_contains "$out" "may=no" "strict: may_merge rc 1 is catchable"
+assert_contains "$out" "may-ccpulse=ok" "strict: may_merge rc 0 leaves the script alive"
+assert_contains "$out" "skip=0:" "strict: skip_reason eligible via \$(…) && … || …"
+assert_contains "$out" "next=0:martinciu/ccpulse${TAB}547${TAB}$CO" "strict: next_issue prints the eligible issue"
+
+out=$(run_strict "$(issue_obj martinciu/ccpulse 547 someone 2026-11-01T00:00:00Z quick-fix)")
+assert_contains "$out" "skip=1:author someone" "strict: skip_reason rc 1 + reason via \$(…) || …"
+
+touch "$SHIM/comments.fail"
+out=$(run_strict "$J_OK")
+assert_contains "$out" "skip=1:comments unavailable" "strict: a failing gh inside \$(…) || … still fails closed"
+assert_contains "$out" "next=0:" "strict: next_issue with a failing check -> rc 0, nothing"
+assert_not_contains "$out" "next=0:martinciu" "strict: ... and claims nothing"
+rm -f "$SHIM/comments.fail"
+
+touch "$SHIM/prs.fail"
+out=$(run_strict "$J_OK")
+assert_contains "$out" "skip=1:PR check failed" "strict: a failing gh pr list fails closed"
+rm -f "$SHIM/prs.fail"
+
+touch "$SHIM/search.fail"
+out=$(run_strict "$J_OK")
+assert_contains "$out" "next=2:" "strict: next_issue search failure -> rc 2, script survives"
+rm -f "$SHIM/search.fail"
+
+# ─── sections end here — append new sections ABOVE this line ──
+
+# ─── Summary ────────────────────────────────
+echo
+echo "─────────────────"
+echo "test-quickfix-factory.sh passed: $pass"
+echo "test-quickfix-factory.sh failed: $fail"
+if [ "$fail" -gt 0 ]; then
+  echo
+  printf '%s\n' "${fail_msgs[@]}"
+  exit 1
+fi
+exit 0
