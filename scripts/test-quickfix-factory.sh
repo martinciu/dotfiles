@@ -92,7 +92,10 @@ fi
 #        issue view     → $SHIM/issue-view.json        (issue-view.fail)
 #        api …/<n>/comments → $SHIM/comments-<n>.json, else comments.json,
 #                          else []                     (comments.fail)
+#        api graphql    → $SHIM/graphql.json, else a clean edit history
+#                          (graphql-clean.json)        (graphql.fail)
 #        pr list        → $SHIM/prs.json, else []      (prs.fail)
+#        anything else  → exit 99 (extend the shim when a task needs more)
 #   sesh list -c -j     → $SHIM/sesh.json              (sesh.fail)
 #   bd -C <dir> status  → exit 0 unless <dir> is listed in $SHIM/bd.fail
 write_gh_shim() {
@@ -101,22 +104,31 @@ write_gh_shim() {
 d=$(cd "$(dirname "$0")" && pwd)
 echo "$*" >>"$d/gh.log"
 die() { echo "gh: $1" >&2; exit 1; }
-case "$1" in
-  search) [ -e "$d/search.fail" ] && die "HTTP 401: Bad credentials"
-          cat "$d/search.json" ;;
-  issue)  [ -e "$d/issue-view.fail" ] && die "Could not resolve to an Issue"
-          cat "$d/issue-view.json" ;;
-  pr)     [ -e "$d/prs.fail" ] && die "HTTP 502"
-          if [ -f "$d/prs.json" ]; then cat "$d/prs.json"; else echo '[]'; fi ;;
-  api)    [ -e "$d/comments.fail" ] && die "HTTP 502"
-          n=${2%/comments}; n=${n##*/}
-          if [ -f "$d/comments-$n.json" ]; then cat "$d/comments-$n.json"
-          elif [ -f "$d/comments.json" ]; then cat "$d/comments.json"
-          else echo '[]'; fi ;;
-  *)      echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
+# Anything not listed below is a bug in the caller: exit 99, never a silent success.
+case "$1 $2" in
+  "search issues") [ -e "$d/search.fail" ] && die "HTTP 401: Bad credentials"
+                   cat "$d/search.json" ;;
+  "issue view")    [ -e "$d/issue-view.fail" ] && die "Could not resolve to an Issue"
+                   cat "$d/issue-view.json" ;;
+  "pr list")       [ -e "$d/prs.fail" ] && die "HTTP 502"
+                   if [ -f "$d/prs.json" ]; then cat "$d/prs.json"; else echo '[]'; fi ;;
+  "api graphql")   [ -e "$d/graphql.fail" ] && die "HTTP 502"
+                   if [ -f "$d/graphql.json" ]; then cat "$d/graphql.json"; else cat "$d/graphql-clean.json"; fi ;;
+  "api repos/"*/comments)
+                   [ -e "$d/comments.fail" ] && die "HTTP 502"
+                   n=${2%/comments}; n=${n##*/}
+                   if [ -f "$d/comments-$n.json" ]; then cat "$d/comments-$n.json"
+                   elif [ -f "$d/comments.json" ]; then cat "$d/comments.json"
+                   else echo '[]'; fi ;;
+  *)               echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
 esac
 SHIM
   chmod +x "$SHIM/gh"
+  # What a never-edited issue with one comment by its owner looks like (the
+  # shape verified against the real API); tests override with $SHIM/graphql.json.
+  cat >"$SHIM/graphql-clean.json" <<'JSON'
+{"data":{"repository":{"issue":{"author":{"__typename":"User","login":"martinciu"},"editor":null,"lastEditedAt":null,"userContentEdits":{"pageInfo":{"hasNextPage":false},"nodes":[]},"timelineItems":{"pageInfo":{"hasNextPage":false},"nodes":[]},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"author":{"__typename":"User","login":"martinciu"},"editor":null,"userContentEdits":{"pageInfo":{"hasNextPage":false},"nodes":[]}}]}}}}}
+JSON
 }
 
 write_sesh_shim() {
@@ -201,6 +213,15 @@ set_comments() {
   if [ -n "$suffix" ]; then f="$SHIM/comments-$suffix.json"; else f="$SHIM/comments.json"; fi
   jq -nc '$ARGS.positional | map({user:{login:.}, body:"x"})' --args "$@" >"$f"
 }
+
+# set_graphql <jq-filter> → the edit-history answer: the clean fixture with
+# <jq-filter> applied to .data.repository.issue (so a test names only what differs).
+set_graphql() {
+  jq -c ".data.repository.issue |= ($1)" "$SHIM/graphql-clean.json" >"$SHIM/graphql.json"
+}
+# actor JSON snippets for set_graphql filters
+A_USER='{"__typename":"User","login":"%s"}'
+actor() { printf "$A_USER" "$1"; }
 
 TAB=$'\t'
 EM='—'
@@ -310,6 +331,13 @@ assert_eq "$(qff_classify "FACTORY: stopped")" "none" "classify: bare stopped ->
 assert_eq "$(qff_classify "FACTORY: whatever else")" "none" "classify: unknown FACTORY verb -> none"
 assert_eq "$(qff_classify $'FACTORY: needs-you PR #7 — CI is red — twice\r')" "needs-you 7 CI is red — twice" \
   "classify: a reason may contain an em dash; CR is stripped"
+
+# launchd gives the daemon no LANG: the em-dash regexes and the whitespace trim
+# must work byte-wise in the C locale too.
+out=$(env -i HOME="$HOME" PATH="$ORIG_PATH" LC_ALL=C "$BASH" -c \
+  'source "$1"; qff_classify "FACTORY: needs-you PR #2 — CI réd"; qff_classify "FACTORY: stopped — Step 1: x"; qff_classify $'"'"'FACTORY: merge-ready PR #12  \r'"'"'; qff_classify "FACTORY: needs-you PR #2 - ascii"' _ "$LIB")
+assert_eq "$out" $'needs-you 2 CI réd\nstopped Step 1: x\nmerge-ready 12\nnone' \
+  "classify: same results in the C locale (launchd has no LANG)"
 
 # ─── section: qff_may_merge ─────────────────
 echo
@@ -475,8 +503,12 @@ JB=$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T10:00:00Z factory:read
 out=$(skip "$JB"); assert_eq "$out" "label factory:ready" "skip order: label before no-beads"
 out=$(skip "$J_OK"); assert_eq "$out" "no beads" "skip order: no-beads before comment"
 rm -f "$SHIM/bd.fail"
-out=$(skip "$J_OK"); assert_eq "$out" "comment by bob" "skip order: comment before local branch"
+out=$(skip "$J_OK"); assert_eq "$out" "comment by bob" "skip order: comment before edit check"
+set_graphql ".editor = $(actor mallory)"
+out=$(skip "$J_OK"); assert_eq "$out" "comment by bob" "skip order: comment before edit check (edit also present)"
 set_comments ""
+out=$(skip "$J_OK"); assert_eq "$out" "edited by mallory" "skip order: edit check before local branch"
+rm -f "$SHIM/graphql.json"
 out=$(skip "$J_OK"); assert_eq "$out" "local branch 547-a" "skip order: local branch before remote branch"
 git -C "$CO" branch -q -D 547-a
 out=$(skip "$J_OK"); assert_eq "$out" "remote branch 547-b" "skip order: remote branch before open PR"
@@ -493,7 +525,23 @@ rm -f "$SHIM/comments.fail"
 printf '%s' 'this is not json' >"$SHIM/comments.json"
 out=$(skip "$J_OK"); rc=$?
 assert_eq "$rc:$out" "1:comments unavailable" "fail-closed: unparseable comments -> 'comments unavailable'"
+for bad in '' '{"message":"Not Found"}' '[][{"user":{"login":"bob"}}'; do
+  printf '%s' "$bad" >"$SHIM/comments.json"
+  out=$(skip "$J_OK"); rc=$?
+  assert_eq "$rc:$out" "1:comments unavailable" "fail-closed: comments answer '${bad:-<empty>}' -> 'comments unavailable'"
+done
 rm -f "$SHIM/comments.json"
+touch "$SHIM/graphql.fail"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "fail-closed: gh api graphql fails -> 'edit check failed'"
+rm -f "$SHIM/graphql.fail"
+set_graphql ".userContentEdits.nodes = [{editor: $(actor mallory)}]"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:edited by mallory" "skip: issue body edited by someone else -> 'edited by mallory'"
+set_graphql ".comments.nodes[0].editor = $(actor mallory)"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:comment edited by mallory" "skip: comment edited by someone else -> 'comment edited by mallory'"
+rm -f "$SHIM/graphql.json"
 touch "$SHIM/prs.fail"
 out=$(skip "$J_OK"); rc=$?
 assert_eq "$rc:$out" "1:PR check failed" "fail-closed: gh pr list fails -> 'PR check failed'"
@@ -501,6 +549,11 @@ rm -f "$SHIM/prs.fail"
 printf '%s' 'this is not json' >"$SHIM/prs.json"
 out=$(skip "$J_OK"); rc=$?
 assert_eq "$rc:$out" "1:PR check failed" "fail-closed: unparseable PR list -> 'PR check failed'"
+for bad in '' '{"message":"Not Found"}'; do
+  printf '%s' "$bad" >"$SHIM/prs.json"
+  out=$(skip "$J_OK"); rc=$?
+  assert_eq "$rc:$out" "1:PR check failed" "fail-closed: PR list answer '${bad:-<empty>}' -> 'PR check failed'"
+done
 rm -f "$SHIM/prs.json"
 git -C "$CO" remote set-url origin "$T/nowhere/github.com/martinciu/ccpulse.git"
 out=$(skip "$J_OK"); rc=$?
@@ -515,6 +568,120 @@ out=$(skip ""); rc=$?
 assert_eq "$rc:$out" "1:issue unreadable" "fail-closed: empty issue JSON -> 'issue unreadable'"
 out=$(qff_skip_reason martinciu/ccpulse "5x" "$CO" "$J_OK"); rc=$?
 assert_eq "$rc:$out" "1:bad issue number" "fail-closed: non-numeric issue number -> 'bad issue number'"
+
+# ─── section: qff_edit_reason ───────────────
+echo
+echo "qff_edit_reason"
+
+new_world
+edit() { qff_edit_reason martinciu/ccpulse 547; }
+UM=$(actor mallory); UO=$(actor martinciu)
+BOT_CLAUDE='{"__typename":"Bot","login":"claude"}'
+BOT_HELPER='{"__typename":"Bot","login":"helper"}'
+# comment_with <author> <editor> <history-editor> → .comments.nodes filter
+comment_with() {
+  printf '.comments.nodes = [{author: %s, editor: %s, userContentEdits: {pageInfo: {hasNextPage: false}, nodes: [{editor: %s}]}}]' "$1" "$2" "$3"
+}
+
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "0:" "edits: never-edited issue and comments -> clean (rc 0, silent)"
+log=$(cat "$SHIM/gh.log")
+assert_contains "$log" "api graphql -f owner=martinciu -f name=ccpulse -F number=547" "edits: one 'gh api graphql' call with owner / name / number"
+assert_contains "$log" "RENAMED_TITLE_EVENT" "edits: the query asks for title renames"
+assert_contains "$log" "__typename" "edits: the query asks for the actor type (Bot vs User)"
+assert_eq "$(grep -c '^api graphql' "$SHIM/gh.log")" "1" "edits: exactly one API call"
+
+set_graphql ".editor = $UO | .userContentEdits.nodes = [{editor: $UO}, {editor: $UO}] | .timelineItems.nodes = [{actor: $UO}]"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "0:" "edits: body edited and title renamed by the owner only -> clean"
+
+set_graphql ".userContentEdits.nodes = [{editor: $UO}, {editor: $UM}]"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edited by mallory" "edits: body edit-history node by mallory -> 'edited by mallory'"
+set_graphql ".editor = $UM"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edited by mallory" "edits: body's last editor is mallory -> 'edited by mallory'"
+set_graphql ".timelineItems.nodes = [{actor: $UM}]"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edited by mallory" "edits: title renamed by mallory -> 'edited by mallory'"
+set_graphql ".userContentEdits.nodes = [{editor: $BOT_CLAUDE}]"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edited by claude[bot]" "edits: the issue body is owner-only — a bot edit is not trusted there"
+
+set_graphql "$(comment_with "$UO" "$UM" "$UM")"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:comment edited by mallory" "edits: the owner's comment edited by mallory -> 'comment edited by mallory'"
+set_graphql "$(comment_with "$UO" null "$UM")"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:comment edited by mallory" "edits: ... also when only the edit history shows mallory"
+set_graphql "$(comment_with "$UO" "$BOT_CLAUDE" "$BOT_CLAUDE")"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "0:" "edits: comment edited by Bot 'claude' -> normalised to claude[bot], trusted -> clean"
+set_graphql "$(comment_with "$UO" "$UO" "$UO")"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "0:" "edits: comment edited by the owner -> clean"
+set_graphql "$(comment_with "$UO" "$BOT_HELPER" "$BOT_HELPER")"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:comment edited by helper[bot]" "edits: an untrusted bot's comment edit -> 'comment edited by helper[bot]'"
+( QFF_TRUSTED_COMMENTERS="claude[bot] helper[bot]"; edit >/dev/null )
+assert_eq "$?" "0" "edits: QFF_TRUSTED_COMMENTERS extends who may edit a comment"
+set_graphql "$(comment_with "$UO" "$(actor claude)" "$(actor claude)")"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:comment edited by claude" "edits: a USER named claude is not the claude[bot] bot"
+
+# A null actor is a deleted account → "ghost" (never trusted). A null top-level
+# editor just means "never edited" (the clean fixture), so it is not "ghost".
+set_graphql ".userContentEdits.nodes = [{editor: null}]"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edited by ghost" "edits: body edited by a deleted user -> 'edited by ghost'"
+set_graphql ".timelineItems.nodes = [{actor: null}]"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edited by ghost" "edits: title renamed by a deleted user -> 'edited by ghost'"
+set_graphql ".comments.nodes[0].userContentEdits.nodes = [{editor: null}]"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:comment edited by ghost" "edits: comment edited by a deleted user -> 'comment edited by ghost'"
+
+# Truncated histories can't be proven clean.
+for where in '.userContentEdits' '.timelineItems' '.comments' '.comments.nodes[0].userContentEdits'; do
+  set_graphql "$where.pageInfo.hasNextPage = true"
+  out=$(edit); rc=$?
+  assert_eq "$rc:$out" "1:too many edits" "edits: hasNextPage on $where -> 'too many edits'"
+done
+set_graphql ".userContentEdits.pageInfo.hasNextPage = true | .userContentEdits.nodes = [{editor: $UM}]"
+out=$(edit); assert_eq "$out" "edited by mallory" "edits: a visible foreign edit is named even when the history is truncated"
+set_graphql "$(comment_with "$UO" "$UM" "$UM") | .comments.pageInfo.hasNextPage = true"
+out=$(edit); assert_eq "$out" "comment edited by mallory" "edits: a visible comment edit is named even when truncated"
+set_graphql "$(comment_with "$UO" "$UM" "$UM") | .userContentEdits.nodes = [{editor: $UM}]"
+out=$(edit); assert_eq "$out" "edited by mallory" "edits: body/title reason takes precedence over comment edits"
+
+# Fail closed.
+rm -f "$SHIM/graphql.json"; touch "$SHIM/graphql.fail"
+out=$(edit 2>&1); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "edits: gh api graphql fails (non-zero + stderr) -> 'edit check failed'"
+rm -f "$SHIM/graphql.fail"
+printf '%s' 'not json' >"$SHIM/graphql.json"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "edits: unparseable answer -> 'edit check failed'"
+printf '%s' '{"errors":[{"message":"Something went wrong"}],"data":{"repository":{"issue":null}}}' >"$SHIM/graphql.json"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "edits: GraphQL errors payload -> 'edit check failed'"
+printf '%s' '{"data":{"repository":{"issue":null}}}' >"$SHIM/graphql.json"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "edits: no such issue in the answer -> 'edit check failed'"
+printf '%s' '' >"$SHIM/graphql.json"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "edits: empty answer -> 'edit check failed'"
+set_graphql "del(.userContentEdits.pageInfo)"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "edits: missing pageInfo (can't tell if truncated) -> 'edit check failed'"
+set_graphql ".comments.nodes = null"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "edits: comments.nodes not a list -> 'edit check failed'"
+rm -f "$SHIM/graphql.json"
+out=$(qff_edit_reason martinciu 547); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "edits: repo without an owner -> 'edit check failed'"
+out=$(qff_edit_reason martinciu/ccpulse 5x); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "edits: non-numeric issue number -> 'edit check failed'"
 
 # ─── section: qff_next_issue ────────────────
 echo
@@ -591,6 +758,11 @@ rm -f "$SHIM/search.fail"
 printf '%s' 'garbage' >"$SHIM/search.json"
 out=$(qff_next_issue 2>/dev/null); rc=$?
 assert_eq "$rc:$out" "2:" "next: unparseable search output -> rc 2, empty stdout"
+for bad in '' '{"message":"Bad credentials"}'; do
+  printf '%s' "$bad" >"$SHIM/search.json"
+  out=$(qff_next_issue 2>/dev/null); rc=$?
+  assert_eq "$rc:$out" "2:" "next: search answer '${bad:-<empty>}' -> rc 2, empty stdout"
+done
 
 # --issue: bypass the search, not the filter.
 new_world
@@ -680,6 +852,16 @@ touch "$SHIM/prs.fail"
 out=$(run_strict "$J_OK")
 assert_contains "$out" "skip=1:PR check failed" "strict: a failing gh pr list fails closed"
 rm -f "$SHIM/prs.fail"
+
+touch "$SHIM/graphql.fail"
+out=$(run_strict "$J_OK")
+assert_contains "$out" "skip=1:edit check failed" "strict: a failing gh api graphql fails closed"
+assert_not_contains "$out" "next=0:martinciu" "strict: ... and next_issue claims nothing"
+rm -f "$SHIM/graphql.fail"
+set_graphql ".editor = $(actor mallory)"
+out=$(run_strict "$J_OK")
+assert_contains "$out" "skip=1:edited by mallory" "strict: an edit by someone else is a skip via \$(…) && … || …"
+rm -f "$SHIM/graphql.json"
 
 touch "$SHIM/search.fail"
 out=$(run_strict "$J_OK")

@@ -20,6 +20,10 @@
 #                                  rc 0 + login of the first comment by anyone
 #                                  but the owner / a trusted bot; 1 none; 2 the
 #                                  comments could not be read
+#   qff_edit_reason <owner/repo> <n>
+#                                  rc 0 silent when the issue and its comments
+#                                  were only ever edited by trusted people; else
+#                                  rc 1 + reason (fails closed)
 #   qff_skip_reason <owner/repo> <n> <checkout> <issue_json>
 #                                  rc 0, silent: eligible; else rc 1 + reason
 #   qff_next_issue [--issue <owner/repo>#<n>]
@@ -160,7 +164,11 @@ _qff_trusted_login() {
 qff_foreign_commenter() {
   local repo="${1-}" n="${2-}" raw logins login
   raw=$(gh api "repos/$repo/issues/$n/comments" --paginate 2>/dev/null) || return 2
-  logins=$(printf '%s' "$raw" | jq -r '.[] | (.user.login // "unknown")' 2>/dev/null) || return 2
+  # The stream of pages must be non-empty and all arrays: an empty or odd
+  # answer is "unavailable", never "no comments".
+  logins=$(printf '%s' "$raw" | jq -r -s \
+    'if length > 0 and all(.[]; type == "array") then .[][] | (.user.login // "unknown") else error("bad shape") end' \
+    2>/dev/null) || return 2
   while IFS= read -r login; do
     if [[ -z $login ]]; then continue; fi
     if ! _qff_trusted_login "$login"; then
@@ -171,6 +179,95 @@ qff_foreign_commenter() {
   return 1
 }
 
+# One GraphQL query for everything that can change an issue's content after
+# it was written: who edited the body (editor + edit history), who renamed the
+# title, and, per comment, who edited it. `__typename` tells a Bot from a User.
+IFS= read -r -d '' _QFF_EDITS_QUERY <<'GQL' || true
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      author { __typename login }
+      editor { __typename login }
+      lastEditedAt
+      userContentEdits(first: 100) { pageInfo { hasNextPage } nodes { editor { __typename login } } }
+      timelineItems(itemTypes: [RENAMED_TITLE_EVENT], first: 100) {
+        pageInfo { hasNextPage }
+        nodes { ... on RenamedTitleEvent { actor { __typename login } } }
+      }
+      comments(first: 100) {
+        pageInfo { hasNextPage }
+        nodes {
+          author { __typename login }
+          editor { __typename login }
+          userContentEdits(first: 100) { pageInfo { hasNextPage } nodes { editor { __typename login } } }
+        }
+      }
+    }
+  }
+}
+GQL
+
+# Reads that query's answer on stdin (args: $o = owner, $t = trusted words) and
+# prints the reason, or nothing when clean. Any shape surprise is a jq error,
+# which the caller turns into "edit check failed".
+#   • GraphQL says a bot is {"__typename":"Bot","login":"claude"}, REST says
+#     claude[bot]: bots are mapped to <login>[bot] so QFF_TRUSTED_COMMENTERS
+#     keeps its REST naming; a null actor (deleted user) is "ghost".
+#   • A null top-level `editor` means "never edited" (skipped); a null editor
+#     inside an edit-history node is a real, deleted editor → ghost.
+#   • Issue body/title: every editor / renamer must be the owner. Comments: the
+#     owner or a trusted commenter (claude-code-action edits its own comment).
+IFS= read -r -d '' _QFF_EDITS_JQ <<'JQ' || true
+def who:
+  if . == null then "ghost"
+  elif .__typename == "Bot" then ((.login // "ghost") + "[bot]")
+  else (.login // "ghost") end;
+def arr: if type == "array" then .[] else error("not an array") end;
+def more: if type == "boolean" then . else error("no pageInfo") end;
+if .errors then error("graphql errors") else . end
+| .data.repository.issue as $i
+| if ($i | type) != "object" then error("no issue") else . end
+| ([$o] + [$t | match("\\S+"; "g").string]) as $okc
+| [ ($i.editor | select(. != null) | who),
+    ($i.userContentEdits.nodes | arr | .editor | who),
+    ($i.timelineItems.nodes | arr | select(type == "object" and has("actor")) | .actor | who)
+  ] as $issue_editors
+| [ ($i.comments.nodes | arr
+    | ((.editor | select(. != null) | who),
+       (.userContentEdits.nodes | arr | .editor | who))) ] as $comment_editors
+| [ ($i.userContentEdits.pageInfo.hasNextPage | more),
+    ($i.timelineItems.pageInfo.hasNextPage | more),
+    ($i.comments.pageInfo.hasNextPage | more),
+    ($i.comments.nodes | arr | .userContentEdits.pageInfo.hasNextPage | more)
+  ] | any as $truncated
+| ([$issue_editors[] | select(. != $o)][0]) as $bad_issue
+| ([$comment_editors[] | select(. as $w | any($okc[]; . == $w) | not)][0]) as $bad_comment
+| if $bad_issue != null then "edited by " + $bad_issue
+  elif $bad_comment != null then "comment edited by " + $bad_comment
+  elif $truncated then "too many edits"
+  else "" end
+JQ
+
+# rc 0 and silent when the issue's body / title were edited only by the owner
+# and every comment was edited only by the owner or a trusted commenter. Else
+# rc 1 + one reason: "edited by <login>" (body/title), "comment edited by
+# <login>", "too many edits" (a history page was truncated — can't prove it
+# clean), "edit check failed" (API error / unparseable answer). Fails closed.
+qff_edit_reason() {
+  local repo="${1-}" n="${2-}" raw reason
+  if [[ $repo != */* || ! $n =~ ^[0-9]+$ ]]; then echo "edit check failed"; return 1; fi
+  # -f (raw string) for owner/name so an odd repo name is never type-coerced.
+  raw=$(gh api graphql -f owner="${repo%%/*}" -f name="${repo#*/}" -F number="$n" \
+    -f query="$_QFF_EDITS_QUERY" 2>/dev/null </dev/null) \
+    || { echo "edit check failed"; return 1; }
+  # -e: an empty answer produces no output at all, which must fail (a clean
+  # answer prints an empty string, which -e accepts).
+  reason=$(printf '%s' "$raw" | jq -r -e --arg o "$QFF_OWNER" --arg t "$QFF_TRUSTED_COMMENTERS" \
+    "$_QFF_EDITS_JQ" 2>/dev/null) || { echo "edit check failed"; return 1; }
+  if [[ -n $reason ]]; then echo "$reason"; return 1; fi
+  return 0
+}
+
 # Why an issue must NOT be claimed, or nothing when it may be. rc 0 and
 # silent: eligible. rc 1 and one line on stdout: the first reason that applies,
 # checked cheapest-first in this order:
@@ -178,12 +275,14 @@ qff_foreign_commenter() {
 #   label <factory:x>         the factory already touched it
 #   no beads                  the checkout has no beads database
 #   comment by <login>        someone but the owner / a trusted bot commented
+#   edited by <login> | comment edited by <login> | too many edits |
+#   edit check failed         see qff_edit_reason
 #   local branch <b>          a local branch <n> / <n>-* — the owner is on it
 #   remote branch <b>         origin has refs/heads/<n>-* (e.g. the CI router)
 #   open PR #<m>              an open PR whose head is <n> / <n>-*
 # A failing check never means "eligible": it is a skip whose reason names the
-# check (issue unreadable, comments unavailable, local branch check failed,
-# remote check failed, PR check failed).
+# check (issue unreadable, comments unavailable, edit check failed, local
+# branch check failed, remote check failed, PR check failed).
 qff_skip_reason() {
   local repo="${1-}" n="${2-}" checkout="${3-}" json="${4-}"
   local login label out b m crc
@@ -212,6 +311,10 @@ qff_skip_reason() {
     *) echo "comments unavailable"; return 1 ;;
   esac
 
+  if ! out=$(qff_edit_reason "$repo" "$n"); then
+    echo "${out:-edit check failed}"; return 1
+  fi
+
   out=$(git -C "$checkout" for-each-ref --format='%(refname:short)' \
     "refs/heads/$n" "refs/heads/$n-*" 2>/dev/null) \
     || { echo "local branch check failed"; return 1; }
@@ -230,8 +333,9 @@ qff_skip_reason() {
 
   out=$(gh pr list -R "$repo" --state open --json number,headRefName --limit 200 2>/dev/null) \
     || { echo "PR check failed"; return 1; }
-  m=$(printf '%s' "$out" | jq -r --arg n "$n" \
-    '[.[] | select((.headRefName // "") as $h | $h == $n or ($h | startswith($n + "-")))][0].number // empty' \
+  m=$(printf '%s' "$out" | jq -r -e --arg n "$n" \
+    'if type != "array" then error("not a list") else
+       ([.[] | select((.headRefName // "") as $h | $h == $n or ($h | startswith($n + "-")))][0].number // "") end' \
     2>/dev/null) || { echo "PR check failed"; return 1; }
   if [[ -n $m ]]; then echo "open PR #$m"; return 1; fi
   return 0
@@ -277,6 +381,9 @@ qff_next_issue() {
     raw=$(gh search issues --owner "$QFF_OWNER" --label quick-fix --state open \
       --json repository,number,author,labels,createdAt --limit 100) \
       || { qff_log "search failed"; return 2; }
+    if ! printf '%s' "$raw" | jq -e 'type == "array"' >/dev/null 2>&1; then
+      qff_log "search output unreadable"; return 2
+    fi
     # One "<repo>\t<n>\t<compact issue json>" line per issue, oldest first.
     # Compact JSON holds no raw tab or newline, so the line splits safely.
     sorted=$(printf '%s' "$raw" | jq -r '
