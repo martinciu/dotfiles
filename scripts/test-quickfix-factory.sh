@@ -61,7 +61,7 @@ echo
 echo "bin/_quickfix-factory"
 echo "─────────────────────"
 
-# ─── hermetic environment (R11) ─────────────
+# ─── hermetic environment ───────────────────
 ORIG_PATH="$PATH"
 T=$(mktemp -d "${TMPDIR:-/tmp}/qff-test.XXXXXX") || exit 1
 trap 'rm -rf "$T"' EXIT
@@ -84,7 +84,7 @@ else
 fi
 
 # ─── shared shim + fixture helpers ──────────
-# Tasks that extend this file reuse these. new_world makes a fresh shim dir
+# Later sections reuse these. new_world makes a fresh shim dir
 # ($SHIM) holding gh / sesh / bd shims, puts it first on PATH and clears the
 # state + log dirs. Shims log every call to <shim>.log under $SHIM.
 #
@@ -239,6 +239,11 @@ out=$(env -i HOME=/nohome PATH="$ORIG_PATH" QFF_OWNER=bob QFF_NO_MERGE=foo QFF_D
   'source "$1"; printf "%s|%s|%s" "$QFF_OWNER" "$QFF_NO_MERGE" "$QFF_DAILY_CAP"' _ "$LIB")
 assert_eq "$out" "bob|foo|9" "defaults: env overrides win"
 
+out=$(env -i HOME=/nohome PATH="$ORIG_PATH" QFF_TRUSTED_COMMENTERS= QFF_NO_MERGE= "$BASH" -c \
+  'source "$1"; printf "[%s][%s]" "$QFF_TRUSTED_COMMENTERS" "$QFF_NO_MERGE"' _ "$LIB")
+assert_eq "$out" "[][gruppo dotfiles]" \
+  "defaults: QFF_TRUSTED_COMMENTERS set-but-empty stays empty (trust nobody); other empty knobs get their default"
+
 mkdir -p "$T/h2"
 env -i HOME="$T/h2" PATH="$ORIG_PATH" "$BASH" -c 'source "$1"' _ "$LIB"
 assert_eq "$(ls -A "$T/h2")" "" "defaults: sourcing creates no directories"
@@ -348,6 +353,10 @@ qff_may_merge dotfiles; assert_eq "$?" "1" "may_merge: dotfiles -> rc 1"
 qff_may_merge ccpulse;  assert_eq "$?" "0" "may_merge: ccpulse -> rc 0"
 qff_may_merge gruppo-x; assert_eq "$?" "0" "may_merge: a name that merely starts with a listed one -> rc 0"
 qff_may_merge martinciu/gruppo; assert_eq "$?" "1" "may_merge: owner/repo form is reduced to the repo name -> rc 1"
+qff_may_merge "";       assert_eq "$?" "1" "may_merge: empty name -> rc 1 (never mergeable)"
+qff_may_merge "x/";     assert_eq "$?" "1" "may_merge: a name that reduces to nothing -> rc 1"
+( QFF_NO_MERGE="martinciu/dotfiles foo"; qff_may_merge dotfiles ); assert_eq "$?" "1" "may_merge: owner/repo entries in the list match the bare repo name"
+( QFF_NO_MERGE="martinciu/dotfiles"; qff_may_merge martinciu/ccpulse ); assert_eq "$?" "0" "may_merge: ... and not other repos"
 ( QFF_NO_MERGE="foo"; qff_may_merge gruppo ); assert_eq "$?" "0" "may_merge: QFF_NO_MERGE override replaces the list"
 ( QFF_NO_MERGE="foo bar"; qff_may_merge bar ); assert_eq "$?" "1" "may_merge: QFF_NO_MERGE override is a space-separated word list"
 
@@ -399,10 +408,72 @@ out=$(qff_checkout_for ""); rc=$?
 assert_eq "$rc:$out" "1:" "checkout_for: empty argument -> empty, rc 1"
 touch "$SHIM/sesh.fail"
 out=$(qff_checkout_for martinciu/ccpulse); rc=$?
-assert_eq "$rc:$out" "1:" "checkout_for: sesh failing -> empty, rc 1"
+assert_eq "$rc:$out" "2:" "checkout_for: sesh failing -> empty, rc 2 (distinct from 'no such project')"
 out=$(qff_project_for "$C_CCP"); rc=$?
 assert_eq "$rc:$out" "1:" "project_for: sesh failing -> empty, rc 1"
 rm -f "$SHIM/sesh.fail"
+printf '%s' 'not json' >"$SHIM/sesh.json"
+out=$(qff_checkout_for martinciu/ccpulse); rc=$?
+assert_eq "$rc:$out" "2:" "checkout_for: unparseable sesh output -> empty, rc 2"
+
+# ─── section: qff_comment_reason ────────────
+echo
+echo "qff_comment_reason"
+
+new_world
+cr() { qff_comment_reason martinciu/ccpulse 547; }
+out=$(cr); rc=$?
+assert_eq "$rc:$out" "0:" "comments: no comments at all -> clean (rc 0, silent)"
+assert_contains "$(cat "$SHIM/gh.log")" "api repos/martinciu/ccpulse/issues/547/comments --paginate" \
+  "comments: read via 'gh api repos/<repo>/issues/<n>/comments --paginate'"
+set_comments "" martinciu "claude[bot]"
+out=$(cr); rc=$?
+assert_eq "$rc:$out" "0:" "comments: owner + claude[bot] only -> clean"
+set_comments "" martinciu bob "claude[bot]"
+out=$(cr); rc=$?
+assert_eq "$rc:$out" "1:comment by bob" "comments: a foreign commenter -> rc 1, 'comment by bob'"
+set_comments "" bob mallory
+out=$(cr); assert_eq "$out" "comment by bob" "comments: the first foreign commenter is named"
+printf '%s' '[{"user":{"login":"martinciu"}}][{"user":{"login":"bob"}}]' >"$SHIM/comments.json"
+out=$(cr); rc=$?
+assert_eq "$rc:$out" "1:comment by bob" "comments: a foreign commenter on a later page is found"
+printf '%s' '[{"user":null}]' >"$SHIM/comments.json"
+out=$(cr); rc=$?
+assert_eq "$rc:$out" "1:comment by unknown" "comments: a comment with no user is not trusted"
+rm -f "$SHIM/comments.json"
+touch "$SHIM/comments.fail"
+out=$(cr 2>&1); rc=$?
+assert_eq "$rc:$out" "1:comments unavailable" "comments: gh api fails (non-zero + stderr) -> rc 1, 'comments unavailable'"
+rm -f "$SHIM/comments.fail"
+for bad in '' 'not json' '{"message":"Not Found"}' '[][{"user":{"login":"martinciu"}}'; do
+  printf '%s' "$bad" >"$SHIM/comments.json"
+  out=$(cr); rc=$?
+  assert_eq "$rc:$out" "1:comments unavailable" "comments: answer '${bad:-<empty>}' -> 'comments unavailable' (never read as no comments)"
+done
+rm -f "$SHIM/comments.json"
+out=$(qff_comment_reason martinciu 547); rc=$?
+assert_eq "$rc:$out" "1:comments unavailable" "comments: repo without an owner -> 'comments unavailable'"
+out=$(qff_comment_reason martinciu/ccpulse 5x); rc=$?
+assert_eq "$rc:$out" "1:comments unavailable" "comments: non-numeric issue number -> 'comments unavailable'"
+set_comments "" "helper[bot]" other
+out=$(QFF_TRUSTED_COMMENTERS="helper[bot] other" cr); rc=$?
+assert_eq "$rc:$out" "0:" "comments: QFF_TRUSTED_COMMENTERS override is a word list"
+out=$(QFF_TRUSTED_COMMENTERS="helper[bot]" cr); rc=$?
+assert_eq "$rc:$out" "1:comment by other" "comments: ... and replaces the default trusted list"
+set_comments "" martinciu "claude[bot]"
+out=$(QFF_TRUSTED_COMMENTERS="" cr); rc=$?
+assert_eq "$rc:$out" "1:comment by claude[bot]" "comments: QFF_TRUSTED_COMMENTERS set-but-empty distrusts every bot"
+set_comments "" martinciu
+out=$(QFF_TRUSTED_COMMENTERS="" cr); rc=$?
+assert_eq "$rc:$out" "0:" "comments: ... and the owner is always trusted"
+# The contract is rc 0 = clean, so the safe call shape is `if ! r=$(…)`.
+set_comments "" bob
+if ! r=$(cr); then v="blocked: $r"; else v="clean"; fi
+assert_eq "$v" "blocked: comment by bob" "comments: 'if ! r=\$(qff_comment_reason …)' blocks a foreign commenter"
+touch "$SHIM/comments.fail"
+if ! r=$(cr); then v="blocked: $r"; else v="clean"; fi
+assert_eq "$v" "blocked: comments unavailable" "comments: ... and an unreadable thread"
+rm -f "$SHIM/comments.fail"
 
 # ─── section: qff_skip_reason ───────────────
 echo
@@ -434,13 +505,27 @@ assert_eq "$rc:$out" "1:no beads" "skip: bd status fails in the checkout -> 'no 
 rm -f "$SHIM/bd.fail"
 assert_contains "$(cat "$SHIM/bd.log")" "-C $CO status" "skip: beads probed with 'bd -C <checkout> status'"
 
+# The checkout must be a real directory before anything runs in it.
+out=$(qff_skip_reason martinciu/ccpulse 547 "" "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:no checkout" "skip: empty checkout argument -> 'no checkout'"
+out=$(qff_skip_reason martinciu/ccpulse 547 "$T/does-not-exist" "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:no checkout" "skip: checkout that is not a directory -> 'no checkout'"
+out=$(qff_skip_reason martinciu/ccpulse 547 "" "$(issue_obj martinciu/ccpulse 547 someone 2026-11-01T10:00:00Z quick-fix)"); rc=$?
+assert_eq "$rc:$out" "1:author someone" "skip order: author before no-checkout"
+
+# `labels` missing or not a list is an unreadable issue, not "no labels".
+for shape in 'del(.labels)' '.labels = null' '.labels = "quick-fix"'; do
+  out=$(skip "$(jq -c "$shape" <<<"$J_OK")"); rc=$?
+  assert_eq "$rc:$out" "1:issue unreadable" "skip: issue JSON with labels ($shape) -> 'issue unreadable'"
+done
+
 set_comments "" bob
 out=$(skip "$J_OK"); rc=$?
 assert_eq "$rc:$out" "1:comment by bob" "skip: foreign comment -> 'comment by bob'"
-set_comments "" martinciu claude[bot]
+set_comments "" martinciu "claude[bot]"
 out=$(skip "$J_OK"); rc=$?
 assert_eq "$rc:$out" "0:" "skip: owner + claude[bot] comments -> still eligible"
-set_comments "" martinciu claude[bot] bob claude[bot]
+set_comments "" martinciu "claude[bot]" bob "claude[bot]"
 out=$(skip "$J_OK"); rc=$?
 assert_eq "$rc:$out" "1:comment by bob" "skip: a foreign comment among trusted ones is still found"
 printf '%s' '[{"user":{"login":"martinciu"}}][{"user":{"login":"bob"}}]' >"$SHIM/comments.json"
@@ -449,9 +534,9 @@ assert_eq "$rc:$out" "1:comment by bob" "skip: paginated comments (arrays back t
 printf '%s' '[{"user":null}]' >"$SHIM/comments.json"
 out=$(skip "$J_OK"); rc=$?
 assert_eq "$rc:$out" "1:comment by unknown" "skip: a comment with no user is not trusted"
-( QFF_TRUSTED_COMMENTERS="helper[bot] other"; set_comments "" helper[bot] other
+( QFF_TRUSTED_COMMENTERS="helper[bot] other"; set_comments "" "helper[bot]" other
   skip "$J_OK" >/dev/null ); assert_eq "$?" "0" "skip: QFF_TRUSTED_COMMENTERS override is a word list"
-( QFF_TRUSTED_COMMENTERS="helper[bot]"; set_comments "" claude[bot]
+( QFF_TRUSTED_COMMENTERS="helper[bot]"; set_comments "" "claude[bot]"
   skip "$J_OK" >/dev/null ); assert_eq "$?" "1" "skip: ... and replaces the default trusted list"
 rm -f "$SHIM/comments.json"
 assert_contains "$(cat "$SHIM/gh.log")" "api repos/martinciu/ccpulse/issues/547/comments --paginate" \
@@ -468,6 +553,26 @@ fresh_co; git -C "$CO" push -q origin main:refs/heads/547-x
 out=$(skip "$J_OK"); rc=$?
 assert_eq "$rc:$out" "1:remote branch 547-x" "skip: origin has refs/heads/547-x -> 'remote branch 547-x'"
 
+# ls-remote runs with no prompts and a bounded ssh (launchd has no terminal).
+REAL_GIT=$(command -v git)
+GS=$(mktemp -d "$T/gitshim.XXXXXX")
+cat >"$GS/git" <<SHIM
+#!/opt/homebrew/bin/bash
+case "\$*" in *ls-remote*) { echo "SSH=\${GIT_SSH_COMMAND-<unset>}"; echo "PROMPT=\${GIT_TERMINAL_PROMPT-<unset>}"; } >"$GS/ls-remote.env" ;; esac
+exec "$REAL_GIT" "\$@"
+SHIM
+chmod +x "$GS/git"
+fresh_co
+( PATH="$GS:$PATH"; unset GIT_SSH_COMMAND GIT_TERMINAL_PROMPT; skip "$J_OK" >/dev/null )
+env_seen=$(cat "$GS/ls-remote.env" 2>/dev/null)
+assert_contains "$env_seen" "BatchMode=yes" "remote check: ssh runs in BatchMode (no password / host-key prompt)"
+assert_contains "$env_seen" "ConnectTimeout=15" "remote check: ssh connect is bounded"
+assert_contains "$env_seen" "ServerAliveInterval=15" "remote check: a dead connection is detected"
+assert_contains "$env_seen" "PROMPT=0" "remote check: GIT_TERMINAL_PROMPT=0"
+rm -f "$GS/ls-remote.env"
+( PATH="$GS:$PATH"; export GIT_SSH_COMMAND="my-ssh -v"; skip "$J_OK" >/dev/null )
+assert_contains "$(cat "$GS/ls-remote.env" 2>/dev/null)" "SSH=my-ssh -v" "remote check: a caller's own GIT_SSH_COMMAND is left alone"
+
 fresh_co; printf '%s' '[{"number":88,"headRefName":"547-y"}]' >"$SHIM/prs.json"
 out=$(skip "$J_OK"); rc=$?
 assert_eq "$rc:$out" "1:open PR #88" "skip: open PR with head 547-y -> 'open PR #88'"
@@ -478,7 +583,7 @@ assert_contains "$(cat "$SHIM/gh.log")" "pr list -R martinciu/ccpulse --state op
   "skip: PRs read via 'gh pr list -R <repo> --state open --json number,headRefName'"
 rm -f "$SHIM/prs.json"
 
-# Anchored matching (R15 spirit): look-alike branches / heads must not count.
+# Anchored matching: look-alike branches / heads must not count.
 fresh_co
 git -C "$CO" branch 5470-foo
 git -C "$CO" branch 5471
@@ -516,7 +621,7 @@ git -C "$CO" push -q origin --delete 547-b
 out=$(skip "$J_OK"); assert_eq "$out" "open PR #5" "skip order: open PR last"
 rm -f "$SHIM/prs.json"
 
-# Fail closed (R16): a failing check is never "eligible".
+# Fail closed: a failing check is never "eligible".
 fresh_co
 touch "$SHIM/comments.fail"
 out=$(skip "$J_OK"); rc=$?
@@ -641,6 +746,16 @@ set_graphql ".comments.nodes[0].userContentEdits.nodes = [{editor: null}]"
 out=$(edit); rc=$?
 assert_eq "$rc:$out" "1:comment edited by ghost" "edits: comment edited by a deleted user -> 'comment edited by ghost'"
 
+# Odd node shapes are an unreadable answer, not "no edits".
+for shape in '.timelineItems.nodes = [null]' '.timelineItems.nodes = ["x"]' '.userContentEdits.nodes = [null]' '.comments.nodes = [null]' '.comments.nodes[0].userContentEdits.nodes = [null]'; do
+  set_graphql "$shape"
+  out=$(edit); rc=$?
+  assert_eq "$rc:$out" "1:edit check failed" "edits: $shape -> 'edit check failed'"
+done
+set_graphql "$(comment_with "$UO" "$BOT_CLAUDE" "$BOT_CLAUDE")"
+out=$(QFF_TRUSTED_COMMENTERS="" edit); rc=$?
+assert_eq "$rc:$out" "1:comment edited by claude[bot]" "edits: QFF_TRUSTED_COMMENTERS set-but-empty distrusts the bot's comment edit"
+
 # Truncated histories can't be proven clean.
 for where in '.userContentEdits' '.timelineItems' '.comments' '.comments.nodes[0].userContentEdits'; do
   set_graphql "$where.pageInfo.hasNextPage = true"
@@ -737,6 +852,17 @@ out=$(qff_next_issue)
 assert_eq "$out" "martinciu/ccpulse${TAB}10${TAB}$CO_CCP" "next: an issue in a repo without a checkout is passed over"
 assert_contains "$(cat "$QFF_LOG_DIR/factory.log")" "skip: martinciu/ghost#5 $EM no checkout" "next: logs 'no checkout'"
 
+# sesh itself failing is a factory failure (rc 2), not "no checkout" for everything.
+rm -rf "$QFF_LOG_DIR"
+set_search "$(issue_obj martinciu/ccpulse 10 martinciu 2026-11-01T00:00:00Z quick-fix)"
+touch "$SHIM/sesh.fail"
+out=$(qff_next_issue); rc=$?
+assert_eq "$rc:$out" "2:" "next: sesh list fails -> rc 2, empty stdout"
+log=$(cat "$QFF_LOG_DIR/factory.log")
+assert_contains "$log" "sesh list failed" "next: ... and says why"
+assert_not_contains "$log" "no checkout" "next: ... instead of logging 'no checkout' per issue"
+rm -f "$SHIM/sesh.fail"
+
 # a fail-closed check inside the filter → the issue is skipped, not claimed.
 rm -rf "$QFF_LOG_DIR"
 set_search "$(issue_obj martinciu/ccpulse 10 martinciu 2026-11-01T00:00:00Z quick-fix)"
@@ -800,7 +926,7 @@ out=$(qff_next_issue --issue martinciu/stranger#3); rc=$?
 assert_eq "$rc:$out" "0:" "next: --issue in a repo without a checkout -> nothing"
 assert_contains "$(cat "$QFF_LOG_DIR/factory.log")" "skip: martinciu/stranger#3 $EM no checkout" "next: --issue 'no checkout' is logged"
 
-# ─── section: strict mode + call shapes (R17) ──
+# ─── section: strict mode + call shapes ─────
 # The functions run inside `x=$(…) || …` and under the caller's
 # `set -euo pipefail`, where errexit is off or fatal respectively — so each
 # failing check must be handled explicitly. The child script exercises both.
@@ -820,6 +946,8 @@ qff_may_merge ccpulse
 echo "may-ccpulse=ok"
 reason=$(qff_skip_reason martinciu/ccpulse 547 "$checkout" "$json") && rc=0 || rc=$?
 echo "skip=$rc:$reason"
+if c=$(qff_comment_reason martinciu/ccpulse 547); then echo "comment=clean"; else echo "comment=$c"; fi
+if e=$(qff_edit_reason martinciu/ccpulse 547); then echo "edit=clean"; else echo "edit=$e"; fi
 rc=0; line=$(qff_next_issue 2>/dev/null) || rc=$?
 echo "next=$rc:$line"
 CHILD
@@ -836,6 +964,8 @@ assert_contains "$out" "classify-none=none" "strict: classify 'none' does not tr
 assert_contains "$out" "may=no" "strict: may_merge rc 1 is catchable"
 assert_contains "$out" "may-ccpulse=ok" "strict: may_merge rc 0 leaves the script alive"
 assert_contains "$out" "skip=0:" "strict: skip_reason eligible via \$(…) && … || …"
+assert_contains "$out" "comment=clean" "strict: comment_reason clean under 'if c=\$(…)'"
+assert_contains "$out" "edit=clean" "strict: edit_reason clean under 'if e=\$(…)'"
 assert_contains "$out" "next=0:martinciu/ccpulse${TAB}547${TAB}$CO" "strict: next_issue prints the eligible issue"
 
 out=$(run_strict "$(issue_obj martinciu/ccpulse 547 someone 2026-11-01T00:00:00Z quick-fix)")
@@ -843,6 +973,7 @@ assert_contains "$out" "skip=1:author someone" "strict: skip_reason rc 1 + reaso
 
 touch "$SHIM/comments.fail"
 out=$(run_strict "$J_OK")
+assert_contains "$out" "comment=comments unavailable" "strict: comment_reason failing gh -> reason, script survives"
 assert_contains "$out" "skip=1:comments unavailable" "strict: a failing gh inside \$(…) || … still fails closed"
 assert_contains "$out" "next=0:" "strict: next_issue with a failing check -> rc 0, nothing"
 assert_not_contains "$out" "next=0:martinciu" "strict: ... and claims nothing"

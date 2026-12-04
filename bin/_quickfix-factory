@@ -13,13 +13,15 @@
 #   qff_classify <result_text>     the run's last `FACTORY:` line, parsed:
 #                                  merge-ready <PR> | needs-you <PR> <reason>
 #                                  | stopped <reason> | none
-#   qff_may_merge <repo_name>      rc 0 unless the repo is on QFF_NO_MERGE
+#   qff_may_merge <repo_name>      rc 0 unless the repo is on QFF_NO_MERGE (an
+#                                  empty name is never mergeable)
 #   qff_project_for <checkout>     sesh project Name for a checkout Path
 #   qff_checkout_for <owner/repo>  the sesh checkout whose origin is that repo
-#   qff_foreign_commenter <owner/repo> <n>
-#                                  rc 0 + login of the first comment by anyone
-#                                  but the owner / a trusted bot; 1 none; 2 the
-#                                  comments could not be read
+#                                  (rc 1: none; rc 2: sesh itself failed)
+#   qff_comment_reason <owner/repo> <n>
+#                                  rc 0 silent when every comment is by the owner
+#                                  or a trusted commenter; else rc 1 + reason
+#                                  (fails closed)
 #   qff_edit_reason <owner/repo> <n>
 #                                  rc 0 silent when the issue and its comments
 #                                  were only ever edited by trusted people; else
@@ -32,7 +34,12 @@
 # Conventions:
 #   • Every QFF_* knob has its default HERE (`: "${QFF_X:=default}"`), so the
 #     CLI and the tests share them; the environment overrides any of them.
-#     Sourcing creates nothing on disk.
+#     An empty value falls back to the default, except QFF_TRUSTED_COMMENTERS:
+#     set-but-empty means "trust nobody but the owner" (only an unset variable
+#     gets the default, claude[bot]). Sourcing creates nothing on disk.
+#   • qff_comment_reason, qff_edit_reason and qff_skip_reason share one
+#     contract: rc 0 and silent when clean, else rc 1 and the reason on stdout.
+#     Call them as `if ! reason=$(qff_…); then …` — never `if reason=$(…)`.
 #   • The library never calls `set -e` / `exit` — it `return`s. Every function
 #     is correct under the caller's `set -euo pipefail` AND when called as
 #     `x=$(qff_fn …) || …` (errexit is off inside both), so each command whose
@@ -49,7 +56,7 @@
 : "${QFF_TIMEOUT:=5400}"
 : "${QFF_STATE_DIR:=$HOME/.config/quickfix-factory}"
 : "${QFF_LOG_DIR:=$HOME/Library/Logs/quickfix-factory}"
-: "${QFF_TRUSTED_COMMENTERS:=claude[bot]}"
+: "${QFF_TRUSTED_COMMENTERS=claude[bot]}"   # no colon: set-but-empty stays empty
 : "${QFF_BIN_DIR:=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")}"
 
 # Append "<date> <time> <msg>" to $QFF_LOG_DIR/factory.log. A diagnostic must
@@ -93,15 +100,17 @@ qff_classify() {
 }
 
 # rc 1 when <repo_name> is a word of $QFF_NO_MERGE (repos the factory may
-# open PRs for but never merge), else 0. An "owner/repo" argument is reduced
-# to its repo name, so a caller's slip fails safe rather than open.
+# open PRs for but never merge), else 0. "owner/repo" is accepted on either
+# side and reduced to the repo name, so a caller's (or a config's) slip fails
+# safe rather than open; an empty name is never mergeable.
 qff_may_merge() {
   local repo="${1-}" w
   local -a words
   repo=${repo##*/}
+  if [[ -z $repo ]]; then return 1; fi
   read -ra words <<<"$QFF_NO_MERGE" || true
   for w in "${words[@]}"; do
-    if [[ $w == "$repo" ]]; then return 1; fi
+    if [[ ${w##*/} == "$repo" ]]; then return 1; fi
   done
   return 0
 }
@@ -122,14 +131,15 @@ qff_project_for() {
 # https, with or without .git, case-insensitive. The match is anchored on the
 # whole repo name (martinciu/ccpulse never matches martinciu/ccpulse-x) and
 # literal ('.' is not a wildcard). Entries that aren't git repos are ignored.
-# Empty + rc 1 when there is none.
+# Empty + rc 1 when there is none; empty + rc 2 when sesh itself fails (so
+# callers can tell "no such project" from "can't look").
 qff_checkout_for() {
   local slug="${1-}" json listed path url
   local -a paths
   if [[ -z $slug ]]; then return 1; fi
   slug=${slug,,}
-  json=$(sesh list -c -j 2>/dev/null) || return 1
-  listed=$(printf '%s' "$json" | jq -r '.[] | .Path // empty' 2>/dev/null) || return 1
+  json=$(sesh list -c -j 2>/dev/null) || return 2
+  listed=$(printf '%s' "$json" | jq -r '.[] | .Path // empty' 2>/dev/null) || return 2
   mapfile -t paths <<<"$listed"
   for path in "${paths[@]}"; do
     if [[ -z $path ]]; then continue; fi
@@ -158,25 +168,24 @@ _qff_trusted_login() {
   return 1
 }
 
-# The first comment on <owner/repo>#<n> by anyone but the owner / a trusted
-# commenter. rc 0 + its login on stdout; rc 1 + nothing when every comment is
-# trusted; rc 2 when the comments could not be read (callers fail closed).
-qff_foreign_commenter() {
+# rc 0 and silent when every comment on <owner/repo>#<n> was written by the
+# owner or a trusted commenter. Else rc 1 + one reason: "comment by <login>"
+# (the first other author) or "comments unavailable" (API error or an odd
+# answer: an unreadable thread is never taken for an empty one).
+qff_comment_reason() {
   local repo="${1-}" n="${2-}" raw logins login
-  raw=$(gh api "repos/$repo/issues/$n/comments" --paginate 2>/dev/null) || return 2
-  # The stream of pages must be non-empty and all arrays: an empty or odd
-  # answer is "unavailable", never "no comments".
+  if [[ $repo != */* || ! $n =~ ^[0-9]+$ ]]; then echo "comments unavailable"; return 1; fi
+  raw=$(gh api "repos/$repo/issues/$n/comments" --paginate 2>/dev/null </dev/null) \
+    || { echo "comments unavailable"; return 1; }
+  # The stream of pages must be non-empty and all arrays.
   logins=$(printf '%s' "$raw" | jq -r -s \
     'if length > 0 and all(.[]; type == "array") then .[][] | (.user.login // "unknown") else error("bad shape") end' \
-    2>/dev/null) || return 2
+    2>/dev/null) || { echo "comments unavailable"; return 1; }
   while IFS= read -r login; do
     if [[ -z $login ]]; then continue; fi
-    if ! _qff_trusted_login "$login"; then
-      printf '%s\n' "$login"
-      return 0
-    fi
+    if ! _qff_trusted_login "$login"; then echo "comment by $login"; return 1; fi
   done <<<"$logins"
-  return 1
+  return 0
 }
 
 # One GraphQL query for everything that can change an issue's content after
@@ -223,22 +232,23 @@ def who:
   elif .__typename == "Bot" then ((.login // "ghost") + "[bot]")
   else (.login // "ghost") end;
 def arr: if type == "array" then .[] else error("not an array") end;
+def objs: arr | if type == "object" then . else error("not an object") end;
 def more: if type == "boolean" then . else error("no pageInfo") end;
 if .errors then error("graphql errors") else . end
 | .data.repository.issue as $i
 | if ($i | type) != "object" then error("no issue") else . end
 | ([$o] + [$t | match("\\S+"; "g").string]) as $okc
 | [ ($i.editor | select(. != null) | who),
-    ($i.userContentEdits.nodes | arr | .editor | who),
-    ($i.timelineItems.nodes | arr | select(type == "object" and has("actor")) | .actor | who)
+    ($i.userContentEdits.nodes | objs | .editor | who),
+    ($i.timelineItems.nodes | objs | select(has("actor")) | .actor | who)
   ] as $issue_editors
-| [ ($i.comments.nodes | arr
+| [ ($i.comments.nodes | objs
     | ((.editor | select(. != null) | who),
-       (.userContentEdits.nodes | arr | .editor | who))) ] as $comment_editors
+       (.userContentEdits.nodes | objs | .editor | who))) ] as $comment_editors
 | [ ($i.userContentEdits.pageInfo.hasNextPage | more),
     ($i.timelineItems.pageInfo.hasNextPage | more),
     ($i.comments.pageInfo.hasNextPage | more),
-    ($i.comments.nodes | arr | .userContentEdits.pageInfo.hasNextPage | more)
+    ($i.comments.nodes | objs | .userContentEdits.pageInfo.hasNextPage | more)
   ] | any as $truncated
 | ([$issue_editors[] | select(. != $o)][0]) as $bad_issue
 | ([$comment_editors[] | select(. as $w | any($okc[]; . == $w) | not)][0]) as $bad_comment
@@ -273,6 +283,7 @@ qff_edit_reason() {
 # checked cheapest-first in this order:
 #   author <login>            not written by the owner
 #   label <factory:x>         the factory already touched it
+#   no checkout               the checkout argument is empty / not a directory
 #   no beads                  the checkout has no beads database
 #   comment by <login>        someone but the owner / a trusted bot commented
 #   edited by <login> | comment edited by <login> | too many edits |
@@ -285,7 +296,7 @@ qff_edit_reason() {
 # branch check failed, remote check failed, PR check failed).
 qff_skip_reason() {
   local repo="${1-}" n="${2-}" checkout="${3-}" json="${4-}"
-  local login label out b m crc
+  local login label out b m
   if [[ ! $n =~ ^[0-9]+$ ]]; then echo "bad issue number"; return 1; fi
 
   if ! printf '%s' "$json" | jq -e 'type == "object"' >/dev/null 2>&1; then
@@ -295,21 +306,21 @@ qff_skip_reason() {
     || { echo "issue unreadable"; return 1; }
   if [[ $login != "$QFF_OWNER" ]]; then echo "author ${login:-unknown}"; return 1; fi
 
+  # A missing / non-list `labels` is unreadable, not "no labels".
   label=$(printf '%s' "$json" | jq -r \
-    '[(.labels // [])[] | (.name // "") | select(startswith("factory:"))][0] // empty' 2>/dev/null) \
+    '[(.labels | if type == "array" then .[] else error("labels not a list") end)
+      | (.name // "") | select(startswith("factory:"))][0] // empty' 2>/dev/null) \
     || { echo "issue unreadable"; return 1; }
   if [[ -n $label ]]; then echo "label $label"; return 1; fi
 
+  if [[ -z $checkout || ! -d $checkout ]]; then echo "no checkout"; return 1; fi
   if ! bd -C "$checkout" status >/dev/null 2>&1 </dev/null; then
     echo "no beads"; return 1
   fi
 
-  if login=$(qff_foreign_commenter "$repo" "$n"); then crc=0; else crc=$?; fi
-  case $crc in
-    0) echo "comment by $login"; return 1 ;;
-    1) ;;
-    *) echo "comments unavailable"; return 1 ;;
-  esac
+  if ! out=$(qff_comment_reason "$repo" "$n"); then
+    echo "${out:-comments unavailable}"; return 1
+  fi
 
   if ! out=$(qff_edit_reason "$repo" "$n"); then
     echo "${out:-edit check failed}"; return 1
@@ -322,7 +333,14 @@ qff_skip_reason() {
   if [[ -n $b ]]; then echo "local branch $b"; return 1; fi
 
   # The FULL ref glob: a bare "<n>-*" also matches refs/heads/foo/<n>-z.
-  out=$(GIT_TERMINAL_PROMPT=0 git -C "$checkout" ls-remote --heads origin \
+  # Under launchd there is no terminal to answer a credential or host-key
+  # prompt: never prompt, and bound a dead connection (unless the caller
+  # already chose its own GIT_SSH_COMMAND).
+  local -a gitenv=(GIT_TERMINAL_PROMPT=0)
+  if [[ -z ${GIT_SSH_COMMAND-} ]]; then
+    gitenv+=("GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2")
+  fi
+  out=$(env "${gitenv[@]}" git -C "$checkout" ls-remote --heads origin \
     "refs/heads/$n-*" 2>/dev/null </dev/null) \
     || { echo "remote check failed"; return 1; }
   b=${out%%$'\n'*}
@@ -342,8 +360,8 @@ qff_skip_reason() {
 }
 
 # The oldest eligible issue, as one line "<owner/repo>\t<n>\t<checkout>"; rc 0
-# and nothing when none is eligible; rc 2 when the search / `issue view`
-# itself failed (or the arguments are wrong). Each skipped issue is logged:
+# and nothing when none is eligible; rc 2 when the search / `issue view` /
+# `sesh list` itself failed (or the arguments are wrong). Each skipped issue is logged:
 # "skip: <owner/repo>#<n> — <reason>", including "no checkout" (no sesh entry
 # for its repo). Stops at the first eligible issue.
 #
@@ -397,7 +415,10 @@ qff_next_issue() {
   for line in "${lines[@]}"; do
     if [[ -z $line ]]; then continue; fi
     IFS=$'\t' read -r repo n json <<<"$line"
-    if ! checkout=$(qff_checkout_for "$repo"); then
+    if checkout=$(qff_checkout_for "$repo"); then
+      :
+    else
+      if (($? >= 2)); then qff_log "sesh list failed"; return 2; fi
       qff_log "skip: $repo#$n — no checkout"
       continue
     fi
