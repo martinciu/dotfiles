@@ -1,6 +1,7 @@
 #!/opt/homebrew/bin/bash
 # s — one-command worktree + tmux session.
 # See tmp/specs/2026-04-30-s-worktree-session-design.md for design rationale.
+# S_NO_ATTACH=1: create/reuse the session but never attach (see `finish`).
 set -euo pipefail
 
 usage() {
@@ -15,6 +16,11 @@ Usage: s [<project>] [<name>]
     0 args -> fzf picker over sesh's configured projects
     1 arg  -> project=<arg>, no worktree (open project's main session)
     2 args -> project=<arg1>, name=<arg2>
+
+  Env:
+    S_NO_ATTACH=1  create/reuse the worktree + session, then print the
+                   session name and exit 0 instead of attaching/switching
+                   (for callers with no terminal)
 EOF
   exit 1
 }
@@ -77,8 +83,15 @@ bootstrap_worktree_windows() {
 
 # Final stage: switch-client (in tmux) or attach (out) to an existing session.
 # The caller is responsible for creating the session with new-session first.
+# S_NO_ATTACH=1 (headless callers, e.g. the quickfix-factory daemon, which
+# have no terminal to attach to): do neither; print the session name and
+# return 0 so the session simply exists afterwards.
 finish() {
   local session="$1"
+  if [[ ${S_NO_ATTACH:-} == 1 ]]; then
+    printf '%s\n' "$session"
+    return 0
+  fi
   if [[ -n ${TMUX:-} ]]; then
     exec tmux switch-client -t "$session"
   else

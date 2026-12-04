@@ -107,6 +107,13 @@ case "\$1" in
     fi
     exit 1
     ;;
+  attach)
+    # No terminal => the real \`tmux attach\` fails; tests opt in to that.
+    if [ -f "$d/tmux.attach_exit" ]; then
+      exit "\$(cat "$d/tmux.attach_exit")"
+    fi
+    exit 0
+    ;;
   *)
     exit 0 ;;
 esac
@@ -402,6 +409,45 @@ SHIM
   assert_contains "$log" "new-window -d -t fixproject/feature-y -c $fixture_real/.claude/worktrees/feature-y" \
     "1-arg-in fresh session opens window 2 in background at worktree path"
   rm -rf "$shimdir" "$fixture"
+
+  # ─── S_NO_ATTACH=1: create/reuse worktree + session, never attach ──
+  # Headless callers (the quickfix-factory daemon) have no terminal, so
+  # `tmux attach` would fail; the session must just exist afterwards.
+  shimdir=$(make_shimdir)
+  write_sesh_shim "$shimdir" '[{"Name":"proj","Path":"/tmp/fakerepo"}]'
+  write_tmux_shim "$shimdir"
+  cat >"$shimdir/wt" <<SHIM
+#!/opt/homebrew/bin/bash
+echo "\$@" >>"$shimdir/wt.log"
+printf '{"action":"created","branch":"feat","path":"/tmp/fakerepo/.claude/worktrees/feat"}\n'
+SHIM
+  chmod +x "$shimdir/wt"
+  echo 1 >"$shimdir/tmux.attach_exit"   # like the real tmux: no terminal, attach fails
+  out=$(env -u TMUX S_NO_ATTACH=1 PATH="$shimdir:$PATH" "$S" proj feat 2>/dev/null); rc=$?
+  assert_eq "$rc" "0" "s: S_NO_ATTACH=1, 2 args, outside tmux -> exit 0"
+  log=$(cat "$shimdir/tmux.log")
+  verdict="bad: $log"
+  if printf '%s' "$log" | grep -q -F -- "new-session -d -s proj/feat" \
+     && ! printf '%s' "$log" | grep -q -E -- "attach|switch-client"; then
+    verdict=ok
+  fi
+  assert_eq "$verdict" "ok" "s: S_NO_ATTACH=1 -> new-session logged, no attach"
+  assert_eq "$out" "proj/feat" "s: S_NO_ATTACH=1 -> session name on stdout"
+  rm -rf "$shimdir"
+
+  shimdir=$(make_shimdir)
+  write_sesh_shim "$shimdir" '[{"Name":"proj","Path":"/tmp/fakerepo"}]'
+  write_tmux_shim "$shimdir"
+  cat >"$shimdir/wt" <<SHIM
+#!/opt/homebrew/bin/bash
+echo "\$@" >>"$shimdir/wt.log"
+printf '{"action":"created","branch":"feat","path":"/tmp/fakerepo/.claude/worktrees/feat"}\n'
+SHIM
+  chmod +x "$shimdir/wt"
+  out=$(env TMUX=fake S_NO_ATTACH=1 PATH="$shimdir:$PATH" "$S" proj feat 2>&1); rc=$?
+  log=$(cat "$shimdir/tmux.log")
+  assert_not_contains "$log" "switch-client" "s: S_NO_ATTACH=1 inside tmux -> no switch-client"
+  rm -rf "$shimdir"
 fi
 
 # ─── Summary ────────────────────────────────
