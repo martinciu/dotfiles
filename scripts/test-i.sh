@@ -256,6 +256,41 @@ SHIM
   assert_contains "$out" "ap: bead t-7 exists but is closed" "ap closed+EOF -> prompt names ap"
   assert_eq "$(bead_status "$fx")" "closed" "ap closed+EOF -> bead left closed"
   rm -rf "$shimdir" "$fx" "$linkdir"
+
+  # ─── issue_prepare: bead + branch, no tmux handoff (#445) ───────────
+  # What a headless caller (quickfix-factory) runs: sourced, from the target
+  # checkout, in a subshell, stdin at EOF. stdout carries only the branch; every
+  # message goes to stderr.
+  run_prepare() {   # $1 = shimdir, $2 = fixture, $3 = stderr file, rest = issue_prepare args
+    local d="$1" fx="$2" errf="$3"
+    shift 3
+    ( cd "$fx" && env PATH="$d:$PATH" HELPER="$HELPER" \
+        /opt/homebrew/bin/bash -c 'set -euo pipefail; source "$HELPER"; issue_prepare "$@"' _ "$@" \
+        </dev/null 2>"$errf" )
+  }
+
+  fx=$(make_fixture); shimdir=$(mktemp -d); write_shims "$shimdir" "$fx"; errf=$(mktemp)
+  out=$(run_prepare "$shimdir" "$fx" "$errf" qff 7 slugx); rc=$?
+  assert_eq "$rc" "0" "issue_prepare -> exit 0"
+  assert_eq "$out" "7-slugx" "issue_prepare prints the branch (and only the branch) on stdout"
+  assert_contains "$(cat "$errf")" "qff: issue #7 → bead t-7" "issue_prepare reports on stderr"
+  assert_eq "$(bead_status "$fx")" "open" "issue_prepare creates bead t-7 open"
+  json=$(bead_json "$fx")
+  assert_contains "$json" "branch:7-slugx" "issue_prepare labels the bead"
+  assert_eq "$(cat "$shimdir/s.log" 2>/dev/null)" "" "issue_prepare never calls s"
+  rm -rf "$shimdir" "$fx" "$errf"
+
+  fx=$(make_fixture); shimdir=$(mktemp -d); write_shims "$shimdir" "$fx"; errf=$(mktemp)
+  run_prepare "$shimdir" "$fx" "$errf" qff 7 first >/dev/null
+  ( cd "$fx" && bd close t-7 >/dev/null 2>&1 )
+  out=$(run_prepare "$shimdir" "$fx" "$errf" qff 7 again); rc=$?
+  assert_eq "$rc" "1" "issue_prepare: closed bead + EOF -> exit 1"
+  assert_eq "$out" "" "issue_prepare: closed bead + EOF -> nothing on stdout"
+  assert_contains "$(cat "$errf")" "aborted" "issue_prepare: closed bead + EOF -> abort message"
+  assert_eq "$(tail -n1 "$errf")" "qff: aborted — bead t-7 left closed ('bd reopen t-7' or 'bd delete t-7' to resolve by hand)" "issue_prepare: closed bead + EOF -> the abort line is the last stderr line"
+  assert_eq "$(bead_status "$fx")" "closed" "issue_prepare: closed bead + EOF -> bead left closed"
+  assert_eq "$(cat "$shimdir/s.log" 2>/dev/null)" "" "issue_prepare: closed bead + EOF -> s never called"
+  rm -rf "$shimdir" "$fx" "$errf"
 fi
 
 # ─── Summary ────────────────────────────────

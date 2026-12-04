@@ -1,17 +1,25 @@
 #!/opt/homebrew/bin/bash
 # _issue-session — shared body of the issue-driven worktree launchers.
 #
-# SOURCED, not executed. Defines the `issue_session` function, so that `i`
-# and `ap` run the *identical* flow and differ only in their name and the
+# SOURCED, not executed. Defines `issue_session` and `issue_prepare`, so that
+# `i` and `ap` run the *identical* flow and differ only in their name and the
 # slash command they seed. Running this file directly only defines things
 # (it's linked onto PATH like every bin/* entry, harmlessly).
 #
 #   issue_session <prog> <seed> <issue> [slug]
 #     i  → issue_session i  /mc:brainstorm "$@"
 #     ap → issue_session ap /mc:autopilot  "$@"
+#   issue_prepare <prog> <issue> [slug]
+#     steps 1-2 below, without the tmux handoff — what a headless caller
+#     (quickfix-factory) runs. Prints ONLY the branch on stdout, every message
+#     on stderr; `exit`s on error, so call it in a subshell from inside the
+#     target checkout:  branch=$(issue_prepare <prog> <n> 2>err) || …
+#     A closed bead with stdin at EOF fails safe (exit 1, the "aborted" line
+#     last on stderr) — never hangs, never adopts.
 #
 # <prog> names the command in usage/error/prompt text; <seed> is the slash
 # command the session starts with. The launcher owns `set -euo pipefail`.
+# issue_session is issue_prepare plus the handoff.
 #
 # From inside a project repo:
 #   1. fetches GitHub issue <issue> via `gh` and creates a feature bead whose id
@@ -25,9 +33,9 @@
 #   2. shapes the bead for the /mc:* workflow: type=feature + a `branch:<name>`
 #      label, set in the MAIN .beads/ *before* the worktree is made so
 #      worktrunk's post-start copy-ignored carries the labelled bead in.
-#   3. hands off to `s`, which makes the worktree + tmux session and launches
-#      claude seeded with `<seed>` (no issue number — it loads the issue from
-#      the branch's feature bead).
+#   3. (issue_session only) hands off to `s`, which makes the worktree + tmux
+#      session and launches claude seeded with `<seed>` (no issue number — it
+#      loads the issue from the branch's feature bead).
 #
 # One-time per repo:  bd init --stealth --prefix <repo>-   (sets issue_prefix)
 # gh infers owner/repo from the repo's git remote; no bd github.repository or
@@ -58,23 +66,32 @@
 # back to the bare issue number.
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/_slug-from-issue"
 
-issue_session() {
-  local prog="$1" seed="$2"
-  shift 2
+# Main checkout path (works from inside a secondary worktree too — mirrors
+# bin/s). Prints it; fails with the "not in a git repo" message otherwise.
+_issue_main() {
+  local prog="$1" common
+  common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || {
+    echo "$prog: not in a git repo" >&2; return 1; }
+  (cd "$(dirname "$common")" && pwd -P)
+}
+
+# bd issue_prefix of the repo at $1 (empty when unset).
+_issue_prefix() { bd -C "$1" config get issue_prefix 2>/dev/null | tail -n1; }
+
+issue_prepare() {
+  local prog="$1"
+  shift
   # Explicit check: `${1:?}` inside a function prints bash's own
   # "<file>: line N: 1: …" format. Empty counts as missing, as `${1:?}` did.
   [[ -n "${1:-}" ]] || { echo "usage: $prog <issue-number> [slug]" >&2; exit 1; }
   # One up-front declaration, plain assignments below: `local x=$(cmd) || …`
   # would mask the guards (local itself returns 0). create_bead reads these
   # through bash's dynamic scope.
-  local n common main prefix id meta title desc url bead reply slug branch project
+  local n main prefix id meta title desc url bead reply slug branch
   n="$1"
   [[ "$n" =~ ^[0-9]+$ ]] || { echo "$prog: issue must be a number, got '$n'" >&2; exit 1; }
 
-  # Main checkout path (works from inside a secondary worktree too — mirrors bin/s).
-  common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || {
-    echo "$prog: not in a git repo" >&2; exit 1; }
-  main=$(cd "$(dirname "$common")" && pwd -P)
+  main=$(_issue_main "$prog") || exit 1
 
   bd -C "$main" status >/dev/null 2>&1 || {
     echo "$prog: beads not initialised in $main (run 'bd init --stealth --prefix <repo>- ' once)" >&2; exit 1; }
@@ -83,7 +100,7 @@ issue_session() {
   #    create the feature bead with a number-mirroring id <prefix>-<n>.
   #    Replaces `bd github pull` so we control the id (bd ids are immutable —
   #    there's no rename, so the id must be chosen at creation time).
-  prefix=$(bd -C "$main" config get issue_prefix 2>/dev/null | tail -n1)
+  prefix=$(_issue_prefix "$main")
   [[ -n "$prefix" ]] || { echo "$prog: no issue_prefix configured in $main (run 'bd init --prefix <repo>-' once)" >&2; exit 1; }
   id="${prefix}-${n}"
 
@@ -134,6 +151,21 @@ issue_session() {
 
   bd -C "$main" update "$id" --type feature >/dev/null
   bd -C "$main" label add "$id" "branch:$branch" >/dev/null
+
+  printf '%s\n' "$branch"
+}
+
+issue_session() {
+  local prog="$1" seed="$2"
+  shift 2
+  local n main id branch project
+  # issue_prepare validates everything (usage, number, repo, beads, gh) and
+  # exits non-zero on any failure, so a failed prepare never reaches `s`.
+  # stdin stays attached, so the closed-bead prompt is still interactive.
+  branch=$(issue_prepare "$prog" "$@") || exit $?
+  n="$1"
+  main=$(_issue_main "$prog") || exit 1
+  id="$(_issue_prefix "$main")-${n}"
 
   # 3. Hand off to `s` (worktree + tmux + seeded claude). `s` runs
   #    ${S_CLAUDE_CMD:-claude} in window 1; we seed <seed> (default model +
