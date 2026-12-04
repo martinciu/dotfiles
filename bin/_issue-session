@@ -84,6 +84,9 @@ issue_prepare() {
   # Explicit check: `${1:?}` inside a function prints bash's own
   # "<file>: line N: 1: …" format. Empty counts as missing, as `${1:?}` did.
   [[ -n "${1:-}" ]] || { echo "usage: $prog <issue-number> [slug]" >&2; exit 1; }
+  # errexit is off inside `$(…)` and on the left of `||` — how both callers run
+  # this — so the launcher's `set -e` does NOT cover it: every command that can
+  # fail carries its own explicit `|| { …; exit 1; }` guard below.
   # One up-front declaration, plain assignments below: `local x=$(cmd) || …`
   # would mask the guards (local itself returns 0). create_bead reads these
   # through bash's dynamic scope.
@@ -106,14 +109,16 @@ issue_prepare() {
 
   meta=$(gh issue view "$n" --json title,body,url 2>/dev/null) || {
     echo "$prog: gh issue view #$n failed (check 'gh auth status' and that #$n exists)" >&2; exit 1; }
-  title=$(jq -r '.title // ""' <<<"$meta")
-  desc=$( jq -r '.body  // ""' <<<"$meta")
-  url=$(  jq -r '.url   // ""' <<<"$meta")
+  title=$(jq -r '.title // ""' <<<"$meta") &&
+  desc=$( jq -r '.body  // ""' <<<"$meta") &&
+  url=$(  jq -r '.url   // ""' <<<"$meta") || {
+    echo "$prog: gh issue view #$n returned unparsable JSON" >&2; exit 1; }
 
   echo "$prog: issue #$n → bead $id" >&2
   create_bead() {
     bd -C "$main" create --id "$id" --type feature \
-      --external-ref "$url" --description "$desc" "$title" >/dev/null
+      --external-ref "$url" --description "$desc" "$title" >/dev/null || {
+      echo "$prog: bd create $id failed" >&2; exit 1; }
   }
   if bead=$(bd -C "$main" show "$id" --json 2>/dev/null); then
     # Bead exists — adopt it (`bd create --id` on an existing id is a silent
@@ -132,10 +137,12 @@ issue_prepare() {
       } >&2
       read -rp "$prog: [d/r/a]? " reply || reply=""
       case "$reply" in
-        [dD]) bd -C "$main" delete "$id" --cascade --force >/dev/null
+        [dD]) bd -C "$main" delete "$id" --cascade --force >/dev/null || {
+                echo "$prog: bd delete $id failed" >&2; exit 1; }
               create_bead
               echo "$prog: bead $id recreated" >&2 ;;
-        [rR]) bd -C "$main" reopen "$id" >/dev/null
+        [rR]) bd -C "$main" reopen "$id" >/dev/null || {
+                echo "$prog: bd reopen $id failed" >&2; exit 1; }
               echo "$prog: bead $id reopened" >&2 ;;
         *)    echo "$prog: aborted — bead $id left closed ('bd reopen $id' or 'bd delete $id' to resolve by hand)" >&2
               exit 1 ;;
@@ -149,8 +156,10 @@ issue_prepare() {
   slug="${2:-$(slug_from_issue "$title" "$desc")}"   # explicit arg wins; else local slm model
   branch="$n${slug:+-$slug}"             # <n>-<slug>, or just <n> if no slug
 
-  bd -C "$main" update "$id" --type feature >/dev/null
-  bd -C "$main" label add "$id" "branch:$branch" >/dev/null
+  bd -C "$main" update "$id" --type feature >/dev/null || {
+    echo "$prog: bd update $id failed" >&2; exit 1; }
+  bd -C "$main" label add "$id" "branch:$branch" >/dev/null || {
+    echo "$prog: bd label add $id failed" >&2; exit 1; }
 
   printf '%s\n' "$branch"
 }

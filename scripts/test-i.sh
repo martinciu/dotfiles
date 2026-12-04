@@ -281,15 +281,81 @@ SHIM
   rm -rf "$shimdir" "$fx" "$errf"
 
   fx=$(make_fixture); shimdir=$(mktemp -d); write_shims "$shimdir" "$fx"; errf=$(mktemp)
-  run_prepare "$shimdir" "$fx" "$errf" qff 7 first >/dev/null
+  run_prepare "$shimdir" "$fx" "$errf" qff 7 first >/dev/null; rc=$?
+  assert_eq "$rc" "0" "issue_prepare: closed-bead setup (first run) -> exit 0"
   ( cd "$fx" && bd close t-7 >/dev/null 2>&1 )
   out=$(run_prepare "$shimdir" "$fx" "$errf" qff 7 again); rc=$?
   assert_eq "$rc" "1" "issue_prepare: closed bead + EOF -> exit 1"
   assert_eq "$out" "" "issue_prepare: closed bead + EOF -> nothing on stdout"
   assert_contains "$(cat "$errf")" "aborted" "issue_prepare: closed bead + EOF -> abort message"
+  # Exact line on purpose: the factory parses the last stderr line of a failed prepare.
   assert_eq "$(tail -n1 "$errf")" "qff: aborted — bead t-7 left closed ('bd reopen t-7' or 'bd delete t-7' to resolve by hand)" "issue_prepare: closed bead + EOF -> the abort line is the last stderr line"
   assert_eq "$(bead_status "$fx")" "closed" "issue_prepare: closed bead + EOF -> bead left closed"
   assert_eq "$(cat "$shimdir/s.log" 2>/dev/null)" "" "issue_prepare: closed bead + EOF -> s never called"
+  rm -rf "$shimdir" "$fx" "$errf"
+
+  # ─── issue_prepare fails inside $(…) || (#445) ───────────────────────
+  # The consumer call shape: in-process, as `branch=$(issue_prepare …) || rc=$?`.
+  # Bash suppresses errexit inside a command substitution and on the left of
+  # `||`, so only explicit guards stop issue_prepare there — a failing bd or gh
+  # must still surface as a non-zero exit and no branch on stdout.
+  source "$HELPER"
+  real_bd=$(command -v bd)
+  has_bead() { ( cd "$1" && bd show t-7 --json >/dev/null 2>&1 ) && echo yes || echo no; }
+  prepare_subst() {  # $1 shimdir, $2 fixture, $3 stderr file, $4 bd subcommand to fail, $5 stdin text, rest = args
+    local d="$1" fxp="$2" ef="$3" failsub="$4" input="$5"
+    shift 5
+    (
+      cd "$fxp" || exit 99
+      export PATH="$d:$PATH" BD_FAIL_SUB="$failsub"
+      local rc=0 branch
+      branch=$(issue_prepare "$@" 2>"$ef" <<<"$input") || rc=$?
+      echo "rc=$rc branch=[$branch]"
+    )
+  }
+
+  fx=$(make_fixture); shimdir=$(mktemp -d); write_shims "$shimdir" "$fx"; errf=$(mktemp)
+  # A bd that fails on the subcommand named by $BD_FAIL_SUB (after `-C <path>`), else the real one.
+  cat >"$shimdir/bd" <<SHIM
+#!/opt/homebrew/bin/bash
+[ -n "\${BD_FAIL_SUB:-}" ] && [ "\${3:-}" = "\$BD_FAIL_SUB" ] && { echo "bd \$BD_FAIL_SUB FAILED (shim)" >&2; exit 1; }
+exec "$real_bd" "\$@"
+SHIM
+  chmod +x "$shimdir/bd"
+
+  out=$(prepare_subst "$shimdir" "$fx" "$errf" create "" qff 7 slugx)
+  assert_eq "$out" "rc=1 branch=[]" "issue_prepare in \$(…) ||: bd create fails -> exit 1, no branch"
+  assert_contains "$(cat "$errf")" "qff: bd create t-7 failed" "issue_prepare in \$(…) ||: bd create fails -> says what failed"
+  assert_eq "$(has_bead "$fx")" "no" "issue_prepare in \$(…) ||: bd create fails -> no bead"
+
+  out=$(prepare_subst "$shimdir" "$fx" "$errf" "" "" qff 7 slugx)
+  assert_eq "$out" "rc=0 branch=[7-slugx]" "issue_prepare in \$(…) ||: success -> branch on stdout, exit 0"
+
+  out=$(prepare_subst "$shimdir" "$fx" "$errf" update "" qff 7 slugx)
+  assert_eq "$out" "rc=1 branch=[]" "issue_prepare in \$(…) ||: bd update fails -> exit 1, no branch"
+  out=$(prepare_subst "$shimdir" "$fx" "$errf" label "" qff 7 slugx)
+  assert_eq "$out" "rc=1 branch=[]" "issue_prepare in \$(…) ||: bd label add fails -> exit 1, no branch"
+
+  # Same failure through the launcher: i must stop before the handoff, not exec s on an unlabeled bead.
+  out=$( cd "$fx" && env PATH="$shimdir:$PATH" BD_FAIL_SUB=label "$I" 7 slugx 2>&1 ); rc=$?
+  assert_eq "$rc" "1" "i: bd label add fails -> exit 1"
+  assert_contains "$out" "i: bd label add t-7 failed" "i: bd label add fails -> says what failed"
+  assert_eq "$(cat "$shimdir/s.log" 2>/dev/null)" "" "i: bd label add fails -> s never called"
+
+  ( cd "$fx" && bd close t-7 >/dev/null 2>&1 )
+  out=$(prepare_subst "$shimdir" "$fx" "$errf" reopen "r" qff 7 again)
+  assert_eq "$out" "rc=1 branch=[]" "issue_prepare in \$(…) ||: closed + r, bd reopen fails -> exit 1, no branch"
+  assert_eq "$(bead_status "$fx")" "closed" "issue_prepare in \$(…) ||: bd reopen fails -> bead left closed"
+  out=$(prepare_subst "$shimdir" "$fx" "$errf" delete "d" qff 7 again)
+  assert_eq "$out" "rc=1 branch=[]" "issue_prepare in \$(…) ||: closed + d, bd delete fails -> exit 1, no branch"
+  assert_eq "$(bead_status "$fx")" "closed" "issue_prepare in \$(…) ||: bd delete fails -> bead left closed"
+  rm -rf "$shimdir" "$fx" "$errf"
+
+  fx=$(make_fixture); shimdir=$(mktemp -d); write_shims "$shimdir" "$fx"; errf=$(mktemp)
+  printf '#!/opt/homebrew/bin/bash\necho "this is not json"\n' >"$shimdir/gh"
+  out=$(prepare_subst "$shimdir" "$fx" "$errf" "" "" qff 7 slugx)
+  assert_eq "$out" "rc=1 branch=[]" "issue_prepare in \$(…) ||: unparsable gh JSON -> exit 1, no branch"
+  assert_eq "$(has_bead "$fx")" "no" "issue_prepare in \$(…) ||: unparsable gh JSON -> no bead"
   rm -rf "$shimdir" "$fx" "$errf"
 fi
 
