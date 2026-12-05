@@ -33,11 +33,28 @@
 #       ~/Library/LaunchAgents and (re)loads it. Studio only, and only once
 #       bootstrap has linked ~/.local/bin/quickfix-factory (what it runs); not
 #       while a pass is running (booting out would orphan its headless run).
+#   quickfix-factory status [--json]
+#       What the factory is doing right now: the launchd agent, the run behind
+#       the lock, today's starts against the cap, the issues waiting for the
+#       owner (factory:needs-you / factory:ready, with the tmux session when it
+#       exists), the whole queue with each candidate's skip reason, and the last
+#       pass's outcome. A readable summary, or one JSON object with --json.
+#       Read-only: no lock, nothing logged or written under the state and log
+#       dirs, and `gh` is only asked to read. It runs on any host and also while
+#       paused, capped or locked (no Studio guard, no brakes).
+#   quickfix-factory report [--since YYYY-MM-DD] [--json]
+#       What the factory did since a date (default: 7 days ago): one row per
+#       run with its start and end, outcome and reason, wall time (the stamps'
+#       difference, not the run JSON's duration_ms), PR, cost, tokens and session,
+#       plus totals. A readable table, or one JSON object with --json. Read-only
+#       like `status`, and it makes no network call at all.
 #
 # Exit: 0 ok (paused, capped, locked, nothing to do, merged, handed to the
 # owner); 142 the run hit the alarm; 1 the factory itself failed (a failed
 # orphan search or queue search, a run record that can't be written, ...);
-# 2 usage. `install` exits 1 while a pass holds the lock.
+# 2 usage. `install` exits 1 while a pass holds the lock. `status` and `report`
+# exit 0 ok, 1 when a source they need can't be read (one line on stderr, nothing
+# on stdout), 2 usage.
 #
 # Glue only: every decision lives in the sibling library _quickfix-factory.
 # Everything the headless run prints is untrusted; it reaches GitHub, tmux and
@@ -67,6 +84,8 @@ usage() {
   cat >&2 <<'EOF'
 usage: quickfix-factory [--no-merge] [--issue <owner/repo>#<n>]
        quickfix-factory install
+       quickfix-factory status [--json]
+       quickfix-factory report [--since YYYY-MM-DD] [--json]
 EOF
   exit "${1:-2}"
 }
@@ -111,9 +130,7 @@ install_agent() {
   # timeout, SIGKILLs it; AbandonProcessGroup keeps the headless claude alive
   # on its session, which the next pass's orphan recovery would then resume in
   # tmux while it is still writing. Checked before anything is written.
-  # (lock_live is defined below: resolved at call time, after the whole script
-  # has been read.)
-  if lock_live; then
+  if qff_lock_live; then
     echo "quickfix-factory: a pass is running — try again when it ends" >&2
     return 1
   fi
@@ -132,15 +149,15 @@ install_agent() {
   chmod 644 "$tmp"
 
   uid=$(id -u)
-  if launchctl print "gui/$uid/$AGENT" >/dev/null 2>&1; then
-    if ! launchctl bootout "gui/$uid/$AGENT"; then
+  if launchctl print "gui/$uid/$AGENT" >/dev/null 2>&1 </dev/null; then
+    if ! launchctl bootout "gui/$uid/$AGENT" </dev/null; then
       rm -f "$tmp"
       echo "quickfix-factory: launchctl bootout failed" >&2
       return 1
     fi
   fi
   mv -f "$tmp" "$plist"
-  if ! launchctl bootstrap "gui/$uid" "$plist"; then
+  if ! launchctl bootstrap "gui/$uid" "$plist" </dev/null; then
     echo "quickfix-factory: launchctl bootstrap failed ($plist)" >&2
     return 1
   fi
@@ -153,35 +170,11 @@ install_agent() {
 # cap of 0 is always reached); rc 1 below it; rc 2 when runs.log exists but
 # can't be read.
 cap_reached() {
-  local f="$QFF_LOG_DIR/runs.log" count
+  local count
   if ((QFF_DAILY_CAP == 0)); then return 0; fi
-  if [[ ! -e $f ]]; then return 1; fi
-  count=$(awk -v d="$(date +%F)" '$1 == d && $3 == "start" { c++ } END { print c + 0 }' "$f" 2>/dev/null) \
-    || return 2
+  count=$(qff_today_starts) || return 2
   if ((count >= QFF_DAILY_CAP)); then return 0; fi
   return 1
-}
-
-# Boot time, epoch seconds (`sysctl` lives in /usr/sbin, off launchd's PATH).
-boot_epoch() {
-  local out re='sec = ([0-9]+)'
-  out=$(/usr/sbin/sysctl -n kern.boottime 2>/dev/null) || return 1
-  [[ $out =~ $re ]] || return 1
-  echo "${BASH_REMATCH[1]}"
-}
-
-# rc 0 when the lock belongs to a live pass: its pid answers kill -0 and was
-# written since the last boot (after a reboot the same pid is some other
-# process). A missing or odd pid file is a pass that died while taking it.
-lock_live() {
-  local pid boot mtime
-  pid=$(cat "$LOCK/pid" 2>/dev/null) || return 1
-  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
-  kill -0 "$pid" 2>/dev/null || return 1
-  if boot=$(boot_epoch) && mtime=$(stat -f %m "$LOCK/pid" 2>/dev/null) && ((mtime < boot)); then
-    return 1
-  fi
-  return 0
 }
 
 # The EXIT trap: drop the lock, but only our own.
@@ -196,7 +189,7 @@ take_lock() {
   mkdir -p "$QFF_STATE_DIR" 2>/dev/null || return 2
   if ! mkdir "$LOCK" 2>/dev/null; then
     if [[ ! -d $LOCK ]]; then return 2; fi
-    if lock_live; then return 1; fi
+    if qff_lock_live; then return 1; fi
     old=$(cat "$LOCK/pid" 2>/dev/null) || old=""
     qff_log "pass: stale lock removed (pid ${old:-none})"
     rm -rf "$LOCK" 2>/dev/null || return 2
@@ -408,6 +401,44 @@ work_issue() {
 if [[ ${1-} == install ]]; then
   if (($# != 1)); then usage; fi
   install_agent   # errexit: a failure exits 1
+  exit 0
+fi
+
+if [[ ${1-} == status ]]; then
+  as_json=0
+  case $# in
+    1) ;;
+    2) if [[ $2 == --json ]]; then as_json=1; else usage; fi ;;
+    *) usage ;;
+  esac
+  export QFF_NO_LOG=1   # read-only: not even the skip lines of the queue walk
+  json=$(qff_status_json) || exit 1
+  if ((as_json)); then printf '%s\n' "$json"; else qff_status_text <<<"$json" || exit 1; fi
+  exit 0
+fi
+
+if [[ ${1-} == report ]]; then
+  shift
+  as_json=0 since="" have_since=0
+  while (($#)); do
+    case $1 in
+      --json) as_json=1; shift ;;
+      --since)
+        if (($# < 2)); then usage; fi
+        since=$2 have_since=1; shift 2 ;;
+      *) usage ;;
+    esac
+  done
+  if ((have_since)); then
+    # A real calendar day: the shape, and `date` reading it back unchanged (Feb 30 rolls over).
+    re_day='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+    if [[ ! $since =~ $re_day || $(date -j -f %F "$since" +%F 2>/dev/null </dev/null) != "$since" ]]; then usage; fi
+  else
+    since=$(date -v-7d +%F)
+  fi
+  export QFF_NO_LOG=1   # read-only: not even the record reads may log
+  json=$(qff_report_json "$since") || exit 1
+  if ((as_json)); then printf '%s\n' "$json"; else qff_report_text <<<"$json" || exit 1; fi
   exit 0
 fi
 

@@ -93,6 +93,8 @@ fi
 #
 #   gh   search issues  → $SHIM/search.json            (search.fail → exit 1)
 #          --label factory:working → $SHIM/working.json, else []  (working.fail)
+#          --label factory:needs-you → $SHIM/needs-you.json, else []  (needs-you.fail)
+#          --label factory:ready → $SHIM/ready.json, else []  (ready.fail)
 #        issue view     → $SHIM/issue-view.json        (issue-view.fail)
 #          --json state[,labels] → $SHIM/issue-state-<n>.json, else the
 #                          world's $SHIM/issue-state.json, else
@@ -167,6 +169,12 @@ case "$1 $2" in
                      *" --label factory:working "*)
                        [ -e "$d/working.fail" ] && die "HTTP 502"
                        if [ -f "$d/working.json" ]; then cat "$d/working.json"; else echo '[]'; fi ;;
+                     *" --label factory:needs-you "*)
+                       [ -e "$d/needs-you.fail" ] && die "HTTP 502"
+                       if [ -f "$d/needs-you.json" ]; then cat "$d/needs-you.json"; else echo '[]'; fi ;;
+                     *" --label factory:ready "*)
+                       [ -e "$d/ready.fail" ] && die "HTTP 502"
+                       if [ -f "$d/ready.json" ]; then cat "$d/ready.json"; else echo '[]'; fi ;;
                      *) [ -e "$d/search.fail" ] && die "HTTP 401: Bad credentials"
                        cat "$d/search.json" ;;
                    esac ;;
@@ -1208,7 +1216,7 @@ assert_eq "$out" "martinciu/strava-timeline${TAB}11${TAB}$CO_STR" \
 assert_contains "$(cat "$QFF_LOG_DIR/factory.log")" "skip: martinciu/fitcat#12 $EM author someone" \
   "next: logs 'skip: <repo>#<n> — <reason>' for the skipped issue"
 assert_contains "$(cat "$SHIM/gh.log")" \
-  "search issues --owner martinciu --label quick-fix --state open --archived=false --json repository,number,author,labels,createdAt --limit 100" \
+  "search issues --owner martinciu --label quick-fix --state open --archived=false --json repository,number,author,labels,createdAt,title --limit 100" \
   "next: searches the owner's open quick-fix issues, archived repos excluded"
 assert_not_contains "$(cat "$SHIM/gh.log")" "issues/10/comments" "next: stops at the first eligible issue"
 
@@ -2815,7 +2823,8 @@ QFF_MERGEABLE_WAIT=0
 #           (the alarm test).
 #   scutil: `--get LocalHostName` → $SHIM/hostname.
 #   launchctl: logs to launchctl.log; `print` succeeds while launchctl.loaded
-#           exists; bootout removes it, bootstrap creates it.
+#           exists (with a "last exit code = <launchctl.lastexit>" line when
+#           that file exists); bootout removes it, bootstrap creates it.
 write_cli_shims() {
   cat >"$SHIM/claude" <<'SHIM'
 #!/opt/homebrew/bin/bash
@@ -2841,7 +2850,10 @@ d=$(cd "$(dirname "$0")" && pwd)
 echo "$*" >>"$d/launchctl.log"
 echo "launchctl $*" >>"$d/calls.log"
 case $1 in
-  print)     [ -e "$d/launchctl.loaded" ] && { echo "service = …"; exit 0; }
+  print)     [ -e "$d/launchctl.loaded" ] && {
+               echo "service = …"
+               [ -f "$d/launchctl.lastexit" ] && printf '\tlast exit code = %s\n' "$(cat "$d/launchctl.lastexit")"
+               exit 0; }
              echo "Could not find service" >&2; exit 113 ;;
   bootout)   rm -f "$d/launchctl.loaded" ;;
   bootstrap) [ -e "$d/launchctl-bootstrap.fail" ] && { echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; }
@@ -3005,6 +3017,15 @@ run_cli
 assert_eq "$rc" "0" "pass: QFF_DAILY_CAP=0 with no runs.log yet -> exit 0 (capped)"
 assert_eq "$(logf gh.log)" "" "pass: ... no gh calls"
 assert_contains "$(flog)" "pass: daily cap reached" "pass: ... logged"
+
+# A log dir that can't be searched hides runs.log: unreadable (rc 2 of the cap
+# check), never "no starts today".
+cli_reset
+mkdir -p "$QFF_LOG_DIR"; chmod 000 "$QFF_LOG_DIR"
+run_cli
+assert_eq "$rc" "1" "pass: an unsearchable log dir -> exit 1 (runs.log unreadable), not a fresh start"
+assert_eq "$(logf gh.log)" "" "pass: ... before any gh call"
+chmod 755 "$QFF_LOG_DIR"
 
 cli_reset
 echo Laptop >"$SHIM/hostname"
@@ -3602,6 +3623,637 @@ assert_eq "$rc" "0" "install: a stale lock (dead pid) -> exit 0"
 assert_true "install: a stale lock -> the plist is rendered" test -f "$IPL"
 assert_contains "$(logf launchctl.log)" "bootout gui/$(id -u)/com.martinciu.quickfix-factory" "install: a stale lock -> the loaded agent is booted out"
 rm -rf "$QFF_STATE_DIR"
+clear_fixtures
+
+# ─── section: status/report plumbing ────────
+echo
+echo "status/report plumbing"
+
+new_world
+reset_logs
+QFF_NO_LOG=1 qff_log "should not appear"
+assert_true "no-log: QFF_NO_LOG=1 -> qff_log writes nothing (no log dir created)" test ! -e "$QFF_LOG_DIR"
+qff_log "visible"
+assert_contains "$(flog)" "visible" "no-log: unset -> qff_log still writes"
+
+reset_logs; mkdir -p "$QFF_LOG_DIR"
+printf '%s 09:00:00 start martinciu/x#1\n%s 10:00:00 start martinciu/x#2\n%s 10:00:00 start martinciu/x#3\n' \
+  "$(date +%F)" "$(date +%F)" "$(date -r $(($(date +%s) - 86400)) +%F)" >"$QFF_LOG_DIR/runs.log"
+assert_eq "$(qff_today_starts)" "2" "today: counts only today's start lines"
+rm -f "$QFF_LOG_DIR/runs.log"
+out=$(qff_today_starts); rc=$?
+assert_eq "$rc:$out" "0:0" "today: no runs.log -> 0"
+touch "$QFF_LOG_DIR/runs.log"; chmod 000 "$QFF_LOG_DIR/runs.log"
+out=$(qff_today_starts); rc=$?
+assert_eq "$rc:$out" "2:" "today: unreadable runs.log -> rc 2, nothing printed"
+chmod 644 "$QFF_LOG_DIR/runs.log"
+# A log dir that exists but isn't searchable (no x bit) hides every log inside
+# it from `-e`: that is an unreadable log, not a fresh machine.
+printf '%s 09:00:00 start martinciu/x#1\n' "$(date +%F)" >"$QFF_LOG_DIR/runs.log"
+printf '%s 09:10:00 pass: martinciu/x#1 outcome=merged rc=0 reason=merged PR #5\n' "$(date +%F)" >"$QFF_LOG_DIR/factory.log"
+chmod 000 "$QFF_LOG_DIR"
+out=$(qff_today_starts); rc=$?
+assert_eq "$rc:$out" "2:" "today: an unsearchable log dir -> rc 2, nothing printed"
+out=$(_qff_last_pass_json); rc=$?
+assert_eq "$rc:$out" "1:" "last pass: an unsearchable log dir -> rc 1, nothing printed"
+out=$(qff_report_json 2026-11-01 2>/dev/null); rc=$?
+assert_eq "$rc:$out" "1:" "report lib: an unsearchable log dir -> rc 1, nothing on stdout"
+assert_contains "$(qff_report_json 2026-11-01 2>&1 >/dev/null)" "runs.log unreadable" "report lib: ... one stderr line naming runs.log"
+chmod 755 "$QFF_LOG_DIR"
+assert_eq "$(qff_today_starts)" "1" "today: the log dir searchable again -> the start is counted"
+out=$(_qff_last_pass_json); rc=$?
+assert_eq "$rc:$(jq -r .issue <<<"$out")" "0:1" "last pass: the log dir searchable again -> the summary is read"
+
+mkdir -p "$QFF_STATE_DIR/lock"
+sleep 30 & LP=$!
+echo "$LP" >"$QFF_STATE_DIR/lock/pid"
+assert_true "lock-live: a live pid -> rc 0" qff_lock_live
+touch -t 200001010000 "$QFF_STATE_DIR/lock/pid"
+qff_lock_live; assert_eq "$?" "1" "lock-live: pid file written before boot -> rc 1"
+echo "$LP" >"$QFF_STATE_DIR/lock/pid"; kill "$LP"; wait "$LP" 2>/dev/null
+qff_lock_live; assert_eq "$?" "1" "lock-live: dead pid -> rc 1"
+rm -rf "$QFF_STATE_DIR/lock"
+qff_lock_live; assert_eq "$?" "1" "lock-live: no lock dir -> rc 1"
+
+# ─── section: qff_queue_walk ────────────────
+echo
+echo "qff_queue_walk"
+
+# new_world replaced $SHIM: the sesh mapping of the checkouts built by the
+# qff_next_issue section is set again.
+new_world
+set_sesh ccpulse "$CO_CCP" strava "$CO_STR" fitcat "$CO_FIT"
+titled() { jq -c --arg t "$2" '.title = $t' <<<"$1"; }   # titled <issue_obj> <title>
+WALK_TITLE_STR="tab${TAB}and \\ back"
+set_search \
+  "$(titled "$(issue_obj martinciu/ccpulse 10 martinciu 2026-11-01T00:00:00Z quick-fix factory:needs-you)" "🏭 emoji")" \
+  "$(titled "$(issue_obj martinciu/strava-timeline 11 martinciu 2026-10-01T00:00:00Z quick-fix)" "$WALK_TITLE_STR")" \
+  "$(titled "$(issue_obj martinciu/fitcat 12 someone 2026-09-01T00:00:00Z quick-fix)" 'old "one"')"
+
+reset_logs
+out=$(qff_queue_walk --all); rc=$?
+assert_eq "$rc" "0" "walk --all: rc 0"
+assert_eq "$(jq -sc '[.[] | [.repo, .issue, .eligible, .reason]]' <<<"$out")" \
+  '[["martinciu/fitcat",12,false,"author someone"],["martinciu/strava-timeline",11,true,""],["martinciu/ccpulse",10,false,"label factory:needs-you"]]' \
+  "walk --all: every candidate, oldest first, eligible flag + reason"
+assert_eq "$(jq -sr '.[1].title' <<<"$out")" "$WALK_TITLE_STR" "walk: a title with a tab and a backslash round-trips"
+assert_eq "$(jq -sr '.[2].title' <<<"$out")" "🏭 emoji" "walk: an emoji title round-trips"
+assert_eq "$(jq -sr '.[0].title' <<<"$out")" 'old "one"' "walk: a title with quotes round-trips"
+assert_eq "$(jq -sr '.[0].created' <<<"$out")" "2026-09-01T00:00:00Z" "walk: created is the search's createdAt"
+assert_eq "$(jq -sr '.[1].checkout' <<<"$out")" "$CO_STR" "walk: eligible candidate carries its checkout"
+assert_eq "$(jq -sc '[.[] | .issue | type] | unique' <<<"$out")" '["number"]' "walk: issue is a JSON number"
+assert_eq "$(wc -l <<<"$out" | tr -d ' ')" "3" "walk: one line per candidate (a tab in a title never splits one)"
+assert_contains "$(flog)" "skip: martinciu/fitcat#12 $EM author someone" "walk: the pass log still has the skip line (author)"
+assert_contains "$(flog)" "skip: martinciu/ccpulse#10 $EM label factory:needs-you" "walk: the pass log still has the skip line (label)"
+assert_not_contains "$(flog)" "strava-timeline" "walk: an eligible candidate logs nothing"
+
+out=$(qff_queue_walk); rc=$?
+assert_eq "$(jq -sc '[.[].issue]' <<<"$out")" "[12,11]" "walk: without --all stops at the first eligible"
+assert_eq "$(jq -sr '.[-1].eligible' <<<"$out")" "true" "walk: ... which is its last line"
+
+touch "$SHIM/search.fail"; out=$(qff_queue_walk --all 2>/dev/null); rc=$?
+assert_eq "$rc" "2" "walk: search failure -> rc 2"; rm -f "$SHIM/search.fail"
+touch "$SHIM/sesh.fail"; out=$(qff_queue_walk --all); rc=$?
+assert_eq "$rc" "2" "walk: sesh failure -> rc 2"; rm -f "$SHIM/sesh.fail"
+touch "$SHIM/issue-live.fail"; out=$(qff_queue_walk --all 2>/dev/null); rc=$?
+assert_eq "$rc" "2" "walk: live re-read failure -> rc 2"; rm -f "$SHIM/issue-live.fail"
+out=$(qff_queue_walk --bogus 2>&1); rc=$?
+assert_eq "$rc" "2" "walk: unknown argument -> rc 2"
+assert_contains "$out" "unknown argument: --bogus" "walk: ... and says which"
+out=$(qff_queue_walk --issue nonsense 2>&1); rc=$?
+assert_eq "$rc" "2" "walk: malformed --issue -> rc 2"
+
+reset_logs; QFF_NO_LOG=1 qff_queue_walk --all >/dev/null
+assert_true "walk: QFF_NO_LOG=1 -> no skip lines written" test ! -e "$QFF_LOG_DIR/factory.log"
+
+# A repo with no sesh entry is listed too: no checkout, not eligible.
+set_search \
+  "$(titled "$(issue_obj martinciu/ghost 5 martinciu 2026-08-01T00:00:00Z quick-fix)" "no home")"
+reset_logs
+out=$(qff_queue_walk --all); rc=$?
+assert_eq "$rc:$(jq -sc '[.[] | [.repo, .issue, .checkout, .eligible, .reason, .title]]' <<<"$out")" \
+  '0:[["martinciu/ghost",5,"",false,"no checkout","no home"]]' \
+  "walk: no sesh entry -> listed with checkout \"\", not eligible, reason 'no checkout'"
+assert_contains "$(flog)" "skip: martinciu/ghost#5 $EM no checkout" "walk: ... and logged as before"
+
+# The live re-read decides: closed since the search / label removed since.
+set_search "$(issue_obj martinciu/ccpulse 10 martinciu 2026-11-01T00:00:00Z quick-fix)"
+reset_logs
+jq -c '.[0] | .state = "CLOSED"' "$SHIM/search.json" >"$SHIM/issue-live-10.json"
+out=$(qff_queue_walk --all)
+assert_eq "$(jq -sc '[.[] | [.eligible, .reason]]' <<<"$out")" '[[false,"issue CLOSED"]]' "walk: closed since the search -> reason 'issue CLOSED'"
+assert_contains "$(flog)" "skip: martinciu/ccpulse#10 $EM issue CLOSED" "walk: ... and logged"
+jq -c '.[0] | .state = "OPEN" | .labels = [{"name":"enhancement"}]' "$SHIM/search.json" >"$SHIM/issue-live-10.json"
+out=$(qff_queue_walk --all)
+assert_eq "$(jq -sc '[.[] | [.eligible, .reason]]' <<<"$out")" '[[false,"not quick-fix"]]' "walk: quick-fix label removed since the search -> reason 'not quick-fix'"
+printf '%s' 'garbage' >"$SHIM/issue-live-10.json"
+out=$(qff_queue_walk --all)
+assert_eq "$(jq -sc '[.[] | [.eligible, .reason]]' <<<"$out")" '[[false,"issue unreadable"]]' "walk: unreadable live answer -> reason 'issue unreadable'"
+rm -f "$SHIM/issue-live-10.json"
+
+# title and created are the search entry's, taken before the live re-read: the
+# real `gh issue view --json number,author,labels,createdAt,state` has no title,
+# and the gh shim's default answer (the search entry itself) would hide a walk
+# that read them from the live answer. So the live answers here drop the title
+# and carry another createdAt, for an eligible and a skipped candidate.
+set_search \
+  "$(titled "$(issue_obj martinciu/strava-timeline 11 martinciu 2026-10-01T00:00:00Z quick-fix)" "$WALK_TITLE_STR")" \
+  "$(titled "$(issue_obj martinciu/ccpulse 10 martinciu 2026-11-01T00:00:00Z quick-fix)" "🏭 emoji")"
+for live in 11:OPEN 10:CLOSED; do
+  jq -c --argjson n "${live%%:*}" --arg s "${live#*:}" \
+    '[.[] | select(.number == $n)][0] | del(.title) | .createdAt = "2099-01-01T00:00:00Z" | .state = $s' \
+    "$SHIM/search.json" >"$SHIM/issue-live-${live%%:*}.json"
+done
+out=$(qff_queue_walk --all)
+assert_eq "$(jq -sc '[.[] | [.issue, .eligible, .reason]]' <<<"$out")" '[[11,true,""],[10,false,"issue CLOSED"]]' \
+  "walk: live answers without a title -> same eligibility and reasons"
+assert_eq "$(jq -sr '.[0].title' <<<"$out")" "$WALK_TITLE_STR" "walk: an eligible candidate's title is the search entry's, not the live answer's"
+assert_eq "$(jq -sr '.[0].created' <<<"$out")" "2026-10-01T00:00:00Z" "walk: an eligible candidate's created is the search entry's"
+assert_eq "$(jq -sr '.[1].title' <<<"$out")" "🏭 emoji" "walk: a skipped candidate's title is the search entry's"
+assert_eq "$(jq -sr '.[1].created' <<<"$out")" "2026-11-01T00:00:00Z" "walk: a skipped candidate's created is the search entry's"
+rm -f "$SHIM"/issue-live-*.json
+
+# --issue: no search, no title; created comes from the issue view.
+issue_obj martinciu/ccpulse 547 martinciu 2026-11-02T00:00:00Z >"$SHIM/issue-view.json"
+set_comments 547 martinciu
+out=$(qff_queue_walk --issue martinciu/ccpulse#547); rc=$?
+assert_eq "$rc:$out" "0:{\"repo\":\"martinciu/ccpulse\",\"issue\":547,\"checkout\":\"$CO_CCP\",\"eligible\":true,\"reason\":\"\",\"created\":\"2026-11-02T00:00:00Z\",\"title\":\"\"}" \
+  "walk --issue: the one line, created from the issue view, no title"
+: >"$SHIM/issue-view.json"
+reset_logs
+out=$(qff_queue_walk --issue martinciu/ccpulse#547); rc=$?
+assert_eq "$rc:$(jq -sc '[.[] | [.eligible, .reason, .created]]' <<<"$out")" '0:[[false,"issue unreadable",""]]' \
+  "walk --issue: an empty issue view -> skipped 'issue unreadable', not a failure"
+assert_contains "$(flog)" "skip: martinciu/ccpulse#547 $EM issue unreadable" "walk --issue: ... and logged"
+
+# qff_next_issue is the eligible line of the walk.
+set_search \
+  "$(titled "$(issue_obj martinciu/strava-timeline 11 martinciu 2026-10-01T00:00:00Z quick-fix)" "$WALK_TITLE_STR")" \
+  "$(issue_obj martinciu/fitcat 12 someone 2026-09-01T00:00:00Z quick-fix)"
+out=$(qff_next_issue); rc=$?
+assert_eq "$rc:$out" "0:martinciu/strava-timeline${TAB}11${TAB}$CO_STR" "next on the walk: still '<repo>TAB<n>TAB<checkout>'"
+
+# ─── section: CLI status ────────────────────
+echo
+echo "quickfix-factory status"
+
+# new_world replaced $SHIM (Ruling R1): the CLI shims and the sesh mapping of
+# the CLI checkouts are set again.
+new_world; write_cli_shims; set_sesh ccpulse "$CCO" gruppo "$GCO"; QFF_MERGEABLE_WAIT=0
+cli_reset
+UUID=3f6b2c1e-5a4d-4e7f-8b9a-0c1d2e3f4a5b
+STITLE="tab${TAB}and \\ back \"quoted\" 🏭"   # a title that would break TSV, a naive filter or a log line
+# snap → what status must leave untouched: both logs, the log dir's tree and contents, and the state dir's tree and contents.
+snap() { { shasum "$QFF_LOG_DIR/factory.log" "$QFF_LOG_DIR/runs.log"; find "$QFF_LOG_DIR" -print | sort; find "$QFF_LOG_DIR" -type f -exec shasum {} + | sort; find "$QFF_STATE_DIR" -print | sort; find "$QFF_STATE_DIR" -type f -exec shasum {} + | sort; } 2>&1; }
+sj() { jq -c "$1" <<<"$out"; }
+re_iso='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}$'
+
+# The queue: an older skipped candidate, the eligible one, a newer skipped one.
+set_search \
+  "$(titled "$(issue_obj martinciu/gruppo 13 someone 2026-10-01T00:00:00Z quick-fix)" "older, someone else's")" \
+  "$(titled "$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T00:00:00Z quick-fix)" "the eligible one")" \
+  "$(titled "$(issue_obj martinciu/gruppo 548 martinciu 2026-11-15T00:00:00Z quick-fix factory:needs-you)" "handed over")"
+echo MacBook >"$SHIM/hostname"   # not the Studio: passing proves there is no Studio guard
+
+mkdir -p "$QFF_LOG_DIR"
+printf '%s 23:00:00 start martinciu/gruppo#9\n%s 08:00:00 start martinciu/ccpulse#547\n%s 08:30:00 start martinciu/gruppo#9\n' \
+  "$YESTERDAY" "$TODAY" "$TODAY" >"$QFF_LOG_DIR/runs.log"
+printf '%s 08:10:00 pass: martinciu/gruppo#9 outcome=ready rc=0 reason=ready to merge\n%s 08:40:00 pass: martinciu/ccpulse#547 outcome=needs-you rc=0 reason=stopped %s Step 1: x outcome=merged\n%s 08:50:00 pass: martinciu/ccpulse#547 %s run record update failed\n' \
+  "$TODAY" "$TODAY" "$EM" "$TODAY" "$EM" >"$QFF_LOG_DIR/factory.log"
+jq -nc '[{repository:{nameWithOwner:"martinciu/gruppo"}, number:548, title:"handed over", url:"https://github.com/martinciu/gruppo/issues/548"}]' >"$SHIM/needs-you.json"
+jq -nc '[{repository:{nameWithOwner:"martinciu/gruppo"}, number:9, title:"ready to merge", url:"https://github.com/martinciu/gruppo/pull/9"}]' >"$SHIM/ready.json"
+qff_record_write martinciu/ccpulse 547 project=ccpulse branch=547 session_id=$UUID worktree=/w outcome=running started=$(($(date +%s) - 600))
+qff_record_write martinciu/gruppo 548 project=gruppo branch=548 outcome=needs-you
+# Older running records, one sorting before and one after the newest: the
+# newest `started` wins whatever order the files are read in.
+qff_record_write martinciu/aaa 1 outcome=running started=$(($(date +%s) - 7200))
+qff_record_write martinciu/zzz 2 outcome=running started=$(($(date +%s) - 3600))
+printf 'nope' >"$QFF_STATE_DIR/runs/zz.json"   # garbage next to the records
+printf '[]' >"$QFF_STATE_DIR/runs/zy.json"     # valid JSON, not a record
+echo "gruppo/548" >"$SHIM/tmux-sessions"
+sleep 300 & LP=$!
+mkdir -p "$QFF_STATE_DIR/lock"; echo "$LP" >"$QFF_STATE_DIR/lock/pid"
+
+before=$(snap); run_cli status --json; after=$(snap)
+assert_eq "$rc" "0" "status: exit 0 (not the Studio, lock held by a live pass)"
+assert_eq "$(sj 'keys')" '["agent","last_pass","now","paused","queue","running","today","waiting"]' "status: exactly the documented keys"
+now=$(jq -r .now <<<"$out")
+[[ $now =~ $re_iso ]]; assert_eq "$?" "0" "status: now is ISO 8601 with offset ($now)"
+assert_eq "$(sj '.paused')" "false" "status: not paused"
+assert_eq "$(sj '.agent')" '{"loaded":false,"last_exit":null}' "status: agent not loaded"
+assert_eq "$(sj '.running | [.repo, .issue, .elapsed_minutes, .branch, .session_id]')" "[\"martinciu/ccpulse\",547,10,\"547\",\"$UUID\"]" "status: running = the newest running record of a live lock (garbage and non-object files ignored)"
+rs=$(jq -r '.running.started' <<<"$out")
+[[ $rs =~ $re_iso ]]; assert_eq "$?:$(sj '.running.worktree')" '0:"/w"' "status: running.started is ISO 8601, worktree from the record"
+assert_eq "$(sj '.today')" '{"started":2,"cap":5}' "status: today's starts and the cap"
+assert_eq "$(sj '[.waiting[] | [.repo, .issue, .label, .tmux_session]]')" '[["martinciu/gruppo",548,"factory:needs-you","gruppo/548"],["martinciu/gruppo",9,"factory:ready",null]]' "status: waiting, needs-you first, tmux session only when present"
+assert_eq "$(sj '.waiting[0] | [.title, .url]')" '["handed over","https://github.com/martinciu/gruppo/issues/548"]' "status: a waiting entry carries its title and url"
+assert_eq "$(sj '[.queue[] | [.issue, .eligible]]')" '[[13,false],[547,true],[548,false]]' "status: the whole queue, eligible one after a skipped one, walk continues past it"
+assert_eq "$(sj '.queue[0]')" '{"repo":"martinciu/gruppo","issue":13,"title":"older, someone else'"'"'s","created":"2026-10-01T00:00:00Z","eligible":false,"reason":"author someone"}' "status: a queue entry is {repo, issue, title, created, eligible, reason}"
+assert_eq "$(sj '.last_pass | [.repo, .issue, .outcome, .reason]')" '["martinciu/ccpulse",547,"needs-you","stopped — Step 1: x outcome=merged"]' "status: last_pass = last summary line (non-summary pass lines ignored)"
+lp_at=$(jq -r .last_pass.at <<<"$out")
+assert_eq "$lp_at" "$(date -r "$(date -j -f '%F %T' "$TODAY 08:40:00" +%s)" -Iseconds)" "status: last_pass.at is the log stamp as ISO 8601 with offset"
+assert_eq "$after" "$before" "status: logs and state dir byte-identical"
+assert_eq "$(grep -cE '^(issue edit|issue comment|issue close|label create|pr merge)' "$SHIM/gh.log")" "0" "status: no gh write call"
+assert_true "status: no lock taken or replaced" test "$(cat "$QFF_STATE_DIR/lock/pid")" = "$LP"
+# The library function alone is silent too: QFF_NO_LOG is forced on inside it.
+before=$(snap); direct=$(qff_status_json); drc=$?; after=$(snap)
+assert_eq "$drc:$(jq -c 'keys' <<<"$direct")" '0:["agent","last_pass","now","paused","queue","running","today","waiting"]' "status lib: qff_status_json prints the same object"
+assert_eq "$after" "$before" "status lib: ... and, without QFF_NO_LOG, still writes no log line (the queue walk logs its skips)"
+
+# Agent
+touch "$SHIM/launchctl.loaded"; echo 3 >"$SHIM/launchctl.lastexit"
+run_cli status --json
+assert_eq "$(sj '.agent')" '{"loaded":true,"last_exit":3}' "status: agent loaded, last exit code 3"
+echo 0 >"$SHIM/launchctl.lastexit"; run_cli status --json
+assert_eq "$(sj '.agent.last_exit')" "0" "status: last exit code 0 is 0, not null"
+echo "78: EX_CONFIG" >"$SHIM/launchctl.lastexit"; run_cli status --json
+assert_eq "$(sj '.agent')" '{"loaded":true,"last_exit":78}' "status: an annotated exit code ('78: EX_CONFIG') -> last_exit 78"
+echo "(never exited)" >"$SHIM/launchctl.lastexit"; run_cli status --json
+assert_eq "$(sj '.agent')" '{"loaded":true,"last_exit":null}' "status: '(never exited)' -> last_exit null"
+rm -f "${SHIM:?}/launchctl.lastexit"; run_cli status --json
+assert_eq "$(sj '.agent')" '{"loaded":true,"last_exit":null}' "status: no last exit line -> last_exit null"
+rm -f "${SHIM:?}/launchctl.loaded"
+
+# tmux: the session is gone, or tmux errs: tmux_session null, no failure.
+: >"$SHIM/tmux-sessions"; run_cli status --json
+assert_eq "$rc:$(sj '[.waiting[].tmux_session]')" "0:[null,null]" "status: the session is gone -> tmux_session null"
+echo "gruppo/548" >"$SHIM/tmux-sessions"; echo denied >"$SHIM/tmux-server"; run_cli status --json
+assert_eq "$rc:$(sj '[.waiting[].tmux_session]')" "0:[null,null]" "status: a tmux error -> tmux_session null, not a failure"
+rm -f "${SHIM:?}/tmux-server"
+
+# Paused / capped: status still answers.
+touch "$QFF_STATE_DIR/pause"; run_cli status --json
+assert_eq "$rc:$(sj '.paused')" "0:true" "status: paused -> still exit 0, paused true"
+rm -f "${QFF_STATE_DIR:?}/pause"
+CLI_ENV=(QFF_DAILY_CAP=2); run_cli status --json
+assert_eq "$rc:$(sj '.today')" '0:{"started":2,"cap":2}' "status: at the cap -> still exit 0 (no brakes)"
+CLI_ENV=(QFF_DAILY_CAP=abc); run_cli status --json
+assert_eq "$rc:$(sj '.today.cap')" "0:null" "status: a non-numeric QFF_DAILY_CAP -> cap null"
+CLI_ENV=(QFF_DAILY_CAP=0); run_cli status --json
+assert_eq "$rc:$(sj '.today.cap')" "0:0" "status: QFF_DAILY_CAP=0 -> cap 0"
+CLI_ENV=()
+
+# A hostile title stays data: waiting and queue.
+jq -nc --arg t "$STITLE" '[{repository:{nameWithOwner:"martinciu/gruppo"}, number:548, title:$t, url:"https://github.com/martinciu/gruppo/issues/548"}]' >"$SHIM/needs-you.json"
+set_search \
+  "$(titled "$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T00:00:00Z quick-fix)" "$STITLE")"
+run_cli status --json
+assert_eq "$rc" "0" "status: a title with a tab, quotes, a backslash and an emoji -> exit 0"
+assert_eq "$(jq -r '.waiting[0].title' <<<"$out")" "$STITLE" "status: that title round-trips in waiting"
+assert_eq "$(jq -r '.queue[0].title' <<<"$out")" "$STITLE" "status: ... and in the queue"
+ESC_TITLE=$'evil \e[31mred\e[0m title'
+jq -nc --arg t "$ESC_TITLE" '[{repository:{nameWithOwner:"martinciu/gruppo"}, number:548, title:$t, url:"https://github.com/martinciu/gruppo/issues/548"}]' >"$SHIM/needs-you.json"
+run_cli status
+assert_eq "$rc" "0" "status text: a title with terminal escapes -> exit 0"
+assert_not_contains "$out" $'\e' "status text: control characters of a title never reach the terminal"
+set_search \
+  "$(titled "$(issue_obj martinciu/gruppo 13 someone 2026-10-01T00:00:00Z quick-fix)" "older, someone else's")" \
+  "$(titled "$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T00:00:00Z quick-fix)" "the eligible one")" \
+  "$(titled "$(issue_obj martinciu/gruppo 548 martinciu 2026-11-15T00:00:00Z quick-fix factory:needs-you)" "handed over")"
+jq -nc '[{repository:{nameWithOwner:"martinciu/gruppo"}, number:548, title:"handed over", url:"https://github.com/martinciu/gruppo/issues/548"}]' >"$SHIM/needs-you.json"
+
+# Text mode
+run_cli status
+assert_eq "$rc" "0" "status text: exit 0"
+assert_true "status text: not empty" test -n "$out"
+for sec in Agent Running Today Waiting Queue "Last pass"; do
+  assert_contains "$out" "$sec" "status text: names the '$sec' section"
+done
+assert_contains "$out" "martinciu/ccpulse#547" "status text: names the running issue"
+
+# No lock
+kill "$LP"; wait "$LP" 2>/dev/null
+run_cli status --json
+assert_eq "$rc:$(sj '.running')" "0:null" "status: a dead pid in the lock -> running null"
+rm -rf "${QFF_STATE_DIR:?}/lock"
+run_cli status --json
+assert_eq "$rc:$(sj '.running')" "0:null" "status: no lock -> running null"
+
+# Fresh machine: no state dir, no logs.
+rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
+run_cli status --json
+assert_eq "$rc" "0" "status: fresh machine (no state, no logs) -> exit 0"
+assert_eq "$(sj '[.today.started, .last_pass, .running, .paused]')" '[0,null,null,false]' "status: fresh machine -> 0 starts, no last pass, nothing running"
+assert_true "status: ... and it creates neither the state nor the log dir" test ! -e "$QFF_STATE_DIR" -a ! -e "$QFF_LOG_DIR"
+run_cli status
+assert_eq "$rc" "0" "status text: fresh machine -> exit 0"
+assert_true "status text: ... and still creates no dir" test ! -e "$QFF_STATE_DIR" -a ! -e "$QFF_LOG_DIR"
+
+# Fail closed: a source that can't be read is exit 1, one stderr line, no JSON.
+status_fails() {   # status_fails <fixture file> <word stderr names> <desc>
+  touch "$SHIM/$1"; run_cli status --json
+  assert_eq "$rc:$out" "1:" "status: $3 -> exit 1, nothing on stdout"
+  assert_eq "$(wc -l <"$SHIM/cli.err" | tr -d ' ')" "1" "status: ... one stderr line"
+  assert_contains "$(cat "$SHIM/cli.err")" "$2" "status: ... naming the source ($2)"
+  rm -f "${SHIM:?}/$1"
+}
+status_fails search.fail queue "the queue search failing"
+status_fails sesh.fail queue "sesh failing"
+status_fails issue-live.fail queue "a live re-read failing"
+status_fails needs-you.fail waiting "the needs-you search failing"
+status_fails ready.fail waiting "the ready search failing"
+echo '{}' >"$SHIM/needs-you.json"; run_cli status --json
+assert_eq "$rc:$out" "1:" "status: a non-array waiting answer -> exit 1, nothing on stdout"
+: >"$SHIM/needs-you.json"; run_cli status --json
+assert_eq "$rc:$out" "1:" "status: an empty waiting answer -> exit 1, nothing on stdout"
+assert_contains "$(cat "$SHIM/cli.err")" "waiting" "status: ... naming waiting"
+jq -nc '[{repository:{nameWithOwner:"martinciu/gruppo"}, number:548, title:"handed over", url:"u"}]' >"$SHIM/needs-you.json"
+mkdir -p "$QFF_LOG_DIR"; : >"$QFF_LOG_DIR/runs.log"; chmod 000 "$QFF_LOG_DIR/runs.log"
+run_cli status --json
+assert_eq "$rc:$out" "1:" "status: an unreadable runs.log -> exit 1, nothing on stdout"
+assert_contains "$(cat "$SHIM/cli.err")" "runs.log" "status: ... naming runs.log"
+chmod 644 "$QFF_LOG_DIR/runs.log"
+: >"$QFF_LOG_DIR/factory.log"; chmod 000 "$QFF_LOG_DIR/factory.log"
+run_cli status --json
+assert_eq "$rc:$out" "1:" "status: an unreadable factory.log -> exit 1, nothing on stdout"
+assert_contains "$(cat "$SHIM/cli.err")" "factory.log" "status: ... naming factory.log"
+chmod 644 "$QFF_LOG_DIR/factory.log"
+# A log without any pass summary is no failure.
+printf '%s 08:00:00 pass: nothing eligible\n' "$TODAY" >"$QFF_LOG_DIR/factory.log"
+run_cli status --json
+assert_eq "$rc:$(sj '.last_pass')" "0:null" "status: a log with no pass summary -> last_pass null"
+# A reason carries tool stderr, so it can hold a byte that isn't UTF-8: matching
+# is byte-wise, whatever the caller's locale, and that summary is still the last pass.
+{
+  printf '%s 08:00:00 pass: martinciu/ccpulse#546 outcome=merged rc=0 reason=merged PR #11\n' "$TODAY"
+  printf '%s 08:10:00 pass: martinciu/ccpulse#547 outcome=needs-you rc=0 reason=bad \xff byte\n' "$TODAY"
+} >"$QFF_LOG_DIR/factory.log"
+CLI_ENV=(LC_ALL=en_US.UTF-8); run_cli status --json; CLI_ENV=()
+assert_eq "$rc:$(sj '.last_pass | [.issue, .outcome]')" '0:[547,"needs-you"]' "status: a last summary with an invalid UTF-8 byte in its reason is still last_pass (earlier ones don't take over)"
+assert_eq "$(sj '.last_pass.reason | startswith("bad ") and endswith(" byte")')" "true" "status: ... its reason kept around the byte"
+# A log dir without the search bit: its logs can't be told from none. Fail closed.
+chmod 000 "$QFF_LOG_DIR"
+run_cli status --json
+assert_eq "$rc:$out" "1:" "status: an unsearchable log dir -> exit 1, nothing on stdout (not a fresh machine)"
+assert_eq "$(wc -l <"$SHIM/cli.err" | tr -d ' ')" "1" "status: ... one stderr line"
+assert_contains "$(cat "$SHIM/cli.err")" "runs.log" "status: ... naming runs.log"
+run_cli status
+assert_eq "$rc:$out" "1:" "status text: an unsearchable log dir -> exit 1, nothing on stdout"
+chmod 755 "$QFF_LOG_DIR"
+run_cli status --json
+assert_eq "$rc:$(sj '.last_pass.issue')" "0:547" "status: the log dir searchable again -> read as before"
+
+# Usage
+run_cli status --bogus
+assert_eq "$rc" "2" "status: unknown argument -> usage, exit 2"
+assert_contains "$(cat "$SHIM/cli.err")" "quickfix-factory status [--json]" "status: usage lists it"
+run_cli status --json extra
+assert_eq "$rc" "2" "status: extra argument -> usage, exit 2"
+run_cli status extra
+assert_eq "$rc" "2" "status: a positional argument -> usage, exit 2"
+
+rm -f "${SHIM:?}/needs-you.json" "${SHIM:?}/ready.json" "${SHIM:?}/launchctl.lastexit" "${SHIM:?}/launchctl.loaded" "${SHIM:?}/tmux-sessions"
+rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
+clear_fixtures
+
+# ─── section: CLI report ────────────────────
+echo
+echo "quickfix-factory report"
+
+# new_world replaced $SHIM (Ruling R1): the CLI shims and the sesh mapping of
+# the CLI checkouts are set again. TZ=UTC makes the expected stamps literal.
+new_world; write_cli_shims; set_sesh ccpulse "$CCO" gruppo "$GCO"; QFF_MERGEABLE_WAIT=0
+cli_reset
+echo MacBook >"$SHIM/hostname"   # not the Studio: passing proves there is no Studio guard
+CLI_ENV=(TZ=UTC)
+mkdir -p "$QFF_LOG_DIR/runs"
+rj() { jq -c "$1" <<<"$out"; }
+# rsnap → snap, which already covers the log dir's tree (report must not create a file there either).
+rsnap() { snap; }
+
+cat >"$QFF_LOG_DIR/runs.log" <<'EOF'
+2026-10-01 10:00:00 start martinciu/old#1
+2026-11-20 10:00:00 start martinciu/ccpulse#547
+2026-11-20 11:00:00 start martinciu/gruppo#93
+2026-11-20 12:00:00 start martinciu/gruppo#93
+2026-11-21 09:00:00 start martinciu/fitcat#7
+2026-11-21 10:00:00 start martinciu/fitcat#7
+2026-11-22 08:00:00 start martinciu/ccpulse#600
+EOF
+cat >"$QFF_LOG_DIR/factory.log" <<'EOF'
+2026-11-20 10:30:00 pass: martinciu/ccpulse#547 outcome=merged rc=0 reason=merged PR #12
+2026-11-20 11:20:00 pass: martinciu/gruppo#93 outcome=needs-you rc=0 reason=stopped — Step 1: see merged PR #77
+2026-11-20 11:21:00 pass: martinciu/gruppo#93 — removing factory:working failed
+2026-11-20 12:45:00 pass: martinciu/gruppo#93 outcome=ready rc=0 reason=ready to merge
+2026-11-21 10:40:00 pass: martinciu/fitcat#7 outcome=needs-you rc=0 reason=needs-you — merged PR #99
+EOF
+printf '%s' '{"total_cost_usd":2.5,"session_id":"s93","duration_ms":1,"modelUsage":{"m":{"inputTokens":1,"cacheReadInputTokens":10,"cacheCreationInputTokens":100,"outputTokens":7}}}' \
+  >"$QFF_LOG_DIR/runs/2026-11-20-martinciu__gruppo-93.json"
+: >"$QFF_LOG_DIR/runs/2026-11-20-martinciu__ccpulse-547.json"
+printf '[]' >"$QFF_LOG_DIR/runs/2026-11-21-martinciu__fitcat-7.json"
+qff_record_write martinciu/ccpulse 600 outcome=needs-you pr=15
+
+before=$(rsnap); run_cli report --since 2026-11-01 --json; after=$(rsnap)
+assert_eq "$rc" "0" "report: exit 0"
+assert_eq "$(rj '.since')" '"2026-11-01"' "report: since echoed"
+assert_eq "$(rj 'keys')" '["runs","since","totals"]' "report: exactly the documented keys"
+assert_eq "$(rj '[.runs[] | [.repo, .issue, .state, .outcome, .wall_minutes, .pr, .cost_usd]]')" \
+  '[["martinciu/ccpulse",547,"done","merged",30,12,null],["martinciu/gruppo",93,"done","needs-you",20,null,null],["martinciu/gruppo",93,"done","ready",45,null,2.5],["martinciu/fitcat",7,"unfinished",null,null,null,null],["martinciu/fitcat",7,"done","needs-you",40,null,null],["martinciu/ccpulse",600,"unfinished",null,null,15,null]]' \
+  "report: pairing (bounded by the next start), wall time, pr only from a merged reason or the latest row's record, cost only on the last same-day run"
+assert_eq "$(rj '.runs[0] | keys_unsorted')" '["repo","issue","started","ended","outcome","reason","state","wall_minutes","pr","cost_usd","tokens","session_id"]' "report: a row has exactly the documented fields"
+assert_eq "$(rj '.runs[0] | [.started, .ended]')" '["2026-11-20T10:00:00+00:00","2026-11-20T10:30:00+00:00"]' "report: ISO stamps"
+assert_eq "$(rj '.runs[1] | [.reason, .pr]')" '["stopped — Step 1: see merged PR #77",null]' "report: a needs-you reason that mentions a merged PR gives no pr"
+assert_eq "$(rj '.runs[2] | [.tokens, .session_id]')" '[{"m":{"in":111,"out":7}},"s93"]' "report: tokens in = input + cache read + cache creation; session id"
+assert_eq "$(rj '.runs[1] | [.tokens, .session_id]')" '[null,null]' "report: earlier same-day run -> no cost/tokens/session"
+assert_eq "$(rj '.runs[0] | [.tokens, .session_id]')" '[null,null]' "report: a 0-byte run JSON -> nulls"
+assert_eq "$(rj '.runs[4] | [.cost_usd, .tokens]')" '[null,null]' "report: a non-object run JSON -> nulls"
+assert_eq "$(rj '.runs[3] | [.ended, .reason]')" '[null,null]' "report: unfinished -> ended/reason null"
+assert_eq "$(rj '.totals')" '{"runs":6,"by_outcome":{"merged":1,"ready":1,"needs-you":2,"unfinished":2,"running":0},"cost_usd":2.5,"wall_minutes":135}' "report: totals"
+assert_eq "$after" "$before" "report: logs and state dir byte-identical"
+assert_eq "$(logf gh.log)" "" "report: no gh call at all"
+assert_eq "$(logf calls.log)" "" "report: no tmux / launchctl / any shimmed tool call"
+
+# A window that starts later drops the rows before it, not the pairing of the rest.
+run_cli report --since 2026-11-21 --json
+assert_eq "$(rj '[.runs[] | [.repo, .issue, .state]]')" '[["martinciu/fitcat",7,"unfinished"],["martinciu/fitcat",7,"done"],["martinciu/ccpulse",600,"unfinished"]]' "report: --since keeps only the starts on or after it"
+run_cli report --since 2026-12-01 --json
+assert_eq "$rc:$(rj '.runs')" "0:[]" "report: nothing in the window -> exit 0, no rows"
+assert_eq "$(rj '.totals')" '{"runs":0,"by_outcome":{"merged":0,"ready":0,"needs-you":0,"unfinished":0,"running":0},"cost_usd":0,"wall_minutes":0}' "report: ... and all-zero totals with all five outcome keys"
+
+# Running: the latest start of an issue, a live lock and a record that says running.
+qff_record_write martinciu/ccpulse 600 outcome=running
+mkdir -p "$QFF_STATE_DIR/lock"
+sleep 300 & LP=$!
+echo "$LP" >"$QFF_STATE_DIR/lock/pid"
+run_cli report --since 2026-11-01 --json
+assert_eq "$(rj '.runs[5] | [.state, .outcome, .pr]')" '["running",null,15]' "report: live lock + record running -> state running"
+assert_eq "$(rj '.totals.by_outcome | [.unfinished, .running]')" '[1,1]' "report: running counts under running, not unfinished"
+# A record's pr and running flag belong to the issue's latest start only.
+qff_record_write martinciu/fitcat 7 outcome=running pr=99
+run_cli report --since 2026-11-01 --json
+assert_eq "$(rj '[.runs[3], .runs[4] | [.state, .pr]]')" '[["unfinished",null],["done",99]]' "report: the record's pr and running only reach the issue's latest start; an earlier dead run stays unfinished"
+rm -f "${QFF_STATE_DIR:?}/runs/martinciu__fitcat__7.json"
+# Not running: a dead pid, or a live lock whose record isn't running.
+qff_record_write martinciu/ccpulse 600 outcome=needs-you
+run_cli report --since 2026-11-01 --json
+assert_eq "$(rj '.runs[5].state')" '"unfinished"' "report: live lock but the record isn't running -> unfinished"
+qff_record_write martinciu/ccpulse 600 outcome=running
+kill "$LP"; wait "$LP" 2>/dev/null
+run_cli report --since 2026-11-01 --json
+assert_eq "$(rj '.runs[5].state')" '"unfinished"' "report: record running but a dead lock -> unfinished"
+rm -rf "${QFF_STATE_DIR:?}/lock"
+qff_record_write martinciu/ccpulse 600 outcome=needs-you
+
+# Default since: 7 days back.
+run_cli report --json
+assert_eq "$(rj '.since')" "\"$(TZ=UTC date -v-7d +%F)\"" "report: default since = 7 days ago"
+
+# Usage
+run_cli report --since 2026-13-45
+assert_eq "$rc" "2" "report: an impossible date -> usage, exit 2"
+run_cli report --since 2026-02-30
+assert_eq "$rc" "2" "report: a date that rolls over (Feb 30) -> usage, exit 2"
+run_cli report --since yesterday
+assert_eq "$rc" "2" "report: a non-date -> usage, exit 2"
+run_cli report --since 2026-1-5
+assert_eq "$rc" "2" "report: a date not in YYYY-MM-DD form -> usage, exit 2"
+run_cli report --since ''
+assert_eq "$rc" "2" "report: an empty --since -> usage, exit 2"
+run_cli report --since
+assert_eq "$rc" "2" "report: --since without a value -> usage, exit 2"
+run_cli report --bogus
+assert_eq "$rc" "2" "report: unknown argument -> usage, exit 2"
+assert_contains "$(cat "$SHIM/cli.err")" "quickfix-factory report [--since YYYY-MM-DD] [--json]" "report: usage lists it"
+run_cli report extra
+assert_eq "$rc" "2" "report: a positional argument -> usage, exit 2"
+run_cli report --since 2026-11-01 --json extra
+assert_eq "$rc" "2" "report: an extra argument after the options -> usage, exit 2"
+run_cli report --json --since 2026-11-01
+assert_eq "$rc:$(rj '.since')" '0:"2026-11-01"' "report: the options come in either order"
+
+# Text mode
+run_cli report --since 2026-11-01
+assert_eq "$rc" "0" "report text: exit 0"
+assert_contains "$out" "gruppo#93" "report text: names the issue of a row"
+assert_contains "$out" "ccpulse#600" "report text: ... every row"
+assert_contains "$out" "135" "report text: shows the wall-minutes total"
+assert_contains "$out" "2.50" "report text: shows the cost"
+run_cli report --since 2026-12-01
+assert_eq "$rc" "0" "report text: an empty window -> exit 0"
+assert_true "report text: ... and still prints something" test -n "$out"
+
+# Lookalike log lines and hostile text stay data.
+HTITLE=$'tab\tand \\ back "quoted" 🏭'
+cat >"$QFF_LOG_DIR/runs.log" <<'EOF'
+2026-11-20 10:00:00 start martinciu/ccpulse#1
+2026-11-20 11:00:00 start martinciu/ccpulse#2
+2026-11-20 12:00:00 start martinciu/ccpulse#3
+2026-11-20 13:00:00 start martinciu/ccpulse#4
+2026-11-20 14:00:00 start martinciu/ccpulse#5
+not a start line at all
+2026-11-20 15:00:00 start martinciu/ccpulse#6 extra
+EOF
+{
+  printf '%s\n' '2026-11-20 09:00:00 pass: paused'
+  printf '%s\n' '2026-11-20 10:10:00 pass: martinciu/ccpulse#1 outcome=needs-you rc=0 reason=stopped — x outcome=merged rc=0 reason=merged PR #5'
+  printf '%s\n' '2026-11-20 11:10:00 pass: martinciu/ccpulse#2 outcome=merged rc=0 reason=merged PR #12 and more'
+  printf '2026-11-20 12:10:00 pass: martinciu/ccpulse#3 outcome=needs-you rc=0 reason=%s\n' "$HTITLE"
+  printf '%s\n' '2026-11-20 13:10:00 pass: martinciu/ccpulse#4 — run record update failed'
+  printf '%s\n' '2026-11-20 15:10:00 pass: martinciu/ccpulse#6 outcome=ready rc=0 reason=ready to merge'
+} >"$QFF_LOG_DIR/factory.log"
+printf '%s' '{{' >"$QFF_LOG_DIR/runs/2026-11-20-martinciu__ccpulse-1.json"
+printf '%s' '{"total_cost_usd":"3","session_id":7,"modelUsage":"x"}' >"$QFF_LOG_DIR/runs/2026-11-20-martinciu__ccpulse-2.json"
+printf '%s' '{"total_cost_usd":1.25} {"total_cost_usd":9}' >"$QFF_LOG_DIR/runs/2026-11-20-martinciu__ccpulse-3.json"
+printf '%s' '{"total_cost_usd":0.5,"modelUsage":{"a":{"outputTokens":3},"b":{"inputTokens":"x"}}}' >"$QFF_LOG_DIR/runs/2026-11-20-martinciu__ccpulse-4.json"
+printf '%s' '{"total_cost_usd":0.75,"session_id":"s5","modelUsage":{"a":{"inputTokens":2,"outputTokens":3}}}' >"$QFF_LOG_DIR/runs/2026-11-20-martinciu__ccpulse-5.json"
+qff_record_write martinciu/ccpulse 5 outcome=running pr=7
+printf '%s' 'garbage' >"$QFF_STATE_DIR/runs/martinciu__ccpulse__2.json"   # an unreadable record: no pr, no failure
+before=$(rsnap); run_cli report --since 2026-11-01 --json; after=$(rsnap)
+assert_eq "$rc" "0" "report: lookalike lines, odd run JSONs and an unreadable record -> exit 0"
+assert_eq "$(rj '[.runs[] | [.issue, .state, .outcome, .pr, .cost_usd]]')" \
+  '[[1,"done","needs-you",null,null],[2,"done","merged",null,null],[3,"done","needs-you",null,null],[4,"unfinished",null,null,0.5],[5,"unfinished",null,7,0.75]]' \
+  "report: the first outcome= is the pass's; a merged reason must be exactly 'merged PR #N'; a '—' line, 'pass: paused' and a start with trailing text are not pass lines or starts; odd run JSONs give null cost"
+assert_eq "$(jq -r '.runs[0].reason' <<<"$out")" 'stopped — x outcome=merged rc=0 reason=merged PR #5' "report: a reason that contains ' outcome=' is kept whole"
+assert_eq "$(jq -r '.runs[2].reason' <<<"$out")" "$HTITLE" "report: a reason with a tab, quotes, a backslash and an emoji round-trips"
+assert_eq "$(rj '.runs[3] | [.cost_usd, .tokens]')" '[0.5,null]' "report: token counts that aren't numbers -> tokens null, the cost is still read"
+assert_eq "$(rj '.runs[4] | [.tokens, .session_id]')" '[{"a":{"in":2,"out":3}},"s5"]' "report: a clean run JSON gives tokens and session"
+assert_eq "$after" "$before" "report: odd input leaves logs and state byte-identical"
+# The library alone is silent too (the unreadable record would otherwise log a line).
+before=$(rsnap); direct=$(TZ=UTC qff_report_json 2026-11-01); drc=$?; after=$(rsnap)
+assert_eq "$drc:$(jq -c '.totals.runs' <<<"$direct")" "0:5" "report lib: qff_report_json prints the same object"
+assert_eq "$after" "$before" "report lib: ... and, without QFF_NO_LOG, still writes no log line"
+out=$(qff_report_json 'not a date' 2>/dev/null); rc=$?
+assert_eq "$rc:$out" "1:" "report lib: a malformed since -> rc 1, nothing on stdout"
+# A cost total that isn't exact in binary floating point comes out rounded.
+printf '%s\n' '2026-11-20 10:00:00 start martinciu/ccpulse#1' '2026-11-20 11:00:00 start martinciu/ccpulse#2' >"$QFF_LOG_DIR/runs.log"
+: >"$QFF_LOG_DIR/factory.log"
+printf '%s' '{"total_cost_usd":0.1}' >"$QFF_LOG_DIR/runs/2026-11-20-martinciu__ccpulse-1.json"
+printf '%s' '{"total_cost_usd":0.2}' >"$QFF_LOG_DIR/runs/2026-11-20-martinciu__ccpulse-2.json"
+run_cli report --since 2026-11-01 --json
+assert_eq "$rc:$(rj '[.runs[].cost_usd]'):$(rj '.totals.cost_usd')" "0:[0.1,0.2]:0.3" "report: the cost total is rounded (0.1 + 0.2 -> 0.3, not 0.30000000000000004)"
+
+# Text mode: control characters of a reason never reach the terminal.
+{
+  printf '%s\n' '2026-11-20 15:00:00 start martinciu/ccpulse#6'
+} >"$QFF_LOG_DIR/runs.log"
+printf '2026-11-20 15:10:00 pass: martinciu/ccpulse#6 outcome=needs-you rc=0 reason=evil \e[31mred\e[0m\ttab\n' >"$QFF_LOG_DIR/factory.log"
+run_cli report --since 2026-11-01
+assert_eq "$rc" "0" "report text: a reason with terminal escapes -> exit 0"
+assert_not_contains "$out" $'\e' "report text: control characters of a reason never reach the terminal"
+assert_contains "$out" "evil" "report text: ... but the text is still there"
+
+# A reason carries tool stderr, so it can hold a byte that isn't UTF-8: matching
+# is byte-wise, whatever the caller's locale, and that summary still pairs.
+printf '2026-11-20 10:00:00 start martinciu/ccpulse#1\n2026-11-20 11:00:00 start martinciu/ccpulse#2\n' >"$QFF_LOG_DIR/runs.log"
+{
+  printf '2026-11-20 10:10:00 pass: martinciu/ccpulse#1 outcome=needs-you rc=0 reason=bad \xff byte\n'
+  printf '2026-11-20 11:10:00 pass: martinciu/ccpulse#2 outcome=merged rc=0 reason=merged PR #8\n'
+} >"$QFF_LOG_DIR/factory.log"
+CLI_ENV=(TZ=UTC LC_ALL=en_US.UTF-8)
+run_cli report --since 2026-11-01 --json
+CLI_ENV=(TZ=UTC)
+assert_eq "$rc:$(rj '[.runs[] | [.issue, .state, .outcome, .wall_minutes, .pr]]')" '0:[[1,"done","needs-you",10,null],[2,"done","merged",10,8]]' "report: a summary with an invalid UTF-8 byte in its reason pairs its run (done), and the one after it still pairs"
+assert_eq "$(rj '.runs[0].reason | startswith("bad ") and endswith(" byte")')" "true" "report: ... its reason kept around the byte"
+assert_eq "$(rj '.totals.by_outcome | [.merged, .["needs-you"], .unfinished]')" "[1,1,0]" "report: ... and no run is left unfinished"
+
+# Fresh machine: no state dir, no logs.
+rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
+run_cli report --json
+assert_eq "$rc" "0" "report: fresh machine (no state, no logs) -> exit 0"
+assert_eq "$(rj '.runs')" "[]" "report: fresh machine -> no rows"
+assert_eq "$(rj '.totals')" '{"runs":0,"by_outcome":{"merged":0,"ready":0,"needs-you":0,"unfinished":0,"running":0},"cost_usd":0,"wall_minutes":0}' "report: fresh machine -> all-zero totals"
+assert_true "report: ... and it creates neither the state nor the log dir" test ! -e "$QFF_STATE_DIR" -a ! -e "$QFF_LOG_DIR"
+run_cli report
+assert_eq "$rc" "0" "report text: fresh machine -> exit 0"
+assert_true "report text: ... and still creates no dir" test ! -e "$QFF_STATE_DIR" -a ! -e "$QFF_LOG_DIR"
+
+# Fail closed: a log that exists but can't be read is exit 1, one stderr line, no JSON.
+mkdir -p "$QFF_LOG_DIR"
+printf '2026-11-20 10:00:00 start martinciu/ccpulse#1\n' >"$QFF_LOG_DIR/runs.log"
+printf '2026-11-20 10:10:00 pass: martinciu/ccpulse#1 outcome=merged rc=0 reason=merged PR #5\n' >"$QFF_LOG_DIR/factory.log"
+chmod 000 "$QFF_LOG_DIR/factory.log"
+run_cli report --since 2026-11-01 --json
+assert_eq "$rc:$out" "1:" "report: an unreadable factory.log -> exit 1, nothing on stdout"
+assert_eq "$(wc -l <"$SHIM/cli.err" | tr -d ' ')" "1" "report: ... one stderr line"
+assert_contains "$(cat "$SHIM/cli.err")" "factory.log" "report: ... naming factory.log"
+chmod 644 "$QFF_LOG_DIR/factory.log"
+chmod 000 "$QFF_LOG_DIR/runs.log"
+run_cli report --since 2026-11-01 --json
+assert_eq "$rc:$out" "1:" "report: an unreadable runs.log -> exit 1, nothing on stdout"
+assert_contains "$(cat "$SHIM/cli.err")" "runs.log" "report: ... naming runs.log"
+run_cli report --since 2026-11-01
+assert_eq "$rc:$out" "1:" "report text: an unreadable runs.log -> exit 1, nothing on stdout"
+chmod 644 "$QFF_LOG_DIR/runs.log"
+run_cli report --since 2026-11-01 --json
+assert_eq "$rc:$(rj '.totals.by_outcome.merged')" "0:1" "report: both logs readable again -> the run is paired"
+# A log dir without the search bit: its logs can't be told from none. Fail closed.
+chmod 000 "$QFF_LOG_DIR"
+run_cli report --since 2026-11-01 --json
+assert_eq "$rc:$out" "1:" "report: an unsearchable log dir -> exit 1, nothing on stdout (not a fresh machine)"
+assert_eq "$(wc -l <"$SHIM/cli.err" | tr -d ' ')" "1" "report: ... one stderr line"
+assert_contains "$(cat "$SHIM/cli.err")" "runs.log" "report: ... naming runs.log"
+run_cli report --since 2026-11-01
+assert_eq "$rc:$out" "1:" "report text: an unsearchable log dir -> exit 1, nothing on stdout"
+chmod 755 "$QFF_LOG_DIR"
+run_cli report --since 2026-11-01 --json
+assert_eq "$rc:$(rj '.totals.by_outcome.merged')" "0:1" "report: the log dir searchable again -> the run is paired"
+# A log with no start line, or no pass line, is no failure.
+printf 'nothing here\n' >"$QFF_LOG_DIR/runs.log"
+: >"$QFF_LOG_DIR/factory.log"
+run_cli report --since 2026-11-01 --json
+assert_eq "$rc:$(rj '.runs')" "0:[]" "report: logs without a start line -> exit 0, no rows"
+
+rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
 clear_fixtures
 
 # ─── sections end here — append new sections ABOVE this line ──
