@@ -350,7 +350,7 @@ qff_edit_reason() {
 #   edited by <login> | comment edited by <login> | too many edits |
 #   edit check failed         see qff_edit_reason
 #   local branch <b>          a local branch <n> / <n>-* — the owner is on it
-#   remote branch <b>         origin has refs/heads/<n>-* (e.g. the CI router)
+#   remote branch <b>         origin has refs/heads/<n> or <n>-* (e.g. the CI router)
 #   open PR #<m>              an open PR whose head is <n> / <n>-*
 # A failing check never means "eligible": it is a skip whose reason names the
 # check (issue unreadable, repo check failed, comments unavailable, edit check
@@ -400,9 +400,12 @@ qff_skip_reason() {
   b=${out%%$'\n'*}
   if [[ -n $b ]]; then echo "local branch $b"; return 1; fi
 
-  # The FULL ref glob: a bare "<n>-*" also matches refs/heads/foo/<n>-z.
+  # The FULL ref patterns (a bare "<n>-*" also matches refs/heads/foo/<n>-z),
+  # both of them, as the local check does: issue_prepare names the branch just
+  # "<n>" when no slug is generated. ls-remote tail-matches at a path boundary,
+  # so "refs/heads/547" does not match refs/heads/5470 or refs/heads/foo/547.
   out=$(_qff_git_batch -C "$checkout" ls-remote --heads origin \
-    "refs/heads/$n-*" 2>/dev/null) \
+    "refs/heads/$n" "refs/heads/$n-*" 2>/dev/null) \
     || { echo "remote check failed"; return 1; }
   b=${out%%$'\n'*}
   if [[ -n $b ]]; then
@@ -426,7 +429,8 @@ qff_skip_reason() {
 # and nothing when none is eligible; rc 2 when the search / `issue view` /
 # `sesh list` itself failed (or the arguments are wrong). Each skipped issue is logged:
 # "skip: <owner/repo>#<n> — <reason>", including "no checkout" (no sesh entry
-# for its repo). Stops at the first eligible issue.
+# for its repo). Stops at the first eligible issue. The search leaves out
+# archived repos (`--archived=false`): nothing there can be claimed.
 #
 # The search index lags, so each search candidate with a checkout is re-read
 # live (`gh issue view … --json number,author,labels,createdAt,state`) and the
@@ -466,8 +470,11 @@ qff_next_issue() {
       || { qff_log "issue view unreadable: $repo#$n"; return 2; }
     lines=("$repo"$'\t'"$n"$'\t'"$json")
   else
+    # --archived=false: an archived repo's issue can't be claimed (labels and
+    # edits are read-only there), and as the oldest it would be picked first on
+    # every pass, so no other issue would ever be processed.
     raw=$(gh search issues --owner "$QFF_OWNER" --label quick-fix --state open \
-      --json repository,number,author,labels,createdAt --limit 100) \
+      --archived=false --json repository,number,author,labels,createdAt --limit 100) \
       || { qff_log "search failed"; return 2; }
     if ! printf '%s' "$raw" | jq -e 'type == "array"' >/dev/null 2>&1; then
       qff_log "search output unreadable"; return 2

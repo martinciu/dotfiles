@@ -910,6 +910,20 @@ fresh_co; git -C "$CO" push -q origin main:refs/heads/547-x
 out=$(skip "$J_OK"); rc=$?
 assert_eq "$rc:$out" "1:remote branch 547-x" "skip: origin has refs/heads/547-x -> 'remote branch 547-x'"
 
+# issue_prepare names the branch just "<n>" when no slug is generated: a pushed
+# bare refs/heads/<n> (another machine, local branch deleted) must count too.
+fresh_co; git -C "$CO" push -q origin main:refs/heads/547
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:remote branch 547" "skip: origin has bare refs/heads/547 -> 'remote branch 547'"
+# ... but only that exact name: a longer number or a nested path is no match.
+fresh_co
+git -C "$CO" push -q origin main:refs/heads/5470
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "0:" "skip: origin has only refs/heads/5470 -> still eligible (no false skip)"
+git -C "$CO" push -q origin main:refs/heads/foo/547
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "0:" "skip: origin has refs/heads/5470 and refs/heads/foo/547 -> still eligible"
+
 # ls-remote runs with no prompts and a bounded ssh (launchd has no terminal).
 REAL_GIT=$(command -v git)
 GS=$(mktemp -d "$T/gitshim.XXXXXX")
@@ -1192,8 +1206,8 @@ assert_eq "$out" "martinciu/strava-timeline${TAB}11${TAB}$CO_STR" \
 assert_contains "$(cat "$QFF_LOG_DIR/factory.log")" "skip: martinciu/fitcat#12 $EM author someone" \
   "next: logs 'skip: <repo>#<n> — <reason>' for the skipped issue"
 assert_contains "$(cat "$SHIM/gh.log")" \
-  "search issues --owner martinciu --label quick-fix --state open --json repository,number,author,labels,createdAt --limit 100" \
-  "next: searches the owner's open quick-fix issues"
+  "search issues --owner martinciu --label quick-fix --state open --archived=false --json repository,number,author,labels,createdAt --limit 100" \
+  "next: searches the owner's open quick-fix issues, archived repos excluded"
 assert_not_contains "$(cat "$SHIM/gh.log")" "issues/10/comments" "next: stops at the first eligible issue"
 
 # creation order is by createdAt, not by search order.
