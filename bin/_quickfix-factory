@@ -695,17 +695,20 @@ qff_quota_knobs_reason() {
 # Run <cmd…> with a hard deadline: after <seconds> it is killed (SIGKILL) and
 # the rc is 142, what bash reports for an alarm. `perl -e 'alarm shift; exec
 # @ARGV'` would not bound ccpulse: the Go runtime catches SIGALRM and carries
-# on. Otherwise the command's own rc (128 + n when signal n ended it, 127 when
-# it can't be run).
+# on. The command runs as the leader of its own process group and the kill
+# takes the whole group, so a grandchild holding the stdout pipe can't keep a
+# caller's `$(…)` open past the deadline. Otherwise the command's own rc (128 +
+# n when signal n ended it, 127 when it can't be run).
 _qff_run_bounded() {
   perl -e '
     my $t = shift;
     my $pid = fork;
     exit 126 unless defined $pid;
-    if (!$pid) { exec @ARGV; exit 127 }
-    $SIG{ALRM} = sub { kill "KILL", $pid; waitpid $pid, 0; exit 142 };
+    if (!$pid) { setpgrp(0, 0); exec @ARGV; exit 127 }
+    $SIG{ALRM} = sub { kill "KILL", -$pid; waitpid $pid, 0; exit 142 };
     alarm $t;
     waitpid $pid, 0;
+    alarm 0;
     exit(($? & 127) ? 128 + ($? & 127) : $? >> 8);' "$@"
 }
 

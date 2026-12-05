@@ -492,7 +492,9 @@ SHIM
 
 # ccpulse: appends "<args>" to ccpulse.log and "ccpulse <args>" to calls.log.
 #   ccpulse.sleep → ignores SIGALRM (like the Go binary) and execs
-#   `sleep <n>`; ccpulse.fail → a stderr line, rc 1; ccpulse.out → printed
+#   `sleep <n>`; ccpulse.fork → the same, after backgrounding a `sleep <n>` of
+#   its own that inherits stdout (a grandchild holding the caller's pipe);
+#   ccpulse.fail → a stderr line, rc 1; ccpulse.out → printed
 #   verbatim (raw text, for garbage); ccpulse.json → printed (set_quota writes
 #   it); else the default answer, under the line and stamped now.
 write_ccpulse_shim() {
@@ -502,6 +504,7 @@ d=$(cd "$(dirname "$0")" && pwd)
 echo "$*" >>"$d/ccpulse.log"
 echo "ccpulse $*" >>"$d/calls.log"
 if [ -f "$d/ccpulse.sleep" ]; then trap '' ALRM; exec sleep "$(cat "$d/ccpulse.sleep")"; fi
+if [ -f "$d/ccpulse.fork" ]; then n=$(cat "$d/ccpulse.fork"); sleep "$n" & trap '' ALRM; exec sleep "$n"; fi
 [ -e "$d/ccpulse.fail" ] && { echo "ccpulse: database is locked" >&2; exit 1; }
 [ -f "$d/ccpulse.out" ] && { cat "$d/ccpulse.out"; exit 0; }
 [ -f "$d/ccpulse.json" ] && { cat "$d/ccpulse.json"; exit 0; }
@@ -1537,7 +1540,7 @@ clear_fixtures() {
     "${SHIM:?}/pr-files.json" "${SHIM:?}/pr-changed-files" "${SHIM:?}/tmux-list-clients.queue" \
     "${SHIM:?}"/issue-live-*.json "${SHIM:?}/repo-name" "${SHIM:?}/gh.hook" \
     "${SHIM:?}/repo-name.rc" "${SHIM:?}/issue-state.rc" \
-    "${SHIM:?}/ccpulse.json" "${SHIM:?}/ccpulse.out" "${SHIM:?}/ccpulse.sleep"
+    "${SHIM:?}/ccpulse.json" "${SHIM:?}/ccpulse.out" "${SHIM:?}/ccpulse.sleep" "${SHIM:?}/ccpulse.fork"
 }
 # claimed_issue → the world's default live issue: open, a claimed quick-fix
 # (what the gate re-reads); per-issue issue-state-<n>.json still wins.
@@ -4519,6 +4522,17 @@ el=$(( $(date +%s) - t0 ))
 rm -f "$SHIM/ccpulse.sleep"
 assert_eq "$rc:$r" "2:quota unavailable (ccpulse failed: rc 142)" "quota: ccpulse hangs (ignoring SIGALRM) -> timed out, unavailable"
 assert_true "quota: ... in about QFF_QUOTA_TIMEOUT, not the 5 s hang (took ${el}s)" test "$el" -lt 4
+
+# ... and a ccpulse that leaves a grandchild holding its stdout: the deadline
+# kills the whole process group, or the caller's $(...) stays open until the
+# grandchild's own sleep ends.
+echo 5 >"$SHIM/ccpulse.fork"
+t0=$(date +%s)
+r=$(QFF_QUOTA_TIMEOUT=1 qff_quota_reason); rc=$?
+el=$(( $(date +%s) - t0 ))
+rm -f "$SHIM/ccpulse.fork"
+assert_eq "$rc:$r" "2:quota unavailable (ccpulse failed: rc 142)" "quota: ccpulse leaves a grandchild holding stdout -> timed out, unavailable"
+assert_true "quota: ... in about QFF_QUOTA_TIMEOUT, not the grandchild's 5 s (took ${el}s)" test "$el" -lt 4
 
 # ccpulse not installed: a PATH of links to the tools the check needs, never a
 # system directory (the real ccpulse is on the original PATH).
