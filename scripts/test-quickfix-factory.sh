@@ -3599,6 +3599,40 @@ assert_contains "$(logf launchctl.log)" "bootout gui/$(id -u)/com.martinciu.quic
 rm -rf "$QFF_STATE_DIR"
 clear_fixtures
 
+# ─── section: status/report plumbing ────────
+echo
+echo "status/report plumbing"
+
+new_world
+reset_logs
+QFF_NO_LOG=1 qff_log "should not appear"
+assert_true "no-log: QFF_NO_LOG=1 -> qff_log writes nothing (no log dir created)" test ! -e "$QFF_LOG_DIR"
+qff_log "visible"
+assert_contains "$(flog)" "visible" "no-log: unset -> qff_log still writes"
+
+reset_logs; mkdir -p "$QFF_LOG_DIR"
+printf '%s 09:00:00 start martinciu/x#1\n%s 10:00:00 start martinciu/x#2\n%s 10:00:00 start martinciu/x#3\n' \
+  "$(date +%F)" "$(date +%F)" "$(date -r $(($(date +%s) - 86400)) +%F)" >"$QFF_LOG_DIR/runs.log"
+assert_eq "$(qff_today_starts)" "2" "today: counts only today's start lines"
+rm -f "$QFF_LOG_DIR/runs.log"
+out=$(qff_today_starts); rc=$?
+assert_eq "$rc:$out" "0:0" "today: no runs.log -> 0"
+touch "$QFF_LOG_DIR/runs.log"; chmod 000 "$QFF_LOG_DIR/runs.log"
+out=$(qff_today_starts); rc=$?
+assert_eq "$rc:$out" "2:" "today: unreadable runs.log -> rc 2, nothing printed"
+chmod 644 "$QFF_LOG_DIR/runs.log"
+
+mkdir -p "$QFF_STATE_DIR/lock"
+sleep 30 & LP=$!
+echo "$LP" >"$QFF_STATE_DIR/lock/pid"
+assert_true "lock-live: a live pid -> rc 0" qff_lock_live
+touch -t 200001010000 "$QFF_STATE_DIR/lock/pid"
+qff_lock_live; assert_eq "$?" "1" "lock-live: pid file written before boot -> rc 1"
+echo "$LP" >"$QFF_STATE_DIR/lock/pid"; kill "$LP"; wait "$LP" 2>/dev/null
+qff_lock_live; assert_eq "$?" "1" "lock-live: dead pid -> rc 1"
+rm -rf "$QFF_STATE_DIR/lock"
+qff_lock_live; assert_eq "$?" "1" "lock-live: no lock dir -> rc 1"
+
 # ─── sections end here — append new sections ABOVE this line ──
 
 # ─── Summary ────────────────────────────────

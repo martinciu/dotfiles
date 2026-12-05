@@ -111,9 +111,7 @@ install_agent() {
   # timeout, SIGKILLs it; AbandonProcessGroup keeps the headless claude alive
   # on its session, which the next pass's orphan recovery would then resume in
   # tmux while it is still writing. Checked before anything is written.
-  # (lock_live is defined below: resolved at call time, after the whole script
-  # has been read.)
-  if lock_live; then
+  if qff_lock_live; then
     echo "quickfix-factory: a pass is running — try again when it ends" >&2
     return 1
   fi
@@ -153,35 +151,11 @@ install_agent() {
 # cap of 0 is always reached); rc 1 below it; rc 2 when runs.log exists but
 # can't be read.
 cap_reached() {
-  local f="$QFF_LOG_DIR/runs.log" count
+  local count
   if ((QFF_DAILY_CAP == 0)); then return 0; fi
-  if [[ ! -e $f ]]; then return 1; fi
-  count=$(awk -v d="$(date +%F)" '$1 == d && $3 == "start" { c++ } END { print c + 0 }' "$f" 2>/dev/null) \
-    || return 2
+  count=$(qff_today_starts) || return 2
   if ((count >= QFF_DAILY_CAP)); then return 0; fi
   return 1
-}
-
-# Boot time, epoch seconds (`sysctl` lives in /usr/sbin, off launchd's PATH).
-boot_epoch() {
-  local out re='sec = ([0-9]+)'
-  out=$(/usr/sbin/sysctl -n kern.boottime 2>/dev/null) || return 1
-  [[ $out =~ $re ]] || return 1
-  echo "${BASH_REMATCH[1]}"
-}
-
-# rc 0 when the lock belongs to a live pass: its pid answers kill -0 and was
-# written since the last boot (after a reboot the same pid is some other
-# process). A missing or odd pid file is a pass that died while taking it.
-lock_live() {
-  local pid boot mtime
-  pid=$(cat "$LOCK/pid" 2>/dev/null) || return 1
-  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
-  kill -0 "$pid" 2>/dev/null || return 1
-  if boot=$(boot_epoch) && mtime=$(stat -f %m "$LOCK/pid" 2>/dev/null) && ((mtime < boot)); then
-    return 1
-  fi
-  return 0
 }
 
 # The EXIT trap: drop the lock, but only our own.
@@ -196,7 +170,7 @@ take_lock() {
   mkdir -p "$QFF_STATE_DIR" 2>/dev/null || return 2
   if ! mkdir "$LOCK" 2>/dev/null; then
     if [[ ! -d $LOCK ]]; then return 2; fi
-    if lock_live; then return 1; fi
+    if qff_lock_live; then return 1; fi
     old=$(cat "$LOCK/pid" 2>/dev/null) || old=""
     qff_log "pass: stale lock removed (pid ${old:-none})"
     rm -rf "$LOCK" 2>/dev/null || return 2

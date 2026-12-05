@@ -10,6 +10,12 @@
 # and runs it headless. This library holds its decisions; the CLI is glue.
 #
 #   qff_log <msg>                  append a timestamped line to factory.log
+#                                  (nothing at all when QFF_NO_LOG=1)
+#   qff_today_starts               how many `start` lines today's date has in
+#                                  runs.log (0 without one; rc 2: unreadable)
+#   qff_lock_live                  rc 0 when $QFF_STATE_DIR/lock belongs to a
+#                                  live pass (its pid answers and was written
+#                                  since boot), else rc 1
 #   qff_classify <result_text>     the run's last `FACTORY:` line, parsed:
 #                                  merge-ready <PR> | needs-you <PR> <reason>
 #                                  | stopped <reason> | none
@@ -100,12 +106,47 @@
 : "${QFF_TRUSTED_COMMENTERS=claude[bot]}"   # no colon: set-but-empty stays empty
 : "${QFF_BIN_DIR:=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")}"
 : "${QFF_MERGEABLE_WAIT:=5}"   # seconds between re-reads of a PR's UNKNOWN mergeable
+: "${QFF_NO_LOG:=0}"   # 1: qff_log writes nothing (read-only callers: status, report)
 
 # Append "<date> <time> <msg>" to $QFF_LOG_DIR/factory.log. A diagnostic must
-# never break the caller: an unwritable log dir is silently ignored.
+# never break the caller: an unwritable log dir is silently ignored. With
+# QFF_NO_LOG=1 nothing is written and no directory is created.
 qff_log() {
+  if [[ $QFF_NO_LOG == 1 ]]; then return 0; fi
   mkdir -p "$QFF_LOG_DIR" 2>/dev/null || return 0
   printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$QFF_LOG_DIR/factory.log" 2>/dev/null || true
+  return 0
+}
+
+# How many `start` lines today's (local) date has in $QFF_LOG_DIR/runs.log.
+# 0 without a runs.log; rc 2 (nothing printed) when it exists but can't be read.
+qff_today_starts() {
+  local f="$QFF_LOG_DIR/runs.log" count
+  if [[ ! -e $f ]]; then echo 0; return 0; fi
+  count=$(awk -v d="$(date +%F)" '$1 == d && $3 == "start" { c++ } END { print c + 0 }' "$f" 2>/dev/null) \
+    || return 2
+  echo "$count"
+}
+
+# Boot time, epoch seconds (`sysctl` lives in /usr/sbin, off launchd's PATH).
+_qff_boot_epoch() {
+  local out re='sec = ([0-9]+)'
+  out=$(/usr/sbin/sysctl -n kern.boottime 2>/dev/null) || return 1
+  [[ $out =~ $re ]] || return 1
+  echo "${BASH_REMATCH[1]}"
+}
+
+# rc 0 when the lock belongs to a live pass: its pid answers kill -0 and was
+# written since the last boot (after a reboot the same pid is some other
+# process). A missing or odd pid file is a pass that died while taking it.
+qff_lock_live() {
+  local lock="$QFF_STATE_DIR/lock" pid boot mtime
+  pid=$(cat "$lock/pid" 2>/dev/null) || return 1
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  if boot=$(_qff_boot_epoch) && mtime=$(stat -f %m "$lock/pid" 2>/dev/null) && ((mtime < boot)); then
+    return 1
+  fi
   return 0
 }
 
