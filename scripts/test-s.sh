@@ -292,7 +292,7 @@ SHIM
   assert_contains "$log" "set-option -t =dotfiles/feature-x: @session_root /tmp/fakerepo/.claude/worktrees/feature-x" \
     "2-arg-out stamps @session_root on the session"
   assert_contains "$log" "send-keys -t =dotfiles/feature-x: claude Enter" \
-    "2-arg-out fresh session sends 'claude' to window 1"
+    "2-arg-out fresh session sends 'claude' to the session's window"
   assert_not_contains "$log" "new-window" "2-arg-out fresh session opens no second window"
   rm -rf "$shimdir"
 
@@ -404,7 +404,7 @@ SHIM
   assert_contains "$log" "set-option -t =fixproject/feature-y: @session_root $fixture_real/.claude/worktrees/feature-y" \
     "1-arg-in stamps @session_root with worktree path"
   assert_contains "$log" "send-keys -t =fixproject/feature-y: claude Enter" \
-    "1-arg-in fresh session sends 'claude' to window 1"
+    "1-arg-in fresh session sends 'claude' to the session's window"
   assert_not_contains "$log" "new-window" "1-arg-in fresh session opens no second window"
   rm -rf "$shimdir" "$fixture"
 
