@@ -518,6 +518,8 @@ SHIM
       "s: real tmux, proj/422-x is not stamped by an s run for proj/42"
 
     "$shimdir/tmux" kill-server 2>/dev/null
+    # kill-server leaves the socket file behind: drop it, or every run adds one.
+    rm -f "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/$sock"
     rm -rf "$shimdir" "$wtdir"
   fi
 fi
