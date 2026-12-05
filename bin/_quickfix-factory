@@ -720,16 +720,18 @@ _qff_run_bounded() {
 #   "quota unavailable (<why>)" (unavailable true): a bad knob (ccpulse is
 #     then not asked), ccpulse not found / failed (rc 142: the timeout) / not
 #     one JSON object, has_7d not true, no numeric minutes_to_reset_7d,
-#     percent_7d not a number, quota_updated_at missing / unreadable / more
-#     than 300 s in the future;
+#     percent_7d not a number (null, nan and infinity count as no number),
+#     quota_updated_at missing / unreadable / more than 300 s in the future;
 #   "quota data predates the weekly reset" (minutes to reset ≤ 0);
 #   "quota data <h>h old (max <h>h)" (older than QFF_QUOTA_MAX_AGE);
 #   "quota <used>% ≥ <limit>% (<h>h to reset)" (at or over the line).
-# percent_7d is absent at 0% (ccpulse omits it). quota_updated_at is RFC 3339
-# with or without fractional seconds, Z or ±hh:mm. A field that can't be read
-# is null (an unavailable verdict keeps only the source). ccpulse runs with
-# stdin closed, stderr dropped, bounded by QFF_QUOTA_TIMEOUT. rc 0, also when
-# unavailable; rc 1 only when jq can't build the object.
+# percent_7d is absent at 0% (ccpulse omits it): only an absent key means 0%.
+# quota_updated_at is RFC 3339 with or without fractional seconds, Z or ±hh:mm,
+# with nothing after it (jq's `$` lets a trailing newline through, so the
+# anchor is `\z`). A field that can't be read is null (an unavailable verdict
+# keeps only the source). ccpulse runs with stdin closed, stderr dropped,
+# bounded by QFF_QUOTA_TIMEOUT. rc 0, also when unavailable; rc 1 only when jq
+# can't build the object.
 qff_quota_json() {
   local why="" out="" rc=0 now
   printf -v now '%(%s)T' -1
@@ -746,10 +748,12 @@ qff_quota_json() {
     def verdict(f): {ok: false, unavailable: false, used_pct: null, limit_pct: null,
       minutes_to_reset: null, updated_at: null, age_minutes: null, source: null, reason: null} + f;
     def unavailable(why; f): verdict(f + {unavailable: true, reason: "quota unavailable (\(why))"});
+    # jq reads a `nan` literal as a number (type "number"); only a finite one is a figure.
+    def finite: type == "number" and (isnan | not) and (isinfinite | not);
     # RFC 3339 "<date>T<time>[.<fraction>](Z|±hh:mm)" → epoch seconds; null when unreadable.
     def epoch:
       if type != "string" then null else
-        ([capture("^(?<t>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:[0-9]{2})$")]
+        ([capture("^(?<t>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:[0-9]{2})\\z")]
          | first) as $m
         | if $m == null then null else
             (try ($m.t + "Z" | fromdateiso8601) catch null) as $wall
@@ -771,8 +775,8 @@ qff_quota_json() {
           | $q.minutes_to_reset_7d as $min
           | ($q.quota_updated_at | epoch) as $at
           | if $q.has_7d != true then unavailable("no 7-day quota"; $src)
-            elif ($min | type) != "number" then unavailable("no minutes_to_reset_7d"; $src)
-            elif $p != null and ($p | type) != "number" then unavailable("percent_7d not a number"; $src)
+            elif ($min | finite | not) then unavailable("no minutes_to_reset_7d"; $src)
+            elif ($q | has("percent_7d")) and ($p | finite | not) then unavailable("percent_7d not a number"; $src)
             elif $q.quota_updated_at == null then unavailable("no quota_updated_at"; $src)
             elif $at == null then unavailable("quota_updated_at unreadable"; $src)
             elif $at - $now > 300 then unavailable("quota_updated_at in the future"; $src)
@@ -1543,8 +1547,8 @@ _qff_running_json() {
     line=$(jq -c '
       def field: (. // "" | tostring) | if . == "" then null else . end;
       if type == "object" and (.outcome | tostring) == "running"
-         and ((.started // "" | tostring) | test("^[0-9]+$"))
-         and ((.n // "" | tostring) | test("^[0-9]+$"))
+         and ((.started // "" | tostring) | test("^[0-9]+\\z"))
+         and ((.n // "" | tostring) | test("^[0-9]+\\z"))
          and ((.repo | field) != null)
       then {repo: (.repo | tostring), issue: (.n | tostring | tonumber), started: (.started | tostring | tonumber),
             session_id: (.session_id | field), branch: (.branch | field), worktree: (.worktree | field)}

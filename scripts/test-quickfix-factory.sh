@@ -4470,6 +4470,12 @@ assert_eq "$(qff_quota_json | jq -c 'keys')" "$KEYS" "quota: object shape (skip)
 set_quota '.has_7d = false | .quota_source = "cache_stale"'
 assert_eq "$(qff_quota_json | jq -c 'keys')" "$KEYS" "quota: object shape (unavailable, read from ccpulse)"
 assert_eq "$(q source)|$(q used_pct)" "cache_stale|null" "quota: unavailable keeps the source it could read, numbers null"
+# quota_source never decides the verdict: a stale cache (ccpulse through a 429
+# streak) is judged by its age alone.
+set_quota '.quota_source = "cache_stale"'
+assert_eq "$(q ok)" "true" "quota: cache_stale with a fresh stamp -> ok (the source is not read for the verdict)"
+set_quota ".quota_source = \"cache_stale\" | .quota_updated_at = \"$(ago 18000)\""
+assert_eq "$(q reason)" "quota data 5h old (max 4h)" "quota: cache_stale older than the max age -> the stale skip, by age alone"
 touch "$SHIM/ccpulse.fail"
 out=$(qff_quota_json); rc=$?
 assert_eq "$rc:$(jq -c 'keys' <<<"$out")" "0:$KEYS" "quota: object shape (ccpulse failed), qff_quota_json still rc 0"
@@ -4493,10 +4499,21 @@ set_quota '.minutes_to_reset_7d = null'; uq "minutes_to_reset_7d null" "no minut
 set_quota '.minutes_to_reset_7d = "840"'; uq "minutes_to_reset_7d a string" "no minutes_to_reset_7d"
 set_quota '.percent_7d = "60"'; uq "percent_7d a string" "percent_7d not a number"
 set_quota '.percent_7d = false'; uq "percent_7d false (not read as 0%)" "percent_7d not a number"
+set_quota '.percent_7d = null'; uq "percent_7d explicit null (only an absent key is 0%)" "percent_7d not a number"
+# jq's fromjson reads a `nan` literal as a number, and set_quota's jq can't
+# write one: raw text through ccpulse.out. The stamp is fresh and the other
+# field fine, so only the nan stands between this output and an ok verdict.
+printf '{"has_7d":true,"percent_7d":nan,"minutes_to_reset_7d":600,"quota_updated_at":"%s"}\n' "$(utc 0)" >"$SHIM/ccpulse.out"
+uq "percent_7d nan" "percent_7d not a number"
+printf '{"has_7d":true,"percent_7d":10,"minutes_to_reset_7d":nan,"quota_updated_at":"%s"}\n' "$(utc 0)" >"$SHIM/ccpulse.out"
+uq "minutes_to_reset_7d nan" "no minutes_to_reset_7d"
+rm -f "$SHIM/ccpulse.out"
 set_quota 'del(.quota_updated_at)'; uq "quota_updated_at absent" "no quota_updated_at"
 set_quota '.quota_updated_at = "yesterday"'; uq "quota_updated_at garbage" "quota_updated_at unreadable"
 set_quota '.quota_updated_at = 1733400000'; uq "quota_updated_at a number" "quota_updated_at unreadable"
 set_quota '.quota_updated_at = "2026-13-45T10:00:00Z"'; uq "quota_updated_at an impossible date" "quota_updated_at unreadable"
+# jq's `$` also matches before a final newline; the stamp must end at the Z.
+set_quota ".quota_updated_at = \"$(utc 0)\\n\""; uq "quota_updated_at with a trailing newline" "quota_updated_at unreadable"
 set_quota ".quota_updated_at = \"$(utc 3600)\""; uq "quota_updated_at an hour ahead" "quota_updated_at in the future"
 rm -f "$SHIM/ccpulse.json"
 
