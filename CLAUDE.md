@@ -188,8 +188,8 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   every 10 min). A pass takes the oldest open owner-authored `quick-fix` issue,
   runs `claude -p "/mc:factory <n>"` in its own worktree, then merges only
   through the gate (→ `factory:merged`), else `factory:needs-you`/`factory:ready` +
-  a tmux session resuming the run + a notification. **gruppo/dotfiles never auto-merge**
-  (`QFF_NO_MERGE`) — they change the factory itself. Pause: `touch
+  a tmux session resuming the run + a notification. Every repo merges only through
+  the gate; `QFF_NO_MERGE="<repo> …"` keeps a repo out (empty by default). Pause: `touch
   ~/.config/quickfix-factory/pause`. Env `QFF_*` overrides the defaults (cap
   5/day, timeout 7200 s, owner, trusted commenters, state/log dirs). After a
   merge to `main`, the owner runs bootstrap, then `quickfix-factory install`
