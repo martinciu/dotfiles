@@ -682,13 +682,13 @@ assert_eq "$out" $'needs-you 2 CI réd\nstopped Step 1: x\nmerge-ready 12\nnone'
 echo
 echo "qff_may_merge"
 
-qff_may_merge gruppo;   assert_eq "$?" "1" "may_merge: gruppo -> rc 1"
-qff_may_merge dotfiles; assert_eq "$?" "1" "may_merge: dotfiles -> rc 1"
-qff_may_merge ccpulse;  assert_eq "$?" "0" "may_merge: ccpulse -> rc 0"
-qff_may_merge gruppo-x; assert_eq "$?" "0" "may_merge: a name that merely starts with a listed one -> rc 0"
-qff_may_merge martinciu/gruppo; assert_eq "$?" "1" "may_merge: owner/repo form is reduced to the repo name -> rc 1"
-qff_may_merge "";       assert_eq "$?" "1" "may_merge: empty name -> rc 1 (never mergeable)"
-qff_may_merge "x/";     assert_eq "$?" "1" "may_merge: a name that reduces to nothing -> rc 1"
+( QFF_NO_MERGE="gruppo dotfiles"; qff_may_merge gruppo );   assert_eq "$?" "1" "may_merge: gruppo -> rc 1"
+( QFF_NO_MERGE="gruppo dotfiles"; qff_may_merge dotfiles ); assert_eq "$?" "1" "may_merge: dotfiles -> rc 1"
+( QFF_NO_MERGE="gruppo dotfiles"; qff_may_merge ccpulse );  assert_eq "$?" "0" "may_merge: ccpulse -> rc 0"
+( QFF_NO_MERGE="gruppo dotfiles"; qff_may_merge gruppo-x ); assert_eq "$?" "0" "may_merge: a name that merely starts with a listed one -> rc 0"
+( QFF_NO_MERGE="gruppo dotfiles"; qff_may_merge martinciu/gruppo ); assert_eq "$?" "1" "may_merge: owner/repo form is reduced to the repo name -> rc 1"
+( QFF_NO_MERGE="gruppo dotfiles"; qff_may_merge "" );       assert_eq "$?" "1" "may_merge: empty name -> rc 1 (never mergeable)"
+( QFF_NO_MERGE="gruppo dotfiles"; qff_may_merge "x/" );     assert_eq "$?" "1" "may_merge: a name that reduces to nothing -> rc 1"
 ( QFF_NO_MERGE="martinciu/dotfiles foo"; qff_may_merge dotfiles ); assert_eq "$?" "1" "may_merge: owner/repo entries in the list match the bare repo name"
 ( QFF_NO_MERGE="martinciu/dotfiles"; qff_may_merge martinciu/ccpulse ); assert_eq "$?" "0" "may_merge: ... and not other repos"
 ( QFF_NO_MERGE="foo"; qff_may_merge gruppo ); assert_eq "$?" "0" "may_merge: QFF_NO_MERGE override replaces the list"
@@ -1401,7 +1401,7 @@ new_world
 CO=$(mk_repo "$T/strict" martinciu/ccpulse)
 set_sesh ccpulse "$CO"
 set_search "$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T00:00:00Z quick-fix)"
-run_strict() { PATH="$SHIM:$ORIG_PATH" "$BASH" "$T/strict.sh" "$LIB" "$CO" "$1" 2>&1; }
+run_strict() { PATH="$SHIM:$ORIG_PATH" QFF_NO_MERGE="gruppo dotfiles" "$BASH" "$T/strict.sh" "$LIB" "$CO" "$1" 2>&1; }
 
 out=$(run_strict "$J_OK")
 assert_contains "$out" "classify=merge-ready 3" "strict: classify under set -euo pipefail"
@@ -1449,10 +1449,10 @@ echo
 echo "qff_may_merge / qff_comment_reason (case, empty login)"
 
 new_world
-qff_may_merge Martinciu/Dotfiles; assert_eq "$?" "1" "may_merge: repo names are case-insensitive (Martinciu/Dotfiles -> rc 1)"
-qff_may_merge GRUPPO; assert_eq "$?" "1" "may_merge: GRUPPO -> rc 1"
+( QFF_NO_MERGE="gruppo dotfiles"; qff_may_merge Martinciu/Dotfiles ); assert_eq "$?" "1" "may_merge: repo names are case-insensitive (Martinciu/Dotfiles -> rc 1)"
+( QFF_NO_MERGE="gruppo dotfiles"; qff_may_merge GRUPPO ); assert_eq "$?" "1" "may_merge: GRUPPO -> rc 1"
 ( QFF_NO_MERGE="Gruppo"; qff_may_merge gruppo ); assert_eq "$?" "1" "may_merge: list words are compared case-insensitively too"
-qff_may_merge CCPulse; assert_eq "$?" "0" "may_merge: a mergeable repo stays mergeable in any case"
+( QFF_NO_MERGE="gruppo dotfiles"; qff_may_merge CCPulse ); assert_eq "$?" "0" "may_merge: a mergeable repo stays mergeable in any case"
 printf '%s' '[{"user":{"login":"martinciu"}},{"user":{"login":""}}]' >"$SHIM/comments.json"
 out=$(qff_comment_reason martinciu/ccpulse 547); rc=$?
 assert_eq "$rc:$out" "1:comment by unknown" "comments: an empty login is foreign ('comment by unknown'), never skipped"
@@ -1912,10 +1912,10 @@ assert_contains "$log" "api graphql" "gate: re-reads the issue's edit history"
 assert_not_contains "$log" "pr merge" "gate: never merges by itself"
 
 reset_logs
-out=$(GREPO=martinciu/gruppo gate_then_merge); rc=$?
+out=$(GREPO=martinciu/gruppo QFF_NO_MERGE="gruppo dotfiles" gate_then_merge); rc=$?
 assert_eq "$rc:$out" "1:blocked: no-merge repo" "gate: no-merge repo (martinciu/gruppo) -> 'no-merge repo'"
 assert_eq "$(logf gh.log)" "" "gate: no-merge repo -> decided before any gh call (no pr merge)"
-out=$(GREPO=Martinciu/Dotfiles gate); rc=$?
+out=$(GREPO=Martinciu/Dotfiles QFF_NO_MERGE="gruppo dotfiles" gate); rc=$?
 assert_eq "$rc:$out" "1:no-merge repo" "gate: the no-merge list ignores case"
 
 # The gate re-reads the issue itself, first: still open, still a claimed
@@ -2454,7 +2454,7 @@ assert_not_contains "$(logf bd.log)" " close" "merge: bead already closed -> lef
 assert_eq "$(logf osascript.argv)" "" "merge: ... and that is not a failure"
 
 fresh_primary; reset_logs
-out=$(qff_merge martinciu/dotfiles 547 12 "$PCO" 547-fix ccpulse-547 "$MOID"); rc=$?
+out=$(QFF_NO_MERGE="gruppo dotfiles" qff_merge martinciu/dotfiles 547 12 "$PCO" 547-fix ccpulse-547 "$MOID"); rc=$?
 assert_eq "$rc:$out:$(logf gh.log)" "1:merge failed: no-merge repo:" "merge: a no-merge repo is refused before any gh call"
 out=$(qff_merge martinciu/ccpulse 547 12x "$PCO" 547-fix ccpulse-547 "$MOID"); rc=$?
 assert_eq "$rc:$out:$(logf gh.log)" "1:merge failed: bad arguments:" "merge: a non-numeric PR is refused before any gh call"
@@ -2767,7 +2767,7 @@ git -C "$SCO" branch -q 547-fix
 set_sesh ccpulse "$SCO"
 set_pr
 run_strict_ops() {
-  PATH="$SHIM:$ORIG_PATH" QFF_BIN_DIR="$SHIM/bin" QFF_MERGEABLE_WAIT=0 \
+  PATH="$SHIM:$ORIG_PATH" QFF_BIN_DIR="$SHIM/bin" QFF_MERGEABLE_WAIT=0 QFF_NO_MERGE="gruppo dotfiles" \
     "$BASH" "$T/strict-ops.sh" "$LIB" "$SW" "$SCO" "$SID" "$STARTED" "$1" "$GSHA" 2>&1
 }
 
@@ -3264,12 +3264,13 @@ assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=ready rc=0 reason=re
 
 cli_reset
 set_search "$(issue_obj martinciu/gruppo 547 martinciu 2026-11-01T00:00:00Z quick-fix)"
+CLI_ENV=(QFF_NO_MERGE="gruppo dotfiles")
 run_cli
-assert_eq "$rc" "0" "pass: merge-ready in gruppo -> exit 0"
-assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/gruppo --add-label factory:ready" "pass: merge-ready in gruppo -> factory:ready"
-assert_not_contains "$(logf gh.log)" "pr merge" "pass: merge-ready in gruppo -> no pr merge"
-assert_not_contains "$(logf gh.log)" "pr checks" "pass: merge-ready in gruppo -> no gate either"
-assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/gruppo --remove-label factory:working" "pass: gruppo -> factory:working removed"
+assert_eq "$rc" "0" "pass: merge-ready in gruppo (on QFF_NO_MERGE) -> exit 0"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/gruppo --add-label factory:ready" "pass: merge-ready in gruppo (on QFF_NO_MERGE) -> factory:ready"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: merge-ready in gruppo (on QFF_NO_MERGE) -> no pr merge"
+assert_not_contains "$(logf gh.log)" "pr checks" "pass: merge-ready in gruppo (on QFF_NO_MERGE) -> no gate either"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/gruppo --remove-label factory:working" "pass: gruppo (on QFF_NO_MERGE) -> factory:working removed"
 
 # The run's PR number is untrusted: a PR whose head isn't this run's branch
 # drives nothing.
@@ -3316,6 +3317,7 @@ assert_contains "$(logf gh.log)" "--remove-label factory:working" "pass: the mer
 # outcome. It overrides merge-ready (no gate, no factory:ready).
 cli_reset
 set_search "$(issue_obj martinciu/gruppo 547 martinciu 2026-11-01T00:00:00Z quick-fix)"
+CLI_ENV=(QFF_NO_MERGE="gruppo dotfiles")
 stranger_comments_during_run
 run_cli
 assert_eq "$rc" "0" "pass: a foreign comment during the run (no-merge repo, merge-ready) -> exit 0"
@@ -3325,6 +3327,7 @@ assert_not_contains "$(logf gh.log)" "--add-label factory:ready" "pass: ... neve
 assert_eq "$(qff_record_get martinciu/gruppo 547 outcome)" "needs-you" "pass: ... record outcome needs-you"
 cli_reset
 set_search "$(issue_obj martinciu/gruppo 547 martinciu 2026-11-01T00:00:00Z quick-fix)"
+CLI_ENV=(QFF_NO_MERGE="gruppo dotfiles")
 stranger_edits_during_run
 run_cli
 assert_contains "$(comments)" "quickfix-factory: untrusted input since claim: edited by mallory" \
