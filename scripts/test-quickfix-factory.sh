@@ -3013,6 +3013,15 @@ assert_eq "$rc" "0" "pass: QFF_DAILY_CAP=0 with no runs.log yet -> exit 0 (cappe
 assert_eq "$(logf gh.log)" "" "pass: ... no gh calls"
 assert_contains "$(flog)" "pass: daily cap reached" "pass: ... logged"
 
+# A log dir that can't be searched hides runs.log: unreadable (rc 2 of the cap
+# check), never "no starts today".
+cli_reset
+mkdir -p "$QFF_LOG_DIR"; chmod 000 "$QFF_LOG_DIR"
+run_cli
+assert_eq "$rc" "1" "pass: an unsearchable log dir -> exit 1 (runs.log unreadable), not a fresh start"
+assert_eq "$(logf gh.log)" "" "pass: ... before any gh call"
+chmod 755 "$QFF_LOG_DIR"
+
 cli_reset
 echo Laptop >"$SHIM/hostname"
 run_cli
@@ -3633,6 +3642,22 @@ touch "$QFF_LOG_DIR/runs.log"; chmod 000 "$QFF_LOG_DIR/runs.log"
 out=$(qff_today_starts); rc=$?
 assert_eq "$rc:$out" "2:" "today: unreadable runs.log -> rc 2, nothing printed"
 chmod 644 "$QFF_LOG_DIR/runs.log"
+# A log dir that exists but isn't searchable (no x bit) hides every log inside
+# it from `-e`: that is an unreadable log, not a fresh machine.
+printf '%s 09:00:00 start martinciu/x#1\n' "$(date +%F)" >"$QFF_LOG_DIR/runs.log"
+printf '%s 09:10:00 pass: martinciu/x#1 outcome=merged rc=0 reason=merged PR #5\n' "$(date +%F)" >"$QFF_LOG_DIR/factory.log"
+chmod 000 "$QFF_LOG_DIR"
+out=$(qff_today_starts); rc=$?
+assert_eq "$rc:$out" "2:" "today: an unsearchable log dir -> rc 2, nothing printed"
+out=$(_qff_last_pass_json); rc=$?
+assert_eq "$rc:$out" "1:" "last pass: an unsearchable log dir -> rc 1, nothing printed"
+out=$(qff_report_json 2026-11-01 2>/dev/null); rc=$?
+assert_eq "$rc:$out" "1:" "report lib: an unsearchable log dir -> rc 1, nothing on stdout"
+assert_contains "$(qff_report_json 2026-11-01 2>&1 >/dev/null)" "runs.log unreadable" "report lib: ... one stderr line naming runs.log"
+chmod 755 "$QFF_LOG_DIR"
+assert_eq "$(qff_today_starts)" "1" "today: the log dir searchable again -> the start is counted"
+out=$(_qff_last_pass_json); rc=$?
+assert_eq "$rc:$(jq -r .issue <<<"$out")" "0:1" "last pass: the log dir searchable again -> the summary is read"
 
 mkdir -p "$QFF_STATE_DIR/lock"
 sleep 30 & LP=$!
@@ -3942,6 +3967,26 @@ chmod 644 "$QFF_LOG_DIR/factory.log"
 printf '%s 08:00:00 pass: nothing eligible\n' "$TODAY" >"$QFF_LOG_DIR/factory.log"
 run_cli status --json
 assert_eq "$rc:$(sj '.last_pass')" "0:null" "status: a log with no pass summary -> last_pass null"
+# A reason carries tool stderr, so it can hold a byte that isn't UTF-8: matching
+# is byte-wise, whatever the caller's locale, and that summary is still the last pass.
+{
+  printf '%s 08:00:00 pass: martinciu/ccpulse#546 outcome=merged rc=0 reason=merged PR #11\n' "$TODAY"
+  printf '%s 08:10:00 pass: martinciu/ccpulse#547 outcome=needs-you rc=0 reason=bad \xff byte\n' "$TODAY"
+} >"$QFF_LOG_DIR/factory.log"
+CLI_ENV=(LC_ALL=en_US.UTF-8); run_cli status --json; CLI_ENV=()
+assert_eq "$rc:$(sj '.last_pass | [.issue, .outcome]')" '0:[547,"needs-you"]' "status: a last summary with an invalid UTF-8 byte in its reason is still last_pass (earlier ones don't take over)"
+assert_eq "$(sj '.last_pass.reason | startswith("bad ") and endswith(" byte")')" "true" "status: ... its reason kept around the byte"
+# A log dir without the search bit: its logs can't be told from none. Fail closed.
+chmod 000 "$QFF_LOG_DIR"
+run_cli status --json
+assert_eq "$rc:$out" "1:" "status: an unsearchable log dir -> exit 1, nothing on stdout (not a fresh machine)"
+assert_eq "$(wc -l <"$SHIM/cli.err" | tr -d ' ')" "1" "status: ... one stderr line"
+assert_contains "$(cat "$SHIM/cli.err")" "runs.log" "status: ... naming runs.log"
+run_cli status
+assert_eq "$rc:$out" "1:" "status text: an unsearchable log dir -> exit 1, nothing on stdout"
+chmod 755 "$QFF_LOG_DIR"
+run_cli status --json
+assert_eq "$rc:$(sj '.last_pass.issue')" "0:547" "status: the log dir searchable again -> read as before"
 
 # Usage
 run_cli status --bogus
@@ -4142,6 +4187,20 @@ assert_eq "$rc" "0" "report text: a reason with terminal escapes -> exit 0"
 assert_not_contains "$out" $'\e' "report text: control characters of a reason never reach the terminal"
 assert_contains "$out" "evil" "report text: ... but the text is still there"
 
+# A reason carries tool stderr, so it can hold a byte that isn't UTF-8: matching
+# is byte-wise, whatever the caller's locale, and that summary still pairs.
+printf '2026-11-20 10:00:00 start martinciu/ccpulse#1\n2026-11-20 11:00:00 start martinciu/ccpulse#2\n' >"$QFF_LOG_DIR/runs.log"
+{
+  printf '2026-11-20 10:10:00 pass: martinciu/ccpulse#1 outcome=needs-you rc=0 reason=bad \xff byte\n'
+  printf '2026-11-20 11:10:00 pass: martinciu/ccpulse#2 outcome=merged rc=0 reason=merged PR #8\n'
+} >"$QFF_LOG_DIR/factory.log"
+CLI_ENV=(TZ=UTC LC_ALL=en_US.UTF-8)
+run_cli report --since 2026-11-01 --json
+CLI_ENV=(TZ=UTC)
+assert_eq "$rc:$(rj '[.runs[] | [.issue, .state, .outcome, .wall_minutes, .pr]]')" '0:[[1,"done","needs-you",10,null],[2,"done","merged",10,8]]' "report: a summary with an invalid UTF-8 byte in its reason pairs its run (done), and the one after it still pairs"
+assert_eq "$(rj '.runs[0].reason | startswith("bad ") and endswith(" byte")')" "true" "report: ... its reason kept around the byte"
+assert_eq "$(rj '.totals.by_outcome | [.merged, .["needs-you"], .unfinished]')" "[1,1,0]" "report: ... and no run is left unfinished"
+
 # Fresh machine: no state dir, no logs.
 rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
 run_cli report --json
@@ -4172,6 +4231,17 @@ assert_eq "$rc:$out" "1:" "report text: an unreadable runs.log -> exit 1, nothin
 chmod 644 "$QFF_LOG_DIR/runs.log"
 run_cli report --since 2026-11-01 --json
 assert_eq "$rc:$(rj '.totals.by_outcome.merged')" "0:1" "report: both logs readable again -> the run is paired"
+# A log dir without the search bit: its logs can't be told from none. Fail closed.
+chmod 000 "$QFF_LOG_DIR"
+run_cli report --since 2026-11-01 --json
+assert_eq "$rc:$out" "1:" "report: an unsearchable log dir -> exit 1, nothing on stdout (not a fresh machine)"
+assert_eq "$(wc -l <"$SHIM/cli.err" | tr -d ' ')" "1" "report: ... one stderr line"
+assert_contains "$(cat "$SHIM/cli.err")" "runs.log" "report: ... naming runs.log"
+run_cli report --since 2026-11-01
+assert_eq "$rc:$out" "1:" "report text: an unsearchable log dir -> exit 1, nothing on stdout"
+chmod 755 "$QFF_LOG_DIR"
+run_cli report --since 2026-11-01 --json
+assert_eq "$rc:$(rj '.totals.by_outcome.merged')" "0:1" "report: the log dir searchable again -> the run is paired"
 # A log with no start line, or no pass line, is no failure.
 printf 'nothing here\n' >"$QFF_LOG_DIR/runs.log"
 : >"$QFF_LOG_DIR/factory.log"

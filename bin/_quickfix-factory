@@ -12,7 +12,8 @@
 #   qff_log <msg>                  append a timestamped line to factory.log
 #                                  (nothing at all when QFF_NO_LOG=1)
 #   qff_today_starts               how many `start` lines today's date has in
-#                                  runs.log (0 without one; rc 2: unreadable)
+#                                  runs.log (0 without one; rc 2: unreadable, or
+#                                  the log dir exists but can't be searched)
 #   qff_lock_live                  rc 0 when $QFF_STATE_DIR/lock belongs to a
 #                                  live pass (its pid answers and was written
 #                                  since boot), else rc 1
@@ -84,7 +85,8 @@
 #                                  object {since, runs, totals}; read-only (like
 #                                  status, no gh / tmux / launchctl call); rc 1 +
 #                                  one stderr line and nothing on stdout when a
-#                                  log can't be read
+#                                  log can't be read (or the log dir can't be
+#                                  searched)
 #   qff_report_text                that JSON on stdin, as a totals header + table
 #
 # Conventions:
@@ -139,10 +141,20 @@ qff_log() {
   return 0
 }
 
+# rc 0 when $QFF_LOG_DIR exists but can't be searched (no x bit): `-e` is then
+# false for logs that do exist, so the readers' "no such log" check would take it
+# for a fresh machine. A missing dir is no logs, rc 1. Call it as `if …`.
+_qff_log_dir_unsearchable() {
+  if [[ -d $QFF_LOG_DIR && ! -x $QFF_LOG_DIR ]]; then return 0; fi
+  return 1
+}
+
 # How many `start` lines today's (local) date has in $QFF_LOG_DIR/runs.log.
-# 0 without a runs.log; rc 2 (nothing printed) when it exists but can't be read.
+# 0 without a runs.log; rc 2 (nothing printed) when it exists but can't be read,
+# or when the log dir exists but can't be searched.
 qff_today_starts() {
   local f="$QFF_LOG_DIR/runs.log" count
+  if _qff_log_dir_unsearchable; then return 2; fi
   if [[ ! -e $f ]]; then echo 0; return 0; fi
   count=$(awk -v d="$(date +%F)" '$1 == d && $3 == "start" { c++ } END { print c + 0 }' "$f" 2>/dev/null) \
     || return 2
@@ -1423,11 +1435,15 @@ _qff_waiting_json() {
 
 # The last pass summary of factory.log (see _QFF_PASS_LINE_RE) as {at, repo,
 # issue, outcome, reason}; `null` when there is none or no log. rc 1 when the
-# log exists but can't be read. `at` is null if the stamp isn't a date.
+# log exists but can't be read, or the log dir can't be searched. `at` is null if
+# the stamp isn't a date. Matching is byte-wise (LC_ALL=C): a reason carries tool
+# stderr, and an invalid UTF-8 byte in it must not hide the line from the re-parse.
 _qff_last_pass_json() {
+  local LC_ALL=C
   local f="$QFF_LOG_DIR/factory.log" raw line rc=0 epoch at="" stamp repo n outcome reason
+  if _qff_log_dir_unsearchable; then return 1; fi
   if [[ ! -e $f ]]; then echo null; return 0; fi
-  raw=$(grep -a -E -- "$_QFF_PASS_LINE_RE" "$f" 2>/dev/null </dev/null) || rc=$?
+  raw=$(LC_ALL=C grep -a -E -- "$_QFF_PASS_LINE_RE" "$f" 2>/dev/null </dev/null) || rc=$?
   if ((rc > 1)); then return 1; fi
   line=${raw##*$'\n'}
   if [[ ! $line =~ $_QFF_PASS_LINE_RE ]]; then echo null; return 0; fi
@@ -1561,8 +1577,10 @@ _qff_report_run_json() {
 # Stamps are ISO 8601 local with offset. Read-only: nothing is logged or
 # written, `gh`, tmux and launchctl are never called. rc 1, one line on stderr
 # and nothing on stdout, when runs.log or factory.log exists but can't be read
-# (a missing log is no rows), or <since> isn't a date shape.
+# (a missing log is no rows) or the log dir can't be searched, or <since> isn't a
+# date shape. Matching is byte-wise (LC_ALL=C), as in _qff_last_pass_json.
 qff_report_json() {
+  local LC_ALL=C
   local QFF_NO_LOG=1   # dynamic scope: the record reads stay silent too
   local since="${1-}" f rc line stamp day repo n epoch iso outcome reason key rkey rec_o rec_p run entry live=false
   local seen_window=0 starts_raw passes_raw
@@ -1573,16 +1591,17 @@ qff_report_json() {
   fi
 
   # Both logs are read before anything is computed or printed.
+  if _qff_log_dir_unsearchable; then echo "quickfix-factory: runs.log unreadable" >&2; return 1; fi
   f="$QFF_LOG_DIR/runs.log" starts_raw=""
   if [[ -e $f ]]; then
     rc=0
-    starts_raw=$(grep -a -E -- "$_QFF_START_LINE_RE" "$f" 2>/dev/null </dev/null) || rc=$?
+    starts_raw=$(LC_ALL=C grep -a -E -- "$_QFF_START_LINE_RE" "$f" 2>/dev/null </dev/null) || rc=$?
     if ((rc > 1)); then echo "quickfix-factory: runs.log unreadable" >&2; return 1; fi
   fi
   f="$QFF_LOG_DIR/factory.log" passes_raw=""
   if [[ -e $f ]]; then
     rc=0
-    passes_raw=$(grep -a -E -- "$_QFF_PASS_LINE_RE" "$f" 2>/dev/null </dev/null) || rc=$?
+    passes_raw=$(LC_ALL=C grep -a -E -- "$_QFF_PASS_LINE_RE" "$f" 2>/dev/null </dev/null) || rc=$?
     if ((rc > 1)); then echo "quickfix-factory: factory.log unreadable" >&2; return 1; fi
   fi
   if qff_lock_live; then live=true; fi
