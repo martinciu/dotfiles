@@ -209,7 +209,7 @@ SHIM
   # Run from inside the worktree subdir.
   out=$( cd "$fixture/wt-x" && env TMUX=fake PATH="$shimdir:$PATH" "$S" feature-y 2>&1 ); rc=$?
   assert_eq "$rc" "0" "inferred-project flow completes (switch-client)"
-  assert_contains "$(cat "$shimdir/tmux.log")" "switch-client -t fixproject/feature-y" \
+  assert_contains "$(cat "$shimdir/tmux.log")" "switch-client -t =fixproject/feature-y:" \
     "infers project name 'fixproject' from cwd's main worktree path"
   rm -rf "$shimdir" "$fixture"
 
@@ -263,11 +263,11 @@ SHIM
   out=$(env -u TMUX PATH="$shimdir:$PATH" "$S" dotfiles 2>&1); rc=$?
   assert_eq "$rc" "0" "1-arg-out happy path -> exit 0"
   log=$(cat "$shimdir/tmux.log")
-  assert_contains "$log" "has-session -t dotfiles" "1-arg-out checks has-session for project name"
+  assert_contains "$log" "has-session -t =dotfiles:" "1-arg-out checks has-session for project name"
   assert_contains "$log" "new-session -d -s dotfiles -c /tmp/fakerepo" \
     "1-arg-out creates tmux session at project path"
-  assert_contains "$log" "attach -t dotfiles" "1-arg-out attaches (TMUX unset)"
-  assert_contains "$log" "set-option -t dotfiles @session_root /tmp/fakerepo" \
+  assert_contains "$log" "attach -t =dotfiles:" "1-arg-out attaches (TMUX unset)"
+  assert_contains "$log" "set-option -t =dotfiles: @session_root /tmp/fakerepo" \
     "1-arg-out stamps @session_root with project root"
   assert_not_contains "$log" "send-keys" "1-arg-out does not bootstrap claude (project main session, no worktree)"
   assert_not_contains "$log" "new-window" "1-arg-out does not open a second window"
@@ -288,12 +288,12 @@ SHIM
   log=$(cat "$shimdir/tmux.log")
   assert_contains "$log" "new-session -d -s dotfiles/feature-x -c /tmp/fakerepo/.claude/worktrees/feature-x" \
     "2-arg-out creates tmux session named <project>/<name> at worktree path"
-  assert_contains "$log" "attach -t dotfiles/feature-x" "2-arg-out attaches (TMUX unset)"
-  assert_contains "$log" "set-option -t dotfiles/feature-x @session_root /tmp/fakerepo/.claude/worktrees/feature-x" \
+  assert_contains "$log" "attach -t =dotfiles/feature-x:" "2-arg-out attaches (TMUX unset)"
+  assert_contains "$log" "set-option -t =dotfiles/feature-x: @session_root /tmp/fakerepo/.claude/worktrees/feature-x" \
     "2-arg-out stamps @session_root on the session"
-  assert_contains "$log" "send-keys -t dotfiles/feature-x claude Enter" \
+  assert_contains "$log" "send-keys -t =dotfiles/feature-x: claude Enter" \
     "2-arg-out fresh session sends 'claude' to window 1"
-  assert_contains "$log" "new-window -d -t dotfiles/feature-x -c /tmp/fakerepo/.claude/worktrees/feature-x" \
+  assert_contains "$log" "new-window -d -t =dotfiles/feature-x: -c /tmp/fakerepo/.claude/worktrees/feature-x" \
     "2-arg-out fresh session opens window 2 in background at worktree path"
   rm -rf "$shimdir"
 
@@ -310,7 +310,7 @@ SHIM
   out=$(env TMUX=fake PATH="$shimdir:$PATH" "$S" dotfiles feature-x 2>&1); rc=$?
   assert_eq "$rc" "0" "2-arg in tmux happy path -> exit 0"
   log=$(cat "$shimdir/tmux.log")
-  assert_contains "$log" "switch-client -t dotfiles/feature-x" \
+  assert_contains "$log" "switch-client -t =dotfiles/feature-x:" \
     "2-arg-in uses switch-client (TMUX set)"
   if printf '%s' "$log" | grep -q "attach -t"; then
     fail=$((fail+1))
@@ -320,7 +320,7 @@ SHIM
     pass=$((pass+1))
     echo "  PASS  in-tmux does not use 'attach -t'"
   fi
-  assert_contains "$log" "set-option -t dotfiles/feature-x @session_root /tmp/fakerepo/.claude/worktrees/feature-x" \
+  assert_contains "$log" "set-option -t =dotfiles/feature-x: @session_root /tmp/fakerepo/.claude/worktrees/feature-x" \
     "2-arg-in stamps @session_root on the session"
   rm -rf "$shimdir"
 
@@ -349,9 +349,9 @@ SHIM
     pass=$((pass+1))
     echo "  PASS  has-session=0 skips new-session"
   fi
-  assert_contains "$log" "set-option -t dotfiles/feature-x @session_root /tmp/fakerepo/.claude/worktrees/feature-x" \
+  assert_contains "$log" "set-option -t =dotfiles/feature-x: @session_root /tmp/fakerepo/.claude/worktrees/feature-x" \
     "has-session=0 still stamps @session_root (handles post-restore wipe)"
-  assert_contains "$log" "attach -t dotfiles/feature-x" "has-session=0 still attaches"
+  assert_contains "$log" "attach -t =dotfiles/feature-x:" "has-session=0 still attaches"
   assert_not_contains "$log" "send-keys" "existing session is not re-bootstrapped (no extra send-keys)"
   assert_not_contains "$log" "new-window" "existing session is not re-bootstrapped (no extra new-window)"
   rm -rf "$shimdir"
@@ -375,7 +375,7 @@ SHIM
   log=$(cat "$shimdir/tmux.log")
   assert_contains "$log" "new-session -d -s dotfiles -c $fixture_real" \
     "picker creates session at picked project path"
-  assert_contains "$log" "set-option -t dotfiles @session_root $fixture_real" \
+  assert_contains "$log" "set-option -t =dotfiles: @session_root $fixture_real" \
     "picker stamps @session_root with picked project path"
   assert_not_contains "$log" "send-keys" "picker does not bootstrap claude (project main session, no worktree)"
   assert_not_contains "$log" "new-window" "picker does not open a second window"
@@ -400,13 +400,13 @@ SHIM
   log=$(cat "$shimdir/tmux.log")
   assert_contains "$log" "new-session -d -s fixproject/feature-y -c $fixture_real/.claude/worktrees/feature-y" \
     "1-arg in-tmux creates session named <inferred-project>/<name> at worktree"
-  assert_contains "$log" "switch-client -t fixproject/feature-y" \
+  assert_contains "$log" "switch-client -t =fixproject/feature-y:" \
     "1-arg in-tmux uses switch-client"
-  assert_contains "$log" "set-option -t fixproject/feature-y @session_root $fixture_real/.claude/worktrees/feature-y" \
+  assert_contains "$log" "set-option -t =fixproject/feature-y: @session_root $fixture_real/.claude/worktrees/feature-y" \
     "1-arg-in stamps @session_root with worktree path"
-  assert_contains "$log" "send-keys -t fixproject/feature-y claude Enter" \
+  assert_contains "$log" "send-keys -t =fixproject/feature-y: claude Enter" \
     "1-arg-in fresh session sends 'claude' to window 1"
-  assert_contains "$log" "new-window -d -t fixproject/feature-y -c $fixture_real/.claude/worktrees/feature-y" \
+  assert_contains "$log" "new-window -d -t =fixproject/feature-y: -c $fixture_real/.claude/worktrees/feature-y" \
     "1-arg-in fresh session opens window 2 in background at worktree path"
   rm -rf "$shimdir" "$fixture"
 
@@ -448,6 +448,78 @@ SHIM
   log=$(cat "$shimdir/tmux.log")
   assert_not_contains "$log" "switch-client" "s: S_NO_ATTACH=1 inside tmux -> no switch-client"
   rm -rf "$shimdir"
+
+  # ─── exact tmux targets: dotted project name (ciunelis.pl) ─────────
+  # A bare `-t ciunelis.pl/42-x` is parsed as session.pane and fails on a
+  # real tmux, so every session-targeted call must use the exact `=name:`
+  # form. S_NO_ATTACH still prints the PLAIN session name (not `=name:`).
+  shimdir=$(make_shimdir)
+  write_sesh_shim "$shimdir" '[{"Name":"ciunelis.pl","Path":"/tmp/fakerepo"}]'
+  write_tmux_shim "$shimdir"
+  cat >"$shimdir/wt" <<SHIM
+#!/opt/homebrew/bin/bash
+echo "\$@" >>"$shimdir/wt.log"
+printf '{"action":"created","branch":"42-x","path":"/tmp/fakerepo/.claude/worktrees/42-x"}\n'
+SHIM
+  chmod +x "$shimdir/wt"
+  out=$(env -u TMUX S_NO_ATTACH=1 S_CLAUDE_CMD="claude --resume abc" PATH="$shimdir:$PATH" "$S" ciunelis.pl 42-x 2>/dev/null); rc=$?
+  assert_eq "$rc" "0" "s: dotted project, S_NO_ATTACH=1 -> exit 0"
+  assert_eq "$out" "ciunelis.pl/42-x" "s: dotted project -> plain session name on stdout"
+  log=$(cat "$shimdir/tmux.log")
+  assert_contains "$log" "has-session -t =ciunelis.pl/42-x:" "s: dotted project -> has-session uses exact target"
+  assert_contains "$log" "new-session -d -s ciunelis.pl/42-x -c" "s: dotted project -> new-session keeps the plain name"
+  assert_contains "$log" "send-keys -t =ciunelis.pl/42-x: claude --resume abc Enter" \
+    "s: dotted project -> send-keys uses exact target and S_CLAUDE_CMD"
+  assert_contains "$log" "new-window -d -t =ciunelis.pl/42-x: -c" "s: dotted project -> new-window uses exact target"
+  assert_contains "$log" "set-option -t =ciunelis.pl/42-x: @session_root" "s: dotted project -> set-option uses exact target"
+  rm -rf "$shimdir"
+
+  # ─── exact tmux targets: real tmux on an isolated socket ───────────
+  # Shims can't prove the targets resolve; a throwaway `-L` server can.
+  # Covers (1) a dotted project name end to end, twice (the second call
+  # must find the session, not die on "duplicate session"), and (2) a bare
+  # number branch ("proj/42") that must NOT prefix-match "proj/422-x".
+  real_tmux=$(command -v tmux || true)
+  if [ -z "$real_tmux" ]; then
+    echo "  SKIP  real-tmux exact-target tests (tmux not installed)"
+  else
+    shimdir=$(make_shimdir)
+    sock="s-test-$$-$RANDOM"
+    wtdir=$(mktemp -d)
+    write_sesh_shim "$shimdir" '[{"Name":"ciunelis.pl","Path":"/tmp"},{"Name":"proj","Path":"/tmp"}]'
+    cat >"$shimdir/tmux" <<SHIM
+#!/opt/homebrew/bin/bash
+exec "$real_tmux" -L "$sock" -f /dev/null "\$@"
+SHIM
+    chmod +x "$shimdir/tmux"
+    cat >"$shimdir/wt" <<SHIM
+#!/opt/homebrew/bin/bash
+printf '{"action":"created","branch":"x","path":"$wtdir"}\n'
+SHIM
+    chmod +x "$shimdir/wt"
+    run_s() { env -u TMUX S_NO_ATTACH=1 S_CLAUDE_CMD="true" PATH="$shimdir:$PATH" "$S" "$@" 2>/dev/null; }
+
+    out=$(run_s ciunelis.pl 42-x); rc=$?
+    assert_eq "$rc" "0" "s: real tmux, dotted project -> exit 0"
+    assert_eq "$out" "ciunelis.pl/42-x" "s: real tmux, dotted project -> plain session name"
+    out=$(run_s ciunelis.pl 42-x); rc=$?
+    assert_eq "$rc" "0" "s: real tmux, dotted project, second call finds the session (no duplicate)"
+    assert_eq "$("$shimdir/tmux" list-windows -t "=ciunelis.pl/42-x:" 2>/dev/null | wc -l | tr -d ' ')" "2" \
+      "s: real tmux, dotted project -> window 1 + background window 2, not re-bootstrapped"
+    assert_eq "$("$shimdir/tmux" show-options -v -t "=ciunelis.pl/42-x:" @session_root 2>/dev/null)" "$wtdir" \
+      "s: real tmux, dotted project -> @session_root stamped"
+
+    "$shimdir/tmux" new-session -d -s "proj/422-x" -c /tmp
+    out=$(run_s proj 42); rc=$?
+    assert_eq "$rc" "0" "s: real tmux, bare-number branch -> exit 0"
+    assert_eq "$("$shimdir/tmux" has-session -t "=proj/42:" 2>&1 && echo yes)" "yes" \
+      "s: real tmux, proj/42 is created despite existing proj/422-x"
+    assert_eq "$("$shimdir/tmux" show-options -v -t "=proj/422-x:" @session_root 2>/dev/null)" "" \
+      "s: real tmux, proj/422-x is not stamped by an s run for proj/42"
+
+    "$shimdir/tmux" kill-server 2>/dev/null
+    rm -rf "$shimdir" "$wtdir"
+  fi
 fi
 
 # ─── Summary ────────────────────────────────

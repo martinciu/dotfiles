@@ -77,8 +77,8 @@ resolve_project_name() {
 # when the session attaches.
 bootstrap_worktree_windows() {
   local session="$1" target_path="$2"
-  tmux send-keys -t "$session" "${S_CLAUDE_CMD:-claude}" Enter
-  tmux new-window -d -t "$session" -c "$target_path"
+  tmux send-keys -t "=$session:" "${S_CLAUDE_CMD:-claude}" Enter
+  tmux new-window -d -t "=$session:" -c "$target_path"
 }
 
 # Final stage: switch-client (in tmux) or attach (out) to an existing session.
@@ -93,9 +93,9 @@ finish() {
     return 0
   fi
   if [[ -n ${TMUX:-} ]]; then
-    exec tmux switch-client -t "$session"
+    exec tmux switch-client -t "=$session:"
   else
-    exec tmux attach -t "$session"
+    exec tmux attach -t "=$session:"
   fi
 }
 
@@ -112,11 +112,11 @@ case $# in
     # on every invocation (self-heals sessions whose options were lost).
     # `wt switch --create --no-cd` is idempotent — see ensure_worktree above.
     target_path=$(ensure_worktree "$project_path" "$name")
-    if ! tmux has-session -t "$session" 2>/dev/null; then
+    if ! tmux has-session -t "=$session:" 2>/dev/null; then
       tmux new-session -d -s "$session" -c "$target_path"
       bootstrap_worktree_windows "$session" "$target_path"
     fi
-    tmux set-option -t "$session" @session_root "$target_path"
+    tmux set-option -t "=$session:" @session_root "$target_path"
     finish "$session"
     ;;
   1)
@@ -136,19 +136,19 @@ case $# in
       fi
       session="$project/$name"
       target_path=$(ensure_worktree "$project_path" "$name")
-      if ! tmux has-session -t "$session" 2>/dev/null; then
+      if ! tmux has-session -t "=$session:" 2>/dev/null; then
         tmux new-session -d -s "$session" -c "$target_path"
         bootstrap_worktree_windows "$session" "$target_path"
       fi
-      tmux set-option -t "$session" @session_root "$target_path"
+      tmux set-option -t "=$session:" @session_root "$target_path"
       finish "$session"
     else
       project="$1"
       project_path=$(resolve_project_path "$project")
-      if ! tmux has-session -t "$project" 2>/dev/null; then
+      if ! tmux has-session -t "=$project:" 2>/dev/null; then
         tmux new-session -d -s "$project" -c "$project_path"
       fi
-      tmux set-option -t "$project" @session_root "$project_path"
+      tmux set-option -t "=$project:" @session_root "$project_path"
       finish "$project"
     fi
     ;;
@@ -167,10 +167,10 @@ case $# in
       [[ -z $pick ]] && exit 0
       project="${pick%%$'\t'*}"
       project_path="${pick#*$'\t'}"
-      if ! tmux has-session -t "$project" 2>/dev/null; then
+      if ! tmux has-session -t "=$project:" 2>/dev/null; then
         tmux new-session -d -s "$project" -c "$project_path"
       fi
-      tmux set-option -t "$project" @session_root "$project_path"
+      tmux set-option -t "=$project:" @session_root "$project_path"
       finish "$project"
     fi
     ;;
