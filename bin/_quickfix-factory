@@ -45,6 +45,16 @@
 #                                  the oldest eligible issue (re-read live and
 #                                  filtered again), or nothing: the eligible
 #                                  line of qff_queue_walk
+#   qff_quota_knobs_reason         rc 0 silent when the QFF_QUOTA_* knobs are
+#                                  valid; else rc 1 + "bad QFF_QUOTA_<NAME> (<value>)"
+#   qff_quota_json                 the 7-day quota verdict from `ccpulse status
+#                                  --json`, one JSON object {ok, unavailable,
+#                                  used_pct, limit_pct, minutes_to_reset,
+#                                  updated_at, age_minutes, source, reason};
+#                                  rc 0 even when ccpulse fails (unavailable)
+#   qff_quota_reason               that verdict on the reason contract: rc 0
+#                                  silent (a pass may claim); rc 1 + reason (the
+#                                  quota says skip); rc 2 + reason (unavailable)
 #   qff_record_write <owner/repo> <n> <key=value>…
 #   qff_record_get <owner/repo> <n> <key>
 #   qff_record_delete <owner/repo> <n>
@@ -118,7 +128,8 @@
 #     (<n> / <n>-*) for wt remove --force-delete and the remote branch delete,
 #     exact tmux targets (=<session>:) for kill-session, a <prefix>-<n> bead id
 #     for bd close. Anything else is skipped and logged, never guessed.
-# Requires: bash 5, gh, git, jq, sesh, bd, wt, tmux, osascript.
+# Requires: bash 5, gh, git, jq, perl, sesh, bd, wt, tmux, osascript; ccpulse for the
+# quota check (missing: the check says unavailable).
 
 : "${QFF_OWNER:=martinciu}"
 : "${QFF_NO_MERGE:=gruppo dotfiles}"
@@ -130,6 +141,10 @@
 : "${QFF_BIN_DIR:=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")}"
 : "${QFF_MERGEABLE_WAIT:=5}"   # seconds between re-reads of a PR's UNKNOWN mergeable
 : "${QFF_NO_LOG:=0}"   # 1: qff_log writes nothing (read-only callers: status, report)
+: "${QFF_QUOTA_RESERVE_PER_DAY:=8}"   # 7-day points kept for the owner per day left
+: "${QFF_QUOTA_HEADROOM:=5}"          # the reserve never goes below this
+: "${QFF_QUOTA_MAX_AGE:=14400}"       # seconds; older quota data is a skip
+: "${QFF_QUOTA_TIMEOUT:=60}"          # seconds ccpulse may take
 
 # Append "<date> <time> <msg>" to $QFF_LOG_DIR/factory.log. A diagnostic must
 # never break the caller: an unwritable log dir is silently ignored. With
@@ -647,6 +662,154 @@ qff_next_issue() {
     2>/dev/null) || { qff_log "queue walk output unreadable"; return 2; }
   if [[ -n $line ]]; then printf '%s\n' "$line"; fi
   return 0
+}
+
+# ─── the quota check ─────────────────────────────
+# Runs draw on the owner's 7-day subscription quota. A pass claims only while
+# ccpulse's 7-day figure is under 100 − max(QFF_QUOTA_HEADROOM,
+# QFF_QUOTA_RESERVE_PER_DAY × minutes to reset / 1440): a reserve for the owner
+# that shrinks as the weekly reset nears. No trustworthy numbers, no claim.
+
+# rc 0 silent when every QFF_QUOTA_* knob is valid; else rc 1 and "bad
+# QFF_QUOTA_<NAME> (<value>)" for the first bad one. RESERVE_PER_DAY: an
+# integer ≥ 0; HEADROOM: 0-100; MAX_AGE and TIMEOUT: ≥ 1 (at most 9 digits,
+# so no value overflows the arithmetic or perl's alarm).
+qff_quota_knobs_reason() {
+  local name val re
+  for name in QFF_QUOTA_RESERVE_PER_DAY QFF_QUOTA_HEADROOM QFF_QUOTA_MAX_AGE QFF_QUOTA_TIMEOUT; do
+    val=${!name-}
+    case $name in
+      QFF_QUOTA_RESERVE_PER_DAY) re='^(0|[1-9][0-9]{0,8})$' ;;
+      QFF_QUOTA_HEADROOM) re='^([0-9]|[1-9][0-9]|100)$' ;;
+      *) re='^[1-9][0-9]{0,8}$' ;;
+    esac
+    if [[ ! $val =~ $re ]]; then
+      echo "bad $name (${val//[$'\n\r']/ })"
+      return 1
+    fi
+  done
+  return 0
+}
+
+# Run <cmd…> with a hard deadline: after <seconds> it is killed (SIGKILL) and
+# the rc is 142, what bash reports for an alarm. `perl -e 'alarm shift; exec
+# @ARGV'` would not bound ccpulse: the Go runtime catches SIGALRM and carries
+# on. Otherwise the command's own rc (128 + n when signal n ended it, 127 when
+# it can't be run).
+_qff_run_bounded() {
+  perl -e '
+    my $t = shift;
+    my $pid = fork;
+    exit 126 unless defined $pid;
+    if (!$pid) { exec @ARGV; exit 127 }
+    $SIG{ALRM} = sub { kill "KILL", $pid; waitpid $pid, 0; exit 142 };
+    alarm $t;
+    waitpid $pid, 0;
+    exit(($? & 127) ? 128 + ($? & 127) : $? >> 8);' "$@"
+}
+
+# The quota verdict as one compact JSON object:
+#   {ok, unavailable, used_pct, limit_pct, minutes_to_reset, updated_at,
+#    age_minutes, source, reason}
+# ok: the next pass would claim (reason null). Else reason is, checked in
+# this order:
+#   "quota unavailable (<why>)" (unavailable true): a bad knob (ccpulse is
+#     then not asked), ccpulse not found / failed (rc 142: the timeout) / not
+#     one JSON object, has_7d not true, no numeric minutes_to_reset_7d,
+#     percent_7d not a number, quota_updated_at missing / unreadable / more
+#     than 300 s in the future;
+#   "quota data predates the weekly reset" (minutes to reset ≤ 0);
+#   "quota data <h>h old (max <h>h)" (older than QFF_QUOTA_MAX_AGE);
+#   "quota <used>% ≥ <limit>% (<h>h to reset)" (at or over the line).
+# percent_7d is absent at 0% (ccpulse omits it). quota_updated_at is RFC 3339
+# with or without fractional seconds, Z or ±hh:mm. A field that can't be read
+# is null (an unavailable verdict keeps only the source). ccpulse runs with
+# stdin closed, stderr dropped, bounded by QFF_QUOTA_TIMEOUT. rc 0, also when
+# unavailable; rc 1 only when jq can't build the object.
+qff_quota_json() {
+  local why="" out="" rc=0 now
+  printf -v now '%(%s)T' -1
+  if ! why=$(qff_quota_knobs_reason); then
+    :
+  elif ! command -v ccpulse >/dev/null 2>&1; then
+    why="ccpulse not found"
+  else
+    out=$(_qff_run_bounded "$QFF_QUOTA_TIMEOUT" ccpulse status --json </dev/null 2>/dev/null) || rc=$?
+    if ((rc != 0)); then why="ccpulse failed: rc $rc"; out=""; fi
+  fi
+  jq -R -s -c --arg why "$why" --argjson now "$now" --arg reserve "$QFF_QUOTA_RESERVE_PER_DAY" \
+    --arg headroom "$QFF_QUOTA_HEADROOM" --arg maxage "$QFF_QUOTA_MAX_AGE" '
+    def verdict(f): {ok: false, unavailable: false, used_pct: null, limit_pct: null,
+      minutes_to_reset: null, updated_at: null, age_minutes: null, source: null, reason: null} + f;
+    def unavailable(why; f): verdict(f + {unavailable: true, reason: "quota unavailable (\(why))"});
+    # RFC 3339 "<date>T<time>[.<fraction>](Z|±hh:mm)" → epoch seconds; null when unreadable.
+    def epoch:
+      if type != "string" then null else
+        ([capture("^(?<t>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:[0-9]{2})$")]
+         | first) as $m
+        | if $m == null then null else
+            (try ($m.t + "Z" | fromdateiso8601) catch null) as $wall
+            | if $wall == null then null
+              elif $m.z == "Z" then $wall
+              else ((if $m.z[0:1] == "-" then -1 else 1 end)
+                    * (($m.z[1:3] | tonumber) * 3600 + ($m.z[4:6] | tonumber) * 60)) as $off
+                | $wall - $off
+              end
+          end
+      end;
+    if $why != "" then unavailable($why; {})
+    else
+      (try fromjson catch null) as $q
+      | if ($q | type) != "object" then unavailable("ccpulse output is not one JSON object"; {})
+        else
+          {source: ($q.quota_source | if type == "string" then . else null end)} as $src
+          | $q.percent_7d as $p
+          | $q.minutes_to_reset_7d as $min
+          | ($q.quota_updated_at | epoch) as $at
+          | if $q.has_7d != true then unavailable("no 7-day quota"; $src)
+            elif ($min | type) != "number" then unavailable("no minutes_to_reset_7d"; $src)
+            elif $p != null and ($p | type) != "number" then unavailable("percent_7d not a number"; $src)
+            elif $q.quota_updated_at == null then unavailable("no quota_updated_at"; $src)
+            elif $at == null then unavailable("quota_updated_at unreadable"; $src)
+            elif $at - $now > 300 then unavailable("quota_updated_at in the future"; $src)
+            else
+              ($p // 0) as $used
+              | ($reserve | tonumber) as $per_day
+              | ($maxage | tonumber) as $max_age
+              | ([($headroom | tonumber), ($per_day * $min / 1440 | floor)] | max) as $kept
+              | (100 - $kept) as $limit
+              | ($now - $at) as $age
+              | ($src + {used_pct: $used, limit_pct: $limit, minutes_to_reset: $min,
+                         updated_at: $q.quota_updated_at, age_minutes: ([0, ($age / 60 | floor)] | max)}) as $f
+              | if $min <= 0 then verdict($f + {reason: "quota data predates the weekly reset"})
+                elif $age > $max_age then
+                  verdict($f + {reason: "quota data \($age / 3600 | floor)h old (max \($max_age / 3600 | floor)h)"})
+                elif $used >= $limit then
+                  verdict($f + {reason: "quota \($used)% ≥ \($limit)% (\($min / 60 | floor)h to reset)"})
+                else verdict($f + {ok: true})
+                end
+            end
+        end
+    end' <<<"$out" 2>/dev/null || return 1
+}
+
+# qff_quota_json's verdict on the reason contract: rc 0 and silent when a pass
+# may claim; rc 1 and the reason when the quota says skip (reset passed, too
+# old, over the line); rc 2 and the reason when it is unavailable — also
+# "quota unavailable (quota check failed)" when there is no verdict at all.
+qff_quota_reason() {
+  local json verdict reason
+  json=$(qff_quota_json) || json=""
+  verdict=$(jq -r 'if .ok == true then "ok" elif .unavailable == true then "unavailable" else "skip" end' \
+    <<<"$json" 2>/dev/null) || verdict=""
+  reason=$(jq -r '.reason // empty | tostring' <<<"$json" 2>/dev/null) || reason=""
+  case $verdict in
+    ok) return 0 ;;
+    skip) if [[ -n $reason ]]; then echo "$reason"; return 1; fi ;;
+    unavailable) if [[ -n $reason ]]; then echo "$reason"; return 2; fi ;;
+  esac
+  echo "quota unavailable (quota check failed)"
+  return 2
 }
 
 # ─── outcomes: shared guards ────────────────────

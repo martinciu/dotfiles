@@ -151,6 +151,7 @@ fi
 #      -C <dir> config get issue_prefix → $SHIM/bd-prefix, else "ccpulse"
 #      -C <dir> update … / label add … → rc 0 (issue_prepare's bead shaping)
 #   tmux, osascript, wt, git (pass-through), $SHIM/bin/s — see write_ops_shims
+#   ccpulse — see write_ccpulse_shim
 REAL_GIT_BIN=$(PATH="$ORIG_PATH" command -v git)
 
 write_gh_shim() {
@@ -489,9 +490,30 @@ SHIM
   chmod +x "$SHIM/tmux" "$SHIM/osascript" "$SHIM/wt" "$SHIM/git" "$SHIM/bin/s"
 }
 
+# ccpulse: appends "<args>" to ccpulse.log and "ccpulse <args>" to calls.log.
+#   ccpulse.sleep → ignores SIGALRM (like the Go binary) and execs
+#   `sleep <n>`; ccpulse.fail → a stderr line, rc 1; ccpulse.out → printed
+#   verbatim (raw text, for garbage); ccpulse.json → printed (set_quota writes
+#   it); else the default answer, under the line and stamped now.
+write_ccpulse_shim() {
+  cat >"$SHIM/ccpulse" <<'SHIM'
+#!/opt/homebrew/bin/bash
+d=$(cd "$(dirname "$0")" && pwd)
+echo "$*" >>"$d/ccpulse.log"
+echo "ccpulse $*" >>"$d/calls.log"
+if [ -f "$d/ccpulse.sleep" ]; then trap '' ALRM; exec sleep "$(cat "$d/ccpulse.sleep")"; fi
+[ -e "$d/ccpulse.fail" ] && { echo "ccpulse: database is locked" >&2; exit 1; }
+[ -f "$d/ccpulse.out" ] && { cat "$d/ccpulse.out"; exit 0; }
+[ -f "$d/ccpulse.json" ] && { cat "$d/ccpulse.json"; exit 0; }
+printf '{"has_7d":true,"percent_7d":10,"minutes_to_reset_7d":5000,"quota_source":"api","quota_updated_at":"%s.123456789Z"}\n' \
+  "$(date -u +%FT%T)"
+SHIM
+  chmod +x "$SHIM/ccpulse"
+}
+
 new_world() {
   SHIM=$(mktemp -d "$T/shim.XXXXXX")
-  write_gh_shim; write_sesh_shim; write_bd_shim; write_ops_shims
+  write_gh_shim; write_sesh_shim; write_bd_shim; write_ops_shims; write_ccpulse_shim
   PATH="$SHIM:$ORIG_PATH"
   QFF_BIN_DIR="$SHIM/bin"
   rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
@@ -539,6 +561,17 @@ issue_obj() {
 # set_search <issue_obj …> → the `gh search issues` result array.
 set_search() { printf '%s\n' "$@" | jq -s . >"$SHIM/search.json"; }
 
+# set_quota <jq-filter> → what `ccpulse status --json` prints: the shim's
+# default answer (stamped now) with <jq-filter> applied, e.g.
+# set_quota '.percent_7d = 90'.
+set_quota() {
+  jq -nc --arg at "$(date -u +%FT%T).123456789Z" \
+    '{has_7d: true, percent_7d: 10, minutes_to_reset_7d: 5000, quota_source: "api", quota_updated_at: $at}
+     | '"$1" >"$SHIM/ccpulse.json"
+}
+# ago <seconds> → a UTC stamp that many seconds back, as ccpulse writes it.
+ago() { date -u -r $(( $(date +%s) - $1 )) +%FT%T.5Z; }
+
 # set_comments <file-suffix> <login …> → comments fixture. Suffix is an issue
 # number (comments-<n>.json) or "" for the default (comments.json).
 set_comments() {
@@ -568,6 +601,9 @@ out=$(env -i HOME=/nohome PATH="$ORIG_PATH" "$BASH" -c \
   'source "$1"; printf "%s|%s|%s|%s|%s|%s|%s" "$QFF_OWNER" "$QFF_NO_MERGE" "$QFF_DAILY_CAP" "$QFF_TIMEOUT" "$QFF_STATE_DIR" "$QFF_LOG_DIR" "$QFF_TRUSTED_COMMENTERS"' _ "$LIB")
 assert_eq "$out" "martinciu|gruppo dotfiles|5|7200|/nohome/.config/quickfix-factory|/nohome/Library/Logs/quickfix-factory|claude[bot]" \
   "defaults: every QFF_* variable has its table default"
+out=$(env -i HOME=/nohome PATH="$ORIG_PATH" "$BASH" -c \
+  'source "$1"; printf "%s|%s|%s|%s" "$QFF_QUOTA_RESERVE_PER_DAY" "$QFF_QUOTA_HEADROOM" "$QFF_QUOTA_MAX_AGE" "$QFF_QUOTA_TIMEOUT"' _ "$LIB")
+assert_eq "$out" "8|5|14400|60" "defaults: quota knobs"
 
 out=$(env -i HOME=/nohome PATH="$ORIG_PATH" QFF_OWNER=bob QFF_NO_MERGE=foo QFF_DAILY_CAP=9 "$BASH" -c \
   'source "$1"; printf "%s|%s|%s" "$QFF_OWNER" "$QFF_NO_MERGE" "$QFF_DAILY_CAP"' _ "$LIB")
@@ -1395,6 +1431,8 @@ if c=$(qff_comment_reason martinciu/ccpulse 547); then echo "comment=clean"; els
 if e=$(qff_edit_reason martinciu/ccpulse 547); then echo "edit=clean"; else echo "edit=$e"; fi
 rc=0; line=$(qff_next_issue 2>/dev/null) || rc=$?
 echo "next=$rc:$line"
+rc=0; q=$(qff_quota_reason) || rc=$?
+echo "quota=$rc:$q"
 CHILD
 
 new_world
@@ -1412,6 +1450,7 @@ assert_contains "$out" "skip=0:" "strict: skip_reason eligible via \$(…) && �
 assert_contains "$out" "comment=clean" "strict: comment_reason clean under 'if c=\$(…)'"
 assert_contains "$out" "edit=clean" "strict: edit_reason clean under 'if e=\$(…)'"
 assert_contains "$out" "next=0:martinciu/ccpulse${TAB}547${TAB}$CO" "strict: next_issue prints the eligible issue"
+assert_eq "$(grep '^quota=' <<<"$out")" "quota=0:" "strict: quota_reason ok (rc 0, silent) under set -euo pipefail"
 
 out=$(run_strict "$(issue_obj martinciu/ccpulse 547 someone 2026-11-01T00:00:00Z quick-fix)")
 assert_contains "$out" "skip=1:author someone" "strict: skip_reason rc 1 + reason via \$(…) || …"
@@ -1497,7 +1536,8 @@ clear_fixtures() {
     "${SHIM:?}"/merged-* "${SHIM:?}/pr-state.json" "${SHIM:?}/tmux-server" \
     "${SHIM:?}/pr-files.json" "${SHIM:?}/pr-changed-files" "${SHIM:?}/tmux-list-clients.queue" \
     "${SHIM:?}"/issue-live-*.json "${SHIM:?}/repo-name" "${SHIM:?}/gh.hook" \
-    "${SHIM:?}/repo-name.rc" "${SHIM:?}/issue-state.rc"
+    "${SHIM:?}/repo-name.rc" "${SHIM:?}/issue-state.rc" \
+    "${SHIM:?}/ccpulse.json" "${SHIM:?}/ccpulse.out" "${SHIM:?}/ccpulse.sleep"
 }
 # claimed_issue → the world's default live issue: open, a claimed quick-fix
 # (what the gate re-reads); per-issue issue-state-<n>.json still wins.
@@ -4255,6 +4295,159 @@ assert_eq "$rc:$(rj '.runs')" "0:[]" "report: logs without a start line -> exit 
 
 rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
 clear_fixtures
+
+# ─── section: quota check ───────────────────
+# qff_quota_json / qff_quota_reason / qff_quota_knobs_reason against the
+# ccpulse shim. There is no cli_reset here and the shim reads sleep > fail >
+# out > json, so every case removes its own fixture right after.
+echo
+echo "quota check"
+
+new_world
+q() { qff_quota_json | jq -r ".$1"; }   # q <field> → that field of the verdict
+# uq <desc> <why> → qff_quota_reason is rc 2 + "quota unavailable (<why>)".
+uq() {
+  r=$(qff_quota_reason); rc=$?
+  assert_eq "$rc:$r" "2:quota unavailable ($2)" "quota: $1 -> unavailable (rc 2)"
+}
+utc() { date -u -r $(( $(date +%s) + $1 )) "+%FT%T${2-Z}"; }   # utc <offset s> [<suffix>]
+
+# The line: 100 - max(HEADROOM, RESERVE_PER_DAY * minutes / 1440).
+set_quota '.percent_7d = 10 | .minutes_to_reset_7d = 840'        # 14 h
+assert_eq "$(q limit_pct)|$(q ok)|$(q reason)" "95|true|null" "quota: 14h left -> limit 95 (headroom floor), ok"
+set_quota '.percent_7d = 10 | .minutes_to_reset_7d = 3240'       # 2 d 6 h
+assert_eq "$(q limit_pct)" "82" "quota: 2d6h left -> limit 82"
+set_quota '.percent_7d = 10 | .minutes_to_reset_7d = 9360'       # 6 d 12 h
+assert_eq "$(q limit_pct)" "48" "quota: 6d12h left -> limit 48"
+set_quota '.percent_7d = 10 | .minutes_to_reset_7d = 3240'
+assert_eq "$(QFF_QUOTA_RESERVE_PER_DAY=10 QFF_QUOTA_HEADROOM=0 q limit_pct)" "78" \
+  "quota: the knobs are read, the reserve is floored (10 x 2.25 d = 22.5 -> 22 -> limit 78)"
+set_quota '.percent_7d = 82 | .minutes_to_reset_7d = 3240'
+r=$(qff_quota_reason); rc=$?
+assert_eq "$rc:$r" "1:quota 82% ≥ 82% (54h to reset)" "quota: used == limit -> skip (rc 1)"
+set_quota '.percent_7d = 81 | .minutes_to_reset_7d = 3240'
+r=$(qff_quota_reason); rc=$?
+assert_eq "$rc:$r" "0:" "quota: one under the line -> ok, silent"
+set_quota 'del(.percent_7d)'                                     # 0% is omitted by ccpulse
+assert_eq "$(q used_pct)|$(q ok)" "0|true" "quota: percent_7d absent -> 0%, ok"
+set_quota '.minutes_to_reset_7d = 0'
+r=$(qff_quota_reason); rc=$?
+assert_eq "$rc:$r" "1:quota data predates the weekly reset" "quota: reset passed -> skip"
+set_quota ".quota_updated_at = \"$(ago 18000)\""                 # 5 h old
+r=$(qff_quota_reason); rc=$?
+assert_eq "$rc:$r" "1:quota data 5h old (max 4h)" "quota: older than max age -> skip"
+set_quota ".quota_updated_at = \"$(ago 14000)\""                 # just under 4 h
+assert_eq "$(q ok)" "true" "quota: under max age -> ok"
+
+# The spec table's order: unavailable → reset passed → stale → over the line.
+set_quota ".has_7d = false | .minutes_to_reset_7d = 0"
+assert_eq "$(q reason)" "quota unavailable (no 7-day quota)" "quota: order: unavailable before reset passed"
+set_quota ".minutes_to_reset_7d = 0 | .quota_updated_at = \"$(ago 18000)\""
+assert_eq "$(q reason)" "quota data predates the weekly reset" "quota: order: reset passed before stale"
+set_quota ".percent_7d = 99 | .quota_updated_at = \"$(ago 18000)\""
+assert_eq "$(q reason)" "quota data 5h old (max 4h)" "quota: order: stale before over the line"
+
+# The whole verdict.
+stamp="$(utc 0 '.25Z')"
+set_quota ".percent_7d = 60 | .minutes_to_reset_7d = 840 | .quota_source = \"cache_fresh\" | .quota_updated_at = \"$stamp\""
+assert_eq "$(qff_quota_json | jq -c '[.ok, .unavailable, .used_pct, .limit_pct, .minutes_to_reset, .updated_at, .age_minutes, .source, .reason]')" \
+  "[true,false,60,95,840,\"$stamp\",0,\"cache_fresh\",null]" "quota: the ok verdict, every field"
+set_quota '.percent_7d = 96 | .minutes_to_reset_7d = 600'
+assert_eq "$(qff_quota_json | jq -c '[.ok, .unavailable, .used_pct, .limit_pct, .minutes_to_reset]')" \
+  "[false,false,96,95,600]" "quota: a skip verdict keeps its numbers"
+KEYS='["age_minutes","limit_pct","minutes_to_reset","ok","reason","source","unavailable","updated_at","used_pct"]'
+assert_eq "$(qff_quota_json | jq -c 'keys')" "$KEYS" "quota: object shape (skip)"
+set_quota '.has_7d = false | .quota_source = "cache_stale"'
+assert_eq "$(qff_quota_json | jq -c 'keys')" "$KEYS" "quota: object shape (unavailable, read from ccpulse)"
+assert_eq "$(q source)|$(q used_pct)" "cache_stale|null" "quota: unavailable keeps the source it could read, numbers null"
+touch "$SHIM/ccpulse.fail"
+out=$(qff_quota_json); rc=$?
+assert_eq "$rc:$(jq -c 'keys' <<<"$out")" "0:$KEYS" "quota: object shape (ccpulse failed), qff_quota_json still rc 0"
+assert_eq "$(jq -c '[.ok, .unavailable, .source]' <<<"$out")" "[false,true,null]" "quota: ... ok false, unavailable true"
+rm -f "$SHIM/ccpulse.fail" "$SHIM/ccpulse.json"
+reset_logs
+qff_quota_json >/dev/null
+assert_eq "$(logf ccpulse.log)" "status --json" "quota: ccpulse is asked exactly 'status --json', once"
+
+# Unavailable: rc 2, "quota unavailable (<why>)".
+touch "$SHIM/ccpulse.fail"; uq "ccpulse exits 1" "ccpulse failed: rc 1"; rm -f "$SHIM/ccpulse.fail"
+printf 'garbage' >"$SHIM/ccpulse.out"; uq "garbage output" "ccpulse output is not one JSON object"
+printf '{"has_7d":true}\n{"has_7d":true}\n' >"$SHIM/ccpulse.out"; uq "two JSON objects" "ccpulse output is not one JSON object"
+printf '[1]' >"$SHIM/ccpulse.out"; uq "a JSON array" "ccpulse output is not one JSON object"
+: >"$SHIM/ccpulse.out"; uq "no output" "ccpulse output is not one JSON object"
+rm -f "$SHIM/ccpulse.out"
+set_quota '.has_7d = false'; uq "has_7d false" "no 7-day quota"
+set_quota 'del(.has_7d)'; uq "has_7d absent" "no 7-day quota"
+set_quota 'del(.minutes_to_reset_7d)'; uq "minutes_to_reset_7d absent" "no minutes_to_reset_7d"
+set_quota '.minutes_to_reset_7d = null'; uq "minutes_to_reset_7d null" "no minutes_to_reset_7d"
+set_quota '.minutes_to_reset_7d = "840"'; uq "minutes_to_reset_7d a string" "no minutes_to_reset_7d"
+set_quota '.percent_7d = "60"'; uq "percent_7d a string" "percent_7d not a number"
+set_quota '.percent_7d = false'; uq "percent_7d false (not read as 0%)" "percent_7d not a number"
+set_quota 'del(.quota_updated_at)'; uq "quota_updated_at absent" "no quota_updated_at"
+set_quota '.quota_updated_at = "yesterday"'; uq "quota_updated_at garbage" "quota_updated_at unreadable"
+set_quota '.quota_updated_at = 1733400000'; uq "quota_updated_at a number" "quota_updated_at unreadable"
+set_quota '.quota_updated_at = "2026-13-45T10:00:00Z"'; uq "quota_updated_at an impossible date" "quota_updated_at unreadable"
+set_quota ".quota_updated_at = \"$(utc 3600)\""; uq "quota_updated_at an hour ahead" "quota_updated_at in the future"
+rm -f "$SHIM/ccpulse.json"
+
+# Stamp shapes ccpulse (Go) may write.
+set_quota ".quota_updated_at = \"$(utc 0)\""
+assert_eq "$(q ok)|$(q age_minutes)" "true|0" "quota: a stamp without fractional seconds -> read, age 0"
+set_quota ".quota_updated_at = \"$(utc 120)\""
+assert_eq "$(q ok)|$(q age_minutes)" "true|0" "quota: a stamp up to 300 s ahead (clock skew) -> ok, age 0"
+set_quota ".quota_updated_at = \"$(utc $((3600 - 18000)) '.5+01:00')\""   # 5 h old, as +01:00 wall time
+assert_eq "$(q reason)" "quota data 5h old (max 4h)" "quota: a +01:00 offset is applied (5 h old stays 5 h)"
+set_quota ".quota_updated_at = \"$(utc 7200 '+02:00')\""                  # now, as +02:00 wall time
+assert_eq "$(q ok)|$(q age_minutes)" "true|0" "quota: a +02:00 stamp of now is fresh, not in the future"
+set_quota ".quota_updated_at = \"$(utc -18000 '-05:00')\""                # now, as -05:00 wall time
+assert_eq "$(q ok)|$(q age_minutes)" "true|0" "quota: a -05:00 stamp of now is fresh, not 5 h old"
+rm -f "$SHIM/ccpulse.json"
+
+# A hung ccpulse (its SQLite cache can block). The shim ignores SIGALRM like
+# Go does, so only a timeout that kills the process ends it.
+echo 5 >"$SHIM/ccpulse.sleep"
+t0=$(date +%s)
+r=$(QFF_QUOTA_TIMEOUT=1 qff_quota_reason); rc=$?
+el=$(( $(date +%s) - t0 ))
+rm -f "$SHIM/ccpulse.sleep"
+assert_eq "$rc:$r" "2:quota unavailable (ccpulse failed: rc 142)" "quota: ccpulse hangs (ignoring SIGALRM) -> timed out, unavailable"
+assert_true "quota: ... in about QFF_QUOTA_TIMEOUT, not the 5 s hang (took ${el}s)" test "$el" -lt 4
+
+# ccpulse not installed: a PATH of links to the tools the check needs, never a
+# system directory (the real ccpulse is on the original PATH).
+NOCC="$T/no-ccpulse-bin"
+rm -rf "$NOCC"; mkdir -p "$NOCC"
+for tool in jq perl date; do
+  if p=$(PATH="$ORIG_PATH" command -v "$tool"); then ln -s "$p" "$NOCC/$tool"; fi
+done
+if PATH="$NOCC" command -v ccpulse >/dev/null 2>&1; then
+  r="(a ccpulse is reachable without the shim; not run)"; rc=refused
+else
+  r=$(PATH="$NOCC"; qff_quota_reason); rc=$?
+fi
+assert_eq "$rc:$r" "2:quota unavailable (ccpulse not found)" "quota: ccpulse not on PATH -> unavailable (rc 2)"
+
+# Knobs: checked before ccpulse is asked anything.
+reset_logs
+r=$(QFF_QUOTA_HEADROOM=101 qff_quota_reason); rc=$?
+assert_eq "$rc:$r" "2:quota unavailable (bad QFF_QUOTA_HEADROOM (101))" "quota: a bad knob -> unavailable (rc 2)"
+assert_eq "$(logf ccpulse.log)" "" "quota: ... and ccpulse is not called"
+r=$(qff_quota_knobs_reason); rc=$?
+assert_eq "$rc:$r" "0:" "knobs: defaults -> rc 0, silent"
+r=$(QFF_QUOTA_RESERVE_PER_DAY=x qff_quota_knobs_reason); rc=$?
+assert_eq "$rc:$r" "1:bad QFF_QUOTA_RESERVE_PER_DAY (x)" "knobs: a non-numeric RESERVE_PER_DAY -> rc 1 + reason"
+r=$(QFF_QUOTA_MAX_AGE=0 qff_quota_knobs_reason); rc=$?
+assert_eq "$rc:$r" "1:bad QFF_QUOTA_MAX_AGE (0)" "knobs: MAX_AGE 0 -> rc 1"
+r=$(QFF_QUOTA_TIMEOUT=0 qff_quota_knobs_reason); rc=$?
+assert_eq "$rc:$r" "1:bad QFF_QUOTA_TIMEOUT (0)" "knobs: TIMEOUT 0 (no timeout at all) -> rc 1"
+r=$(QFF_QUOTA_HEADROOM=08 qff_quota_knobs_reason); rc=$?
+assert_eq "$rc:$r" "1:bad QFF_QUOTA_HEADROOM (08)" "knobs: a leading zero -> rc 1"
+r=$(QFF_QUOTA_HEADROOM=99999999999999999999 qff_quota_knobs_reason); rc=$?
+assert_eq "$rc" "1" "knobs: a HEADROOM past any integer -> rc 1, no arithmetic overflow"
+r=$(QFF_QUOTA_HEADROOM=100 QFF_QUOTA_RESERVE_PER_DAY=0 qff_quota_knobs_reason); rc=$?
+assert_eq "$rc:$r" "0:" "knobs: HEADROOM 100 and RESERVE_PER_DAY 0 are valid"
+
+rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
 
 # ─── sections end here — append new sections ABOVE this line ──
 
