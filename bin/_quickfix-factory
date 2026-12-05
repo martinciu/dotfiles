@@ -72,6 +72,12 @@
 #                                  else ran)
 #   qff_janitor                    clean up after issues the owner took over
 #                                  once their PR is merged; always rc 0
+#   qff_status_json                the factory's state right now as one JSON object
+#                                  {now, paused, agent, running, today, waiting,
+#                                  queue, last_pass}; read-only (QFF_NO_LOG is
+#                                  forced on inside); rc 1 + one stderr line and
+#                                  nothing on stdout when a source can't be read
+#   qff_status_text                that JSON on stdin, as a readable summary
 #
 # Conventions:
 #   • Every QFF_* knob has its default HERE (`: "${QFF_X:=default}"`), so the
@@ -1297,6 +1303,202 @@ qff_merge() {
     qff_notify "quick-fix factory" "$repo#$n: merged #$pr, cleanup incomplete: ${list%, }"
   fi
   return 0
+}
+
+# ─── status / report ─────────────────────────────
+# Read-only views of the factory. They take no lock and write nothing: no
+# factory.log line (QFF_NO_LOG is forced on inside), nothing under
+# $QFF_STATE_DIR or $QFF_LOG_DIR, and `gh` is only ever asked to read.
+
+# A finished pass's summary line in factory.log, "<date> <time> pass: <repo>#<n>
+# outcome=<o> rc=<rc> reason=<r>": groups 1 stamp ("<date> <time>"), 2 repo,
+# 3 issue, 4 outcome, 5 reason. Other `pass:` lines — "pass: paused", "pass:
+# <repo>#<n> — run record update failed" — have no `outcome=` right after the
+# issue and never match. A reason may itself contain " outcome=": the first
+# one, right after the issue, is the pass's.
+_QFF_PASS_LINE_RE='^([0-9-]+ [0-9:]+) pass: ([^ #]+/[^ #]+)#([0-9]+) outcome=([^ ]+) rc=[^ ]+ reason=(.*)$'
+
+# <epoch> as local ISO 8601 with offset, exactly what `date -Iseconds` prints.
+# rc 1 when it isn't an epoch.
+_qff_iso() { date -r "${1-}" -Iseconds 2>/dev/null; }
+
+# The epoch of a log stamp "<date> <time>" (local time); rc 1 when it isn't one.
+_qff_stamp_epoch() { date -j -f '%F %T' "${1-}" +%s 2>/dev/null </dev/null; }
+
+# {"loaded": <bool>, "last_exit": <int>|null}: the launchd agent. Loaded = `launchctl
+# print` succeeds; last_exit = the integer on its "last exit code = N" line
+# (launchd prints "(never exited)" before the first exit).
+_qff_agent_json() {
+  local out line last="" loaded=false re='^[[:space:]]*last exit code = (-?[0-9]+)[[:space:]]*$'
+  if out=$(launchctl print "gui/$(id -u)/com.martinciu.quickfix-factory" 2>/dev/null </dev/null); then
+    loaded=true
+    while IFS= read -r line; do
+      if [[ $line =~ $re ]]; then last=${BASH_REMATCH[1]}; break; fi
+    done <<<"$out"
+  fi
+  jq -nc --argjson loaded "$loaded" --arg last "$last" \
+    '{loaded: $loaded, last_exit: ($last | tonumber? // null)}'
+}
+
+# The run behind a live pass lock, as {repo, issue, started, elapsed_minutes,
+# session_id, branch, worktree} (<now> is the epoch the minutes are counted to):
+# of the run records saying `running`, the one with the newest `started`. `null`
+# without a live lock or a running record. Records that are unreadable, not a
+# JSON object or without a numeric issue and `started` are skipped. An empty
+# field is null.
+_qff_running_json() {
+  local now="${1-}" f line best started iso
+  local -a found=()
+  if ! qff_lock_live; then echo null; return 0; fi
+  for f in "$QFF_STATE_DIR"/runs/*.json; do
+    if [[ ! -f $f ]]; then continue; fi
+    line=$(jq -c '
+      def field: (. // "" | tostring) | if . == "" then null else . end;
+      if type == "object" and (.outcome | tostring) == "running"
+         and ((.started // "" | tostring) | test("^[0-9]+$"))
+         and ((.n // "" | tostring) | test("^[0-9]+$"))
+         and ((.repo | field) != null)
+      then {repo: (.repo | tostring), issue: (.n | tostring | tonumber), started: (.started | tostring | tonumber),
+            session_id: (.session_id | field), branch: (.branch | field), worktree: (.worktree | field)}
+      else empty end' "$f" 2>/dev/null </dev/null) || continue
+    if [[ -n $line ]]; then found+=("$line"); fi
+  done
+  if ((${#found[@]} == 0)); then echo null; return 0; fi
+  best=$(printf '%s\n' "${found[@]}" | jq -sc 'max_by([.started, .repo, .issue])') || return 1
+  started=$(jq -r '.started' <<<"$best") || return 1
+  iso=$(_qff_iso "$started") || iso=""
+  jq -c --argjson now "$now" --arg iso "$iso" \
+    '{repo, issue, started: (if $iso == "" then null else $iso end),
+      elapsed_minutes: ((($now - .started) / 60) | floor), session_id, branch, worktree}' <<<"$best"
+}
+
+# The issues waiting for the owner, a JSON array: the open ones labelled
+# factory:needs-you, then factory:ready, each {repo, issue, title, url, label,
+# tmux_session}. tmux_session is "<project>/<branch>" of the issue's run record
+# when that tmux session exists, else null (also when tmux errs). rc 1 when a
+# search fails or answers something that is not a list.
+_qff_waiting_json() {
+  local label raw entries line repo n project branch name row live
+  local -a rows=()
+  for label in factory:needs-you factory:ready; do
+    raw=$(gh search issues --owner "$QFF_OWNER" --label "$label" --state open \
+      --json repository,number,title,url --limit 100 2>/dev/null </dev/null) || return 1
+    entries=$(jq -c --arg label "$label" '
+      if type != "array" then error("not a list") else
+        .[] | select((.repository.nameWithOwner | type) == "string" and (.number | type) == "number")
+        | {repo: .repository.nameWithOwner, issue: .number, title: (.title // "" | tostring),
+           url: (.url // "" | tostring), label: $label}
+      end' <<<"$raw" 2>/dev/null) || return 1
+    while IFS= read -r line; do
+      if [[ -z $line ]]; then continue; fi
+      repo=$(jq -r '.repo' <<<"$line") || return 1
+      n=$(jq -r '.issue | tostring' <<<"$line") || return 1
+      project=$(qff_record_get "$repo" "$n" project) || project=""
+      branch=$(qff_record_get "$repo" "$n" branch) || branch=""
+      name=""
+      if [[ -n $project && -n $branch ]]; then
+        if live=$(_qff_tmux_session "$project/$branch") && [[ $live == present ]]; then
+          name="$project/$branch"
+        fi
+      fi
+      row=$(jq -c --arg s "$name" '. + {tmux_session: (if $s == "" then null else $s end)}' <<<"$line") \
+        || return 1
+      rows+=("$row")
+    done <<<"$entries"
+  done
+  if ((${#rows[@]} == 0)); then echo '[]'; return 0; fi
+  printf '%s\n' "${rows[@]}" | jq -sc '.'
+}
+
+# The last pass summary of factory.log (see _QFF_PASS_LINE_RE) as {at, repo,
+# issue, outcome, reason}; `null` when there is none or no log. rc 1 when the
+# log exists but can't be read. `at` is null if the stamp isn't a date.
+_qff_last_pass_json() {
+  local f="$QFF_LOG_DIR/factory.log" raw line rc=0 epoch at="" stamp repo n outcome reason
+  if [[ ! -e $f ]]; then echo null; return 0; fi
+  raw=$(grep -a -E -- "$_QFF_PASS_LINE_RE" "$f" 2>/dev/null </dev/null) || rc=$?
+  if ((rc > 1)); then return 1; fi
+  line=${raw##*$'\n'}
+  if [[ ! $line =~ $_QFF_PASS_LINE_RE ]]; then echo null; return 0; fi
+  stamp=${BASH_REMATCH[1]} repo=${BASH_REMATCH[2]} n=${BASH_REMATCH[3]}
+  outcome=${BASH_REMATCH[4]} reason=${BASH_REMATCH[5]}
+  if epoch=$(_qff_stamp_epoch "$stamp"); then at=$(_qff_iso "$epoch") || at=""; fi
+  jq -nc --arg at "$at" --arg repo "$repo" --arg n "$n" --arg outcome "$outcome" --arg reason "$reason" \
+    '{at: (if $at == "" then null else $at end), repo: $repo, issue: ($n | tonumber),
+      outcome: $outcome, reason: $reason}'
+}
+
+# One JSON object, the factory's state right now:
+#   {now, paused, agent{loaded, last_exit}, running, today{started, cap},
+#    waiting[], queue[], last_pass}
+# (see the helpers above; queue = qff_queue_walk --all as {repo, issue, title,
+# created, eligible, reason}, created as GitHub gives it; every other stamp is
+# ISO 8601 local with offset). cap is a number when QFF_DAILY_CAP is a
+# non-negative integer, else null. Read-only: nothing is logged or written.
+# rc 1, one line on stderr naming the source and nothing on stdout, when a
+# source can't be read: runs.log, factory.log, a waiting search, the queue.
+qff_status_json() {
+  local QFF_NO_LOG=1   # dynamic scope: the walk and the record reads stay silent too
+  local now_epoch now_iso paused=false starts last_pass agent running waiting walk queue cap=null
+  now_epoch=$(date +%s)
+  now_iso=$(_qff_iso "$now_epoch") || now_iso=""
+  if [[ -e $QFF_STATE_DIR/pause ]]; then paused=true; fi
+  if [[ $QFF_DAILY_CAP =~ ^(0|[1-9][0-9]*)$ ]]; then cap=$QFF_DAILY_CAP; fi
+
+  if ! starts=$(qff_today_starts); then
+    echo "quickfix-factory: runs.log unreadable" >&2; return 1
+  fi
+  if ! last_pass=$(_qff_last_pass_json); then
+    echo "quickfix-factory: factory.log unreadable" >&2; return 1
+  fi
+  agent=$(_qff_agent_json) || { echo "quickfix-factory: agent state unavailable" >&2; return 1; }
+  running=$(_qff_running_json "$now_epoch") || { echo "quickfix-factory: run records unavailable" >&2; return 1; }
+  waiting=$(_qff_waiting_json) || { echo "quickfix-factory: waiting issues unavailable" >&2; return 1; }
+  walk=$(qff_queue_walk --all 2>/dev/null </dev/null) || { echo "quickfix-factory: queue unavailable" >&2; return 1; }
+  queue=$(jq -sc '[.[] | {repo, issue, title, created, eligible, reason}]' <<<"$walk" 2>/dev/null) \
+    || { echo "quickfix-factory: queue unavailable" >&2; return 1; }
+
+  jq -nc --arg now "$now_iso" --argjson paused "$paused" --argjson agent "$agent" --argjson running "$running" \
+    --argjson started "$starts" --argjson cap "$cap" --argjson waiting "$waiting" --argjson queue "$queue" \
+    --argjson last_pass "$last_pass" \
+    '{now: $now, paused: $paused, agent: $agent, running: $running, today: {started: $started, cap: $cap},
+      waiting: $waiting, queue: $queue, last_pass: $last_pass}' \
+    || { echo "quickfix-factory: status unavailable" >&2; return 1; }
+}
+
+# qff_status_json's object on stdin, as a readable summary. Issue titles and
+# reasons are other people's text: control characters become spaces, so nothing
+# in them can drive the terminal.
+qff_status_text() {
+  jq -r '
+    def clean: tostring | gsub("[[:cntrl:]]"; " ");
+    def issue: "\(.repo | clean)#\(.issue)";
+    "quickfix-factory status, \(.now)",
+    "",
+    "Agent:    " + (if .agent.loaded
+                    then "loaded" + (if .agent.last_exit == null then "" else ", last exit code \(.agent.last_exit)" end)
+                    else "not loaded" end),
+    "Paused:   " + (if .paused then "yes (pause file present)" else "no" end),
+    "Today:    " + (if .today.cap == null then "\(.today.started) runs started (no valid cap)"
+                    else "\(.today.started) of \(.today.cap) runs started" end),
+    "",
+    "Running:  " + (if .running == null then "nothing"
+                    else "\(.running | issue), \(.running.elapsed_minutes) min so far (since \(.running.started | clean))" end),
+    (if .running == null then empty else
+       (.running | "          branch \(.branch // "-" | clean), session \(.session_id // "-" | clean), worktree \(.worktree // "-" | clean)") end),
+    "",
+    "Waiting for you (\(.waiting | length)):",
+    (if (.waiting | length) == 0 then "  nothing" else
+       .waiting[] | "  \(.label | clean)  \(issue)  \(.title | clean)"
+                    + (if .tmux_session == null then "" else "  [tmux \(.tmux_session | clean)]" end) end),
+    "",
+    "Queue (\(.queue | length)):",
+    (if (.queue | length) == 0 then "  empty" else
+       .queue[] | "  \(if .eligible then "eligible" else "skipped " end)  \(issue)  \((.created | clean)[0:10])  \(.title | clean)"
+                  + (if .eligible then "" else " (\(.reason | clean))" end) end),
+    "",
+    "Last pass: " + (if .last_pass == null then "none in the log"
+                     else (.last_pass | "\(.at // "?" | clean)  \(issue)  \(.outcome | clean)  \(.reason | clean)") end)'
 }
 
 # ─── janitor ─────────────────────────────────────
