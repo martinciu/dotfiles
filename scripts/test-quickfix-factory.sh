@@ -68,6 +68,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/qff-test.XXXXXX") || exit 1
 trap 'rm -rf "$T"' EXIT
 export HOME="$T/home"
 mkdir -p "$HOME"
+unset "${!QFF_@}"   # the caller's QFF_* knobs never leak in: a test sets the ones it needs
 export QFF_STATE_DIR="$T/state" QFF_LOG_DIR="$T/logs"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_TERMINAL_PROMPT=0
 export GIT_CEILING_DIRECTORIES="$T"   # a "not a repo" fixture must not find an enclosing repo
