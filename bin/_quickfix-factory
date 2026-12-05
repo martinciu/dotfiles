@@ -1334,10 +1334,11 @@ _qff_iso() { date -r "${1-}" -Iseconds 2>/dev/null; }
 _qff_stamp_epoch() { date -j -f '%F %T' "${1-}" +%s 2>/dev/null </dev/null; }
 
 # {"loaded": <bool>, "last_exit": <int>|null}: the launchd agent. Loaded = `launchctl
-# print` succeeds; last_exit = the integer on its "last exit code = N" line
-# (launchd prints "(never exited)" before the first exit).
+# print` succeeds; last_exit = the integer on its "last exit code = N" line, bare
+# or annotated ("78: EX_CONFIG"); launchd prints "(never exited)" before the
+# first exit, which is null.
 _qff_agent_json() {
-  local out line last="" loaded=false re='^[[:space:]]*last exit code = (-?[0-9]+)[[:space:]]*$'
+  local out line last="" loaded=false re='^[[:space:]]*last exit code = (-?[0-9]+)([[:space:]]*$|:)'
   if out=$(launchctl print "gui/$(id -u)/com.martinciu.quickfix-factory" 2>/dev/null </dev/null); then
     loaded=true
     while IFS= read -r line; do

@@ -3801,7 +3801,7 @@ qff_record_write martinciu/zzz 2 outcome=running started=$(($(date +%s) - 3600))
 printf 'nope' >"$QFF_STATE_DIR/runs/zz.json"   # garbage next to the records
 printf '[]' >"$QFF_STATE_DIR/runs/zy.json"     # valid JSON, not a record
 echo "gruppo/548" >"$SHIM/tmux-sessions"
-sleep 30 & LP=$!
+sleep 300 & LP=$!
 mkdir -p "$QFF_STATE_DIR/lock"; echo "$LP" >"$QFF_STATE_DIR/lock/pid"
 
 before=$(snap); run_cli status --json; after=$(snap)
@@ -3836,6 +3836,8 @@ run_cli status --json
 assert_eq "$(sj '.agent')" '{"loaded":true,"last_exit":3}' "status: agent loaded, last exit code 3"
 echo 0 >"$SHIM/launchctl.lastexit"; run_cli status --json
 assert_eq "$(sj '.agent.last_exit')" "0" "status: last exit code 0 is 0, not null"
+echo "78: EX_CONFIG" >"$SHIM/launchctl.lastexit"; run_cli status --json
+assert_eq "$(sj '.agent')" '{"loaded":true,"last_exit":78}' "status: an annotated exit code ('78: EX_CONFIG') -> last_exit 78"
 echo "(never exited)" >"$SHIM/launchctl.lastexit"; run_cli status --json
 assert_eq "$(sj '.agent')" '{"loaded":true,"last_exit":null}' "status: '(never exited)' -> last_exit null"
 rm -f "${SHIM:?}/launchctl.lastexit"; run_cli status --json
@@ -4018,7 +4020,7 @@ assert_eq "$(rj '.totals')" '{"runs":0,"by_outcome":{"merged":0,"ready":0,"needs
 # Running: the latest start of an issue, a live lock and a record that says running.
 qff_record_write martinciu/ccpulse 600 outcome=running
 mkdir -p "$QFF_STATE_DIR/lock"
-sleep 30 & LP=$!
+sleep 300 & LP=$!
 echo "$LP" >"$QFF_STATE_DIR/lock/pid"
 run_cli report --since 2026-11-01 --json
 assert_eq "$(rj '.runs[5] | [.state, .outcome, .pr]')" '["running",null,15]' "report: live lock + record running -> state running"

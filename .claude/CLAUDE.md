@@ -192,6 +192,8 @@ When I ask what the factory is doing, what waits for me, or what it did /
 how long / how much: run `quickfix-factory status --json` or
 `quickfix-factory report [--since …] --json` and answer from that, in my
 language. Never start a pass, `install`, or touch its labels to answer.
+The factory runs only on the Studio: on another Mac its logs are empty,
+so say that instead of answering from them.
 
 ## Web search tool routing
 
