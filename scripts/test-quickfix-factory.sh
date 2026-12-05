@@ -3284,7 +3284,9 @@ set_search "$(issue_obj martinciu/gruppo 547 martinciu 2026-11-01T00:00:00Z quic
 run_cli
 assert_eq "$rc" "0" "pass: merge-ready in gruppo, default QFF_NO_MERGE -> exit 0"
 assert_not_contains "$(logf gh.log)" "--add-label factory:ready" "pass: merge-ready in gruppo, default QFF_NO_MERGE -> not factory:ready (the gate decides)"
-assert_not_contains "$(summary)" "reason=ready to merge" "pass: ... no no-merge short-circuit in the summary"
+assert_contains "$(logf gh.log)" "pr checks 12 -R martinciu/gruppo" "pass: merge-ready in gruppo, default QFF_NO_MERGE -> the gate runs"
+assert_contains "$(logf gh.log)" "pr merge 12 -R martinciu/gruppo --squash" "pass: ... merged through the gate"
+assert_eq "$(summary)" "pass: martinciu/gruppo#547 outcome=merged rc=0 reason=merged PR #12" "pass: ... summary: merged, no no-merge short-circuit"
 
 # The run's PR number is untrusted: a PR whose head isn't this run's branch
 # drives nothing.
