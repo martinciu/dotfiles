@@ -1,0 +1,48 @@
+name: shell
+
+# Light check on every PR (no `paths` filter), so the quickfix-factory gate
+# always gets a verdict here. Whole tree, no diff logic; takes seconds.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  shell:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Each block counts failures itself, so it gives the same verdict pasted
+      # into a local bash (no -e) as under Actions' `bash -eo pipefail`.
+      # bash -n: every tracked file whose first line names bash or sh
+      # (bin/, scripts/, bootstrap.sh, .config/*/bin/, sandbox/).
+      - name: bash -n (every tracked bash/sh script)
+        run: |
+          is_shell() { [ -f "$1" ] || return 1; local first="" re='^#!.*[/[:space:]](ba)?sh([[:space:]]|$)'; IFS= read -r first < "$1" || true; [[ $first =~ $re ]]; }
+          mapfile -d '' -t all < <(git ls-files -z)
+          n=0; fail=0
+          for f in "${all[@]}"; do
+            is_shell "$f" || continue
+            n=$((n+1))
+            bash -n "$f" || { echo "::error file=$f::bash -n failed"; fail=$((fail+1)); }
+          done
+          echo "bash -n: $n files, $fail failed"
+          [ "$n" -gt 0 ] && [ "$fail" -eq 0 ]
+
+      # bin/ only: scripts/*.sh carry shellcheck warnings today and would keep
+      # every PR red. The runner ships shellcheck 0.9.0 (apt); local is 0.12.0.
+      - name: shellcheck -S warning (bin/)
+        run: |
+          is_shell() { [ -f "$1" ] || return 1; local first="" re='^#!.*[/[:space:]](ba)?sh([[:space:]]|$)'; IFS= read -r first < "$1" || true; [[ $first =~ $re ]]; }
+          files=()
+          for f in bin/*; do is_shell "$f" && files+=("$f"); done
+          shellcheck --version
+          echo "shellcheck: ${#files[@]} files"
+          shellcheck -S warning "${files[@]}"
