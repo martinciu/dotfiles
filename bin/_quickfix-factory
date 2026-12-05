@@ -43,15 +43,18 @@
 #                                  resume, notification; rc 1 when the label
 #                                  couldn't be added
 #   qff_recover_orphans            factory:working issues of a dead pass →
-#                                  needs-you; rc 2 when the search failed
+#                                  needs-you (already factory:merged: only
+#                                  factory:working comes off); rc 2 when the
+#                                  search failed
 #   qff_merge_gate <owner/repo> <n> <pr> <worktree> <branch> <started> <result_text>
 #                                  rc 0 + the verified head oid on stdout (pass
 #                                  it to qff_merge); else rc 1 + the first failure
 #                                  (the issue itself is re-read first: still open,
 #                                  a claimed quick-fix, not handed off)
 #   qff_merge <owner/repo> <n> <pr> <checkout> <branch> <bead_id> <head_oid>
-#                                  squash-merge exactly <head_oid>, then
-#                                  best-effort cleanup; rc 1 + "merge failed: …"
+#                                  squash-merge exactly <head_oid>, label the
+#                                  issue factory:merged, then best-effort
+#                                  cleanup; rc 1 + "merge failed: …"
 #                                  only when the merge itself failed (nothing
 #                                  else ran)
 #   qff_janitor                    clean up after issues the owner took over
@@ -721,15 +724,27 @@ qff_needs_you() {
 # factory:<outcome> added, then factory:working removed — never a second
 # comment. The record is marked told as soon as qff_needs_you has run, even
 # when its label failed, so a failing label can't repeat the comment.
+# An issue that already carries factory:merged was merged by the factory (the
+# pass died, or failed to remove the label, after the merge): only
+# factory:working is removed and its run record deleted — no needs-you.
 _qff_recover_one() {
   local repo="$1" n="$2" raw live outcome checkout branch sid pr labelled
   local -a extra=()
   raw=$(gh issue view "$n" -R "$repo" --json state,labels 2>/dev/null </dev/null) || raw=""
   live=$(jq -r -e 'if type == "object" and (.labels | type) == "array"
-                then (if .state == "OPEN" and any(.labels[]; .name == "factory:working") then "yes" else "no" end)
+                then (if .state == "OPEN" and any(.labels[]; .name == "factory:working")
+                      then (if any(.labels[]; .name == "factory:merged") then "merged" else "yes" end)
+                      else "no" end)
                 else error("bad issue") end' <<<"$raw" 2>/dev/null) || live=""
   case $live in
     yes) ;;
+    merged)
+      if ! gh issue edit "$n" -R "$repo" --remove-label factory:working >/dev/null 2>&1 </dev/null; then
+        qff_log "orphan $repo#$n: already merged — removing factory:working failed"; return 0
+      fi
+      qff_record_delete "$repo" "$n" || qff_log "orphan $repo#$n: record delete failed"
+      qff_log "orphan $repo#$n: already merged — factory:working removed"
+      return 0 ;;
     no) qff_log "orphan $repo#$n: no longer open with factory:working — left alone"; return 0 ;;
     *) qff_log "orphan $repo#$n: issue unreadable — left for the next pass"; return 0 ;;
   esac
@@ -770,7 +785,8 @@ _qff_recover_one() {
 # needs-you with reason "previous run interrupted" (branch, session id and PR
 # from its run record, "-" when unknown), its record's outcome becomes
 # needs-you (a record is written when there is none), then factory:working is
-# removed. rc 0 (per-issue trouble is logged); rc 2 when the search itself
+# removed; one already labelled factory:merged only loses factory:working
+# (and its record). rc 0 (per-issue trouble is logged); rc 2 when the search itself
 # failed or its answer is unreadable — the caller logs and goes on.
 qff_recover_orphans() {
   local raw listed line
@@ -913,8 +929,8 @@ _qff_ci_config_reason() {
 #   issue <state>          the issue, read live, isn't OPEN
 #   issue not quick-fix    … has lost its quick-fix label
 #   issue not claimed      … has lost factory:working
-#   issue labelled factory:needs-you | factory:ready
-#                          … was handed off meanwhile
+#   issue labelled factory:needs-you | factory:ready | factory:merged
+#                          … was handed off (or merged) meanwhile
 #   issue unavailable      gh issue view failed or answered without a string
 #                          state / a labels list
 #   PR unavailable         gh pr view failed or answered oddly (head oid
@@ -967,6 +983,7 @@ qff_merge_gate() {
         elif ($l | any(. == "factory:working")) | not then "issue not claimed"
         elif $l | any(. == "factory:needs-you") then "issue labelled factory:needs-you"
         elif $l | any(. == "factory:ready") then "issue labelled factory:ready"
+        elif $l | any(. == "factory:merged") then "issue labelled factory:merged"
         else "" end end' 2>/dev/null) || { echo "issue unavailable"; return 1; }
   if [[ -n $out ]]; then echo "${out//[$'\n\r']/ }"; return 1; fi
 
@@ -1100,18 +1117,21 @@ _qff_close_bead() {
 #      --json state must read MERGED (a merge queue or auto-merge leaves it
 #      open although gh exits 0): else rc 1, "merge failed: not merged after
 #      merge call (<state>)", and nothing after it runs either;
-#   2. fast-forward the primary <checkout> (clean + on its default branch only);
-#   3. bd close <bead_id> (empty / "-" → <issue_prefix>-<n>; already closed → skip);
-#   4. wt -C <checkout> remove --yes --foreground --force-delete <branch> (a
+#   2. the issue gets factory:merged (the caller then removes factory:working,
+#      so the issue ends with exactly one factory label);
+#   3. fast-forward the primary <checkout> (clean + on its default branch only);
+#   4. bd close <bead_id> (empty / "-" → <issue_prefix>-<n>; already closed → skip);
+#   5. wt -C <checkout> remove --yes --foreground --force-delete <branch> (a
 #      squash merge is no ancestor, so a plain remove would keep the branch;
 #      --yes: no TTY; --foreground: rc 0 means the worktree is gone);
-#   5. git push origin --delete <branch> (a failure is tolerated: GitHub may
+#   6. git push origin --delete <branch> (a failure is tolerated: GitHub may
 #      have deleted it);
-#   6. gh issue close <n>, only while the issue is still open.
-# Steps 4–5 run only for the issue's own branch (<n> / <n>-*): "-" or ""
-# skips both (logged). Steps 2–6 are best-effort: each failure is logged
-# ("cleanup: <step> failed") and one notification says "merged #<pr>,
-# cleanup incomplete: <steps>". rc 0 once the merge happened; nothing on stdout.
+#   7. gh issue close <n>, only while the issue is still open.
+# Steps 5–6 run only for the issue's own branch (<n> / <n>-*): "-" or ""
+# skips both (logged). Steps 2–7 are best-effort: the merge already happened,
+# so each failure is logged ("cleanup: <step> failed", "cleanup: label
+# factory:merged not added") and one notification says "merged #<pr>, cleanup
+# incomplete: <steps>". rc 0 once the merge happened; nothing on stdout.
 # A no-merge repo, bad arguments or a <head_oid> that isn't 40 lowercase hex
 # → rc 1, "merge failed: …" ("merge failed: no verified head"), no gh call.
 qff_merge() {
@@ -1138,6 +1158,10 @@ qff_merge() {
     return 1
   fi
   qff_log "merged $repo#$n PR #$pr at $oid"
+
+  if ! gh issue edit "$n" -R "$repo" --add-label factory:merged >/dev/null 2>&1 </dev/null; then
+    qff_log "cleanup: label factory:merged not added ($repo#$n)"; failed+=("factory:merged label")
+  fi
 
   if ! _qff_ff_primary "$co"; then
     qff_log "cleanup: pull failed ($repo#$n, $co)"; failed+=(pull)

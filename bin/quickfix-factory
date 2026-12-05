@@ -20,11 +20,14 @@
 #            from anyone untrusted since the claim → factory:needs-you,
 #            whatever the run said;
 #         7. merge-ready → the merge gate, then (unless paused meanwhile) the
-#            merge; merge-ready in a no-merge repo (or with --no-merge, or
-#            paused) → factory:ready; anything else → factory:needs-you.
-#            Both hand-offs open a tmux session resuming the run and notify;
-#         8. factory:working comes off, and one summary line goes to
-#            factory.log.
+#            merge → factory:merged (a failure to add it is logged, never
+#            undoes or blocks the merge and its cleanup); merge-ready in a
+#            no-merge repo (or with --no-merge, or paused) → factory:ready;
+#            anything else → factory:needs-you. Both hand-offs open a tmux
+#            session resuming the run and notify;
+#         8. factory:working comes off (so a claimed issue ends with exactly
+#            one of factory:needs-you / factory:ready / factory:merged), and
+#            one summary line goes to factory.log.
 #   quickfix-factory install
 #       Renders launchd/com.martinciu.quickfix-factory.plist into
 #       ~/Library/LaunchAgents and (re)loads it. Studio only, and only once
@@ -51,11 +54,13 @@ source "$HERE/_issue-session"
 
 AGENT=com.martinciu.quickfix-factory
 LOCK="$QFF_STATE_DIR/lock"
-declare -A LABEL_COLOR=([factory:working]=fbca04 [factory:needs-you]=d93f0b [factory:ready]=0e8a16)
+declare -A LABEL_COLOR=([factory:working]=fbca04 [factory:needs-you]=d93f0b [factory:ready]=0e8a16
+  [factory:merged]=6f42c1)
 declare -A LABEL_DESC=(
   [factory:working]="quickfix-factory is running this issue"
   [factory:needs-you]="quickfix-factory stopped: the owner takes over"
   [factory:ready]="quickfix-factory: PR ready, merged by hand"
+  [factory:merged]="quickfix-factory merged the PR itself"
 )
 
 usage() {
@@ -219,7 +224,7 @@ record() {
   fi
 }
 
-# Make sure the three factory labels exist in <repo>; create only the missing
+# Make sure the four factory labels exist in <repo>; create only the missing
 # ones (an existing label is never edited). rc 1 when the list can't be read
 # or a label can't be created.
 ensure_labels() {
@@ -227,7 +232,7 @@ ensure_labels() {
   raw=$(gh label list -R "$1" --json name --limit 200 2>/dev/null </dev/null) || return 1
   have=$(jq -r 'if type == "array" then .[].name else error("not a list") end' <<<"$raw" 2>/dev/null) \
     || return 1
-  for l in factory:working factory:needs-you factory:ready; do
+  for l in factory:working factory:needs-you factory:ready factory:merged; do
     if grep -qxF -- "$l" <<<"$have"; then continue; fi
     gh label create "$l" -R "$1" --color "${LABEL_COLOR[$l]}" --description "${LABEL_DESC[$l]}" \
       >/dev/null 2>&1 </dev/null || return 1
@@ -507,7 +512,9 @@ else
 fi
 
 # Hand-off. Until the owner is told (label added), factory:working stays:
-# an unlabelled issue would be queued again.
+# an unlabelled issue would be queued again. A merged issue has had
+# factory:merged added by qff_merge (a failure there is logged and notified)
+# and is closed: factory:working comes off either way.
 keep_working=0
 if [[ $outcome == merged ]]; then
   qff_record_delete "$repo" "$n" || { qff_log "pass: $repo#$n — run record delete failed"; internal=1; }

@@ -187,8 +187,8 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   CLI + sourced `bin/_quickfix-factory`; launchd `com.martinciu.quickfix-factory`,
   every 10 min). A pass takes the oldest open owner-authored `quick-fix` issue,
   runs `claude -p "/mc:factory <n>"` in its own worktree, then merges only
-  through the gate, else `factory:needs-you`/`factory:ready` + a tmux session
-  resuming the run + a notification. **gruppo/dotfiles never auto-merge**
+  through the gate (→ `factory:merged`), else `factory:needs-you`/`factory:ready` +
+  a tmux session resuming the run + a notification. **gruppo/dotfiles never auto-merge**
   (`QFF_NO_MERGE`) — they change the factory itself. Pause: `touch
   ~/.config/quickfix-factory/pause`. Env `QFF_*` overrides the defaults (cap
   5/day, timeout 5400 s, owner, trusted commenters, state/log dirs). After a

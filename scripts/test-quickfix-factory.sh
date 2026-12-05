@@ -987,6 +987,8 @@ JB=$(issue_obj martinciu/ccpulse 547 someone 2026-11-01T10:00:00Z factory:ready)
 out=$(skip "$JB"); assert_eq "$out" "author someone" "skip order: author before label"
 JB=$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T10:00:00Z factory:ready)
 out=$(skip "$JB"); assert_eq "$out" "label factory:ready" "skip order: label before no-beads"
+JB=$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T10:00:00Z quick-fix factory:merged)
+out=$(skip "$JB"); assert_eq "$out" "label factory:merged" "skip: a factory:merged issue is never claimed again"
 out=$(skip "$J_OK"); assert_eq "$out" "no beads" "skip order: no-beads before comment"
 rm -f "$SHIM/bd.fail"
 out=$(skip "$J_OK"); assert_eq "$out" "comment by bob" "skip order: comment before edit check"
@@ -1804,6 +1806,26 @@ rm -f "$SHIM/remove-label.fail"; reset_logs
 qff_recover_orphans >/dev/null
 assert_eq "$(grep -c '^issue comment' "$SHIM/gh.log")" "0" "orphans: the next pass retries only the removal (no second comment)"
 
+# Already merged by the factory (the pass died after the merge, or couldn't
+# remove factory:working): only factory:working comes off, no hand-off.
+orphan_547
+printf '%s' '{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:working"},{"name":"factory:merged"}]}' >"$SHIM/issue-state-547.json"
+qff_record_write martinciu/ccpulse 547 checkout="$OCO" branch=547-fix session_id="$SID" pr=12 outcome=running
+touch "$SHIM/remove-label.fail"; reset_logs
+qff_recover_orphans >/dev/null; rc=$?
+assert_eq "$rc:$(qff_record_get martinciu/ccpulse 547 outcome)" "0:running" "orphans: already factory:merged, removal failing -> rc 0, record kept"
+assert_contains "$(flog)" "orphan martinciu/ccpulse#547: already merged $EM removing factory:working failed" "orphans: ... logged"
+rm -f "$SHIM/remove-label.fail"; reset_logs
+qff_recover_orphans >/dev/null; rc=$?
+log=$(logf gh.log)
+assert_eq "$rc" "0" "orphans: already factory:merged -> rc 0"
+assert_contains "$log" "issue edit 547 -R martinciu/ccpulse --remove-label factory:working" "orphans: already factory:merged -> factory:working removed"
+assert_not_contains "$log" "--add-label" "orphans: already factory:merged -> no hand-off label"
+assert_not_contains "$log" "issue comment" "orphans: already factory:merged -> no comment"
+assert_eq "$(logf s.log)" "" "orphans: already factory:merged -> no tmux resume"
+qff_record_get martinciu/ccpulse 547 outcome >/dev/null 2>&1; assert_eq "$?" "1" "orphans: already factory:merged -> its run record is deleted"
+assert_contains "$(flog)" "orphan martinciu/ccpulse#547: already merged $EM factory:working removed" "orphans: ... logged"
+
 touch "$SHIM/working.fail"; reset_logs
 out=$(qff_recover_orphans); rc=$?
 assert_eq "$rc:$out" "2:" "orphans: gh search fails -> rc 2"
@@ -1911,6 +1933,8 @@ issue_case "{\"state\":\"OPEN\",\"labels\":[$L_QW,{\"name\":\"factory:needs-you\
   "issue labelled factory:needs-you" "the issue was handed to the owner"
 issue_case "{\"state\":\"OPEN\",\"labels\":[$L_QW,{\"name\":\"factory:ready\"}]}" \
   "issue labelled factory:ready" "the issue was marked ready"
+issue_case "{\"state\":\"OPEN\",\"labels\":[$L_QW,{\"name\":\"factory:merged\"}]}" \
+  "issue labelled factory:merged" "the issue was already merged by the factory"
 issue_case '{"state":"OPEN"}' "issue unavailable" "an answer without labels"
 issue_case "{\"labels\":[$L_QW]}" "issue unavailable" "an answer without a state"
 issue_case 'not json' "issue unavailable" "a garbage answer"
@@ -2255,6 +2279,24 @@ assert_eq "$(logf bd-closed)" "ccpulse-547" "merge: the bead is closed"
 assert_eq "$(logf wt.log)" "-C $PCO remove --yes --foreground --force-delete 547-fix" "merge: wt remove uses --yes --foreground --force-delete (a squash merge is no ancestor; rc 0 = the worktree is gone)"
 assert_contains "$(logf gh.log)" "issue view 547 -R martinciu/ccpulse --json state" "merge: closes the issue only after checking it is still open"
 assert_eq "$(logf osascript.argv)" "" "merge: a clean merge sends no notification"
+assert_order "merge: factory:merged right after the MERGED read-back, before any cleanup" \
+  "gh pr view 12 -R martinciu/ccpulse --json state" "gh issue edit 547 -R martinciu/ccpulse --add-label factory:merged" \
+  "git -C $PCO pull --ff-only"
+assert_not_contains "$(logf gh.log)" "--remove-label" "merge: factory:working is left to the caller"
+
+# factory:merged can't be added: logged and notified, never undoes or blocks
+# the merge and its cleanup.
+fresh_primary; advance_origin; touch "$SHIM/add-label.factory:merged.fail"; reset_logs
+out=$(merge); rc=$?
+assert_eq "$rc:$out" "0:" "merge: factory:merged can't be added -> still rc 0 (the merge happened)"
+assert_contains "$(flog)" "cleanup: label factory:merged not added (martinciu/ccpulse#547)" "merge: ... logged"
+assert_eq "$(logf bd-closed)" "ccpulse-547" "merge: ... the bead is still closed"
+assert_contains "$(logf wt.log)" "remove --yes --foreground --force-delete 547-fix" "merge: ... the worktree is still removed"
+assert_eq "$(remote_branch)" "" "merge: ... the remote branch is still deleted"
+assert_contains "$(logf gh.log)" "issue close 547 -R martinciu/ccpulse" "merge: ... the issue is still closed"
+assert_eq "$(note_text)" "martinciu/ccpulse#547: merged #12, cleanup incomplete: factory:merged label" \
+  "merge: ... and named in the cleanup-incomplete notification"
+rm -f "$SHIM/add-label.factory:merged.fail"
 
 fresh_primary; advance_origin; printf 'x\n' >"$PCO/dirty.txt"; reset_logs
 out=$(merge); rc=$?
@@ -2300,6 +2342,7 @@ assert_eq "$(logf wt.log)" "" "merge: gh pr merge fails -> no wt call"
 assert_not_contains "$(logf calls.log)" "push origin --delete" "merge: gh pr merge fails -> no remote branch delete"
 assert_not_contains "$(logf calls.log)" " pull" "merge: gh pr merge fails -> no pull"
 assert_not_contains "$(logf gh.log)" "issue close" "merge: gh pr merge fails -> no issue close"
+assert_not_contains "$(logf gh.log)" "factory:merged" "merge: gh pr merge fails -> no factory:merged"
 assert_eq "$(grep -vc '^pr merge' "$SHIM/gh.log")" "0" "merge: gh pr merge fails -> no gh call after it"
 assert_eq "$(remote_branch):$(git -C "$PCO" rev-parse HEAD)" "547-fix:$head_before" "merge: ... remote branch and primary untouched"
 assert_eq "$(logf osascript.argv)" "" "merge: ... and no notification (the caller turns it into needs-you)"
@@ -3096,7 +3139,9 @@ assert_true "pass: ... '<date> <time> start <owner/repo>#<n>' dated today" \
 assert_contains "$(logf wt.log)" "-C $CCO switch --create --no-cd --format=json 547" \
   "pass: the worktree via wt switch --create --no-cd --format=json <branch>"
 assert_contains "$(logf gh.log)" "label list -R martinciu/ccpulse --json name --limit 200" "pass: labels listed in the claimed repo"
-assert_eq "$(grep -sc '^label create' "$SHIM/gh.log")" "3" "pass: the three missing labels created"
+assert_eq "$(grep -sc '^label create' "$SHIM/gh.log")" "4" "pass: the four missing labels created"
+assert_contains "$(logf gh.log)" "label create factory:merged -R martinciu/ccpulse --color 6f42c1 --description quickfix-factory merged the PR itself" \
+  "pass: factory:merged created (purple, like GitHub's merged)"
 assert_not_contains "$(logf gh.log)" "label edit" "pass: never edits a label"
 assert_true "pass: the run's JSON saved under runs/<date>-<owner>__<repo>-<n>.json" cmp -s "$RUNJSON" "$SHIM/claude.out"
 assert_true "pass: ... and its stderr beside it (.err)" test -f "${RUNJSON%.json}.err"
@@ -3104,16 +3149,35 @@ rec outcome >/dev/null 2>&1; assert_eq "$?" "1" "pass: merged -> the run record 
 assert_contains "$(logf bd-closed)" "ccpulse-547" "pass: merged -> the bead is closed (qff_merge ran its cleanup)"
 assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=merged rc=0 reason=merged PR #12" \
   "pass: one summary line in factory.log"
+assert_order "pass: merged -> factory:merged added, then factory:working removed" \
+  "gh pr merge 12" "gh issue edit 547 -R martinciu/ccpulse --add-label factory:merged" \
+  "gh issue edit 547 -R martinciu/ccpulse --remove-label factory:working"
+assert_not_contains "$(logf gh.log)" "--add-label factory:ready" "pass: merged -> no factory:ready"
+assert_not_contains "$(logf gh.log)" "--add-label factory:needs-you" "pass: merged -> no factory:needs-you"
 assert_true "pass: the lock is released" test ! -e "$QFF_STATE_DIR/lock"
 assert_eq "$(logf s.log)" "" "pass: merged -> no tmux session"
 assert_eq "$(cat "$SHIM/cli.err")" "" "pass: merged -> nothing on stderr"
+
+# factory:merged can't be added: the merge and its cleanup stand, the issue
+# is closed, factory:working still comes off.
+cli_reset
+touch "$SHIM/add-label.factory:merged.fail"
+run_cli
+assert_eq "$rc" "0" "pass: factory:merged failing -> still exit 0"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=merged rc=0 reason=merged PR #12" \
+  "pass: factory:merged failing -> still outcome=merged"
+assert_contains "$(flog)" "cleanup: label factory:merged not added" "pass: factory:merged failing -> logged"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --remove-label factory:working" \
+  "pass: factory:merged failing -> factory:working still removed (the issue is closed)"
+assert_contains "$(logf bd-closed)" "ccpulse-547" "pass: factory:merged failing -> the cleanup still ran"
+rec outcome >/dev/null 2>&1; assert_eq "$?" "1" "pass: factory:merged failing -> the run record is still deleted"
 
 # Labels: only the missing ones are created.
 cli_reset
 echo '[{"name":"factory:working"},{"name":"bug"},{"name":"factory:ready"}]' >"$SHIM/labels.json"
 run_cli
-assert_eq "$(grep -s '^label create' "$SHIM/gh.log" | cut -d' ' -f3)" "factory:needs-you" \
-  "pass: labels -> only the missing one is created"
+assert_eq "$(grep -s '^label create' "$SHIM/gh.log" | cut -d' ' -f3 | tr '\n' ' ')" "factory:needs-you factory:merged " \
+  "pass: labels -> only the missing ones are created"
 cli_reset
 touch "$SHIM/label-list.fail"
 run_cli
