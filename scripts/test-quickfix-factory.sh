@@ -3709,6 +3709,28 @@ out=$(qff_queue_walk --all)
 assert_eq "$(jq -sc '[.[] | [.eligible, .reason]]' <<<"$out")" '[[false,"issue unreadable"]]' "walk: unreadable live answer -> reason 'issue unreadable'"
 rm -f "$SHIM/issue-live-10.json"
 
+# title and created are the search entry's, taken before the live re-read: the
+# real `gh issue view --json number,author,labels,createdAt,state` has no title,
+# and the gh shim's default answer (the search entry itself) would hide a walk
+# that read them from the live answer. So the live answers here drop the title
+# and carry another createdAt, for an eligible and a skipped candidate.
+set_search \
+  "$(titled "$(issue_obj martinciu/strava-timeline 11 martinciu 2026-10-01T00:00:00Z quick-fix)" "$WALK_TITLE_STR")" \
+  "$(titled "$(issue_obj martinciu/ccpulse 10 martinciu 2026-11-01T00:00:00Z quick-fix)" "🏭 emoji")"
+for live in 11:OPEN 10:CLOSED; do
+  jq -c --argjson n "${live%%:*}" --arg s "${live#*:}" \
+    '[.[] | select(.number == $n)][0] | del(.title) | .createdAt = "2099-01-01T00:00:00Z" | .state = $s' \
+    "$SHIM/search.json" >"$SHIM/issue-live-${live%%:*}.json"
+done
+out=$(qff_queue_walk --all)
+assert_eq "$(jq -sc '[.[] | [.issue, .eligible, .reason]]' <<<"$out")" '[[11,true,""],[10,false,"issue CLOSED"]]' \
+  "walk: live answers without a title -> same eligibility and reasons"
+assert_eq "$(jq -sr '.[0].title' <<<"$out")" "$WALK_TITLE_STR" "walk: an eligible candidate's title is the search entry's, not the live answer's"
+assert_eq "$(jq -sr '.[0].created' <<<"$out")" "2026-10-01T00:00:00Z" "walk: an eligible candidate's created is the search entry's"
+assert_eq "$(jq -sr '.[1].title' <<<"$out")" "🏭 emoji" "walk: a skipped candidate's title is the search entry's"
+assert_eq "$(jq -sr '.[1].created' <<<"$out")" "2026-11-01T00:00:00Z" "walk: a skipped candidate's created is the search entry's"
+rm -f "$SHIM"/issue-live-*.json
+
 # --issue: no search, no title; created comes from the issue view.
 issue_obj martinciu/ccpulse 547 martinciu 2026-11-02T00:00:00Z >"$SHIM/issue-view.json"
 set_comments 547 martinciu
