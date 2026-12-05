@@ -149,15 +149,15 @@ install_agent() {
   chmod 644 "$tmp"
 
   uid=$(id -u)
-  if launchctl print "gui/$uid/$AGENT" >/dev/null 2>&1; then
-    if ! launchctl bootout "gui/$uid/$AGENT"; then
+  if launchctl print "gui/$uid/$AGENT" >/dev/null 2>&1 </dev/null; then
+    if ! launchctl bootout "gui/$uid/$AGENT" </dev/null; then
       rm -f "$tmp"
       echo "quickfix-factory: launchctl bootout failed" >&2
       return 1
     fi
   fi
   mv -f "$tmp" "$plist"
-  if ! launchctl bootstrap "gui/$uid" "$plist"; then
+  if ! launchctl bootstrap "gui/$uid" "$plist" </dev/null; then
     echo "quickfix-factory: launchctl bootstrap failed ($plist)" >&2
     return 1
   fi
