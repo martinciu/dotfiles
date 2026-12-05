@@ -177,8 +177,9 @@ issue_session() {
   id="$(_issue_prefix "$main")-${n}"
 
   # 3. Hand off to `s` (worktree + tmux + seeded claude). `s` runs
-  #    ${S_CLAUDE_CMD:-claude} in window 1; we seed <seed> (default model +
-  #    effort). The prefix assignment wins over any inherited S_CLAUDE_CMD.
+  #    ${S_CLAUDE_CMD:-claude} in the session's window; we seed <seed>
+  #    (default model + effort). The prefix assignment wins over any
+  #    inherited S_CLAUDE_CMD.
   project=$(sesh list -c -j 2>/dev/null | jq -r --arg p "$main" '.[] | select(.Path == $p) | .Name' | head -n1)
   [[ -n "$project" ]] || { echo "$prog: $main is not in your sesh config" >&2; exit 1; }
 

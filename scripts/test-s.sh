@@ -293,8 +293,7 @@ SHIM
     "2-arg-out stamps @session_root on the session"
   assert_contains "$log" "send-keys -t =dotfiles/feature-x: claude Enter" \
     "2-arg-out fresh session sends 'claude' to window 1"
-  assert_contains "$log" "new-window -d -t =dotfiles/feature-x: -c /tmp/fakerepo/.claude/worktrees/feature-x" \
-    "2-arg-out fresh session opens window 2 in background at worktree path"
+  assert_not_contains "$log" "new-window" "2-arg-out fresh session opens no second window"
   rm -rf "$shimdir"
 
   # ─── 2-arg in tmux: switch-client instead of attach ─────────────────
@@ -406,8 +405,7 @@ SHIM
     "1-arg-in stamps @session_root with worktree path"
   assert_contains "$log" "send-keys -t =fixproject/feature-y: claude Enter" \
     "1-arg-in fresh session sends 'claude' to window 1"
-  assert_contains "$log" "new-window -d -t =fixproject/feature-y: -c $fixture_real/.claude/worktrees/feature-y" \
-    "1-arg-in fresh session opens window 2 in background at worktree path"
+  assert_not_contains "$log" "new-window" "1-arg-in fresh session opens no second window"
   rm -rf "$shimdir" "$fixture"
 
   # ─── S_NO_ATTACH=1: create/reuse worktree + session, never attach ──
@@ -470,7 +468,7 @@ SHIM
   assert_contains "$log" "new-session -d -s ciunelis.pl/42-x -c" "s: dotted project -> new-session keeps the plain name"
   assert_contains "$log" "send-keys -t =ciunelis.pl/42-x: claude --resume abc Enter" \
     "s: dotted project -> send-keys uses exact target and S_CLAUDE_CMD"
-  assert_contains "$log" "new-window -d -t =ciunelis.pl/42-x: -c" "s: dotted project -> new-window uses exact target"
+  assert_not_contains "$log" "new-window" "s: dotted project -> no second window"
   assert_contains "$log" "set-option -t =ciunelis.pl/42-x: @session_root" "s: dotted project -> set-option uses exact target"
   rm -rf "$shimdir"
 
@@ -504,8 +502,8 @@ SHIM
     assert_eq "$out" "ciunelis.pl/42-x" "s: real tmux, dotted project -> plain session name"
     out=$(run_s ciunelis.pl 42-x); rc=$?
     assert_eq "$rc" "0" "s: real tmux, dotted project, second call finds the session (no duplicate)"
-    assert_eq "$("$shimdir/tmux" list-windows -t "=ciunelis.pl/42-x:" 2>/dev/null | wc -l | tr -d ' ')" "2" \
-      "s: real tmux, dotted project -> window 1 + background window 2, not re-bootstrapped"
+    assert_eq "$("$shimdir/tmux" list-windows -t "=ciunelis.pl/42-x:" 2>/dev/null | wc -l | tr -d ' ')" "1" \
+      "s: real tmux, dotted project -> exactly one window after two calls"
     assert_eq "$("$shimdir/tmux" show-options -v -t "=ciunelis.pl/42-x:" @session_root 2>/dev/null)" "$wtdir" \
       "s: real tmux, dotted project -> @session_root stamped"
 
