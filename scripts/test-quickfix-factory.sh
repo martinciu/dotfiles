@@ -3773,8 +3773,8 @@ new_world; write_cli_shims; set_sesh ccpulse "$CCO" gruppo "$GCO"; QFF_MERGEABLE
 cli_reset
 UUID=3f6b2c1e-5a4d-4e7f-8b9a-0c1d2e3f4a5b
 STITLE="tab${TAB}and \\ back \"quoted\" 🏭"   # a title that would break TSV, a naive filter or a log line
-# snap → what status must leave untouched: both logs, and the state dir's tree and contents.
-snap() { { shasum "$QFF_LOG_DIR/factory.log" "$QFF_LOG_DIR/runs.log"; find "$QFF_STATE_DIR" -print | sort; find "$QFF_STATE_DIR" -type f -exec shasum {} + | sort; } 2>&1; }
+# snap → what status must leave untouched: both logs, the log dir's tree and contents, and the state dir's tree and contents.
+snap() { { shasum "$QFF_LOG_DIR/factory.log" "$QFF_LOG_DIR/runs.log"; find "$QFF_LOG_DIR" -print | sort; find "$QFF_LOG_DIR" -type f -exec shasum {} + | sort; find "$QFF_STATE_DIR" -print | sort; find "$QFF_STATE_DIR" -type f -exec shasum {} + | sort; } 2>&1; }
 sj() { jq -c "$1" <<<"$out"; }
 re_iso='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}$'
 
@@ -3924,6 +3924,9 @@ status_fails needs-you.fail waiting "the needs-you search failing"
 status_fails ready.fail waiting "the ready search failing"
 echo '{}' >"$SHIM/needs-you.json"; run_cli status --json
 assert_eq "$rc:$out" "1:" "status: a non-array waiting answer -> exit 1, nothing on stdout"
+: >"$SHIM/needs-you.json"; run_cli status --json
+assert_eq "$rc:$out" "1:" "status: an empty waiting answer -> exit 1, nothing on stdout"
+assert_contains "$(cat "$SHIM/cli.err")" "waiting" "status: ... naming waiting"
 jq -nc '[{repository:{nameWithOwner:"martinciu/gruppo"}, number:548, title:"handed over", url:"u"}]' >"$SHIM/needs-you.json"
 mkdir -p "$QFF_LOG_DIR"; : >"$QFF_LOG_DIR/runs.log"; chmod 000 "$QFF_LOG_DIR/runs.log"
 run_cli status --json
@@ -3965,8 +3968,8 @@ echo MacBook >"$SHIM/hostname"   # not the Studio: passing proves there is no St
 CLI_ENV=(TZ=UTC)
 mkdir -p "$QFF_LOG_DIR/runs"
 rj() { jq -c "$1" <<<"$out"; }
-# rsnap → snap, plus the log dir's tree (report must not create a file there either).
-rsnap() { snap; find "$QFF_LOG_DIR" -print | sort; find "$QFF_LOG_DIR" -type f -exec shasum {} + | sort; }
+# rsnap → snap, which already covers the log dir's tree (report must not create a file there either).
+rsnap() { snap; }
 
 cat >"$QFF_LOG_DIR/runs.log" <<'EOF'
 2026-10-01 10:00:00 start martinciu/old#1

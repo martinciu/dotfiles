@@ -1392,6 +1392,8 @@ _qff_waiting_json() {
   for label in factory:needs-you factory:ready; do
     raw=$(gh search issues --owner "$QFF_OWNER" --label "$label" --state open \
       --json repository,number,title,url --limit 100 2>/dev/null </dev/null) || return 1
+    # An empty answer is no list either: jq prints nothing and exits 0 on no input.
+    if ! printf '%s' "$raw" | jq -e 'type == "array"' >/dev/null 2>&1; then return 1; fi
     entries=$(jq -c --arg label "$label" '
       if type != "array" then error("not a list") else
         .[] | select((.repository.nameWithOwner | type) == "string" and (.number | type) == "number")
