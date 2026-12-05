@@ -4121,6 +4121,14 @@ assert_eq "$drc:$(jq -c '.totals.runs' <<<"$direct")" "0:5" "report lib: qff_rep
 assert_eq "$after" "$before" "report lib: ... and, without QFF_NO_LOG, still writes no log line"
 out=$(qff_report_json 'not a date' 2>/dev/null); rc=$?
 assert_eq "$rc:$out" "1:" "report lib: a malformed since -> rc 1, nothing on stdout"
+# A cost total that isn't exact in binary floating point comes out rounded.
+printf '%s\n' '2026-11-20 10:00:00 start martinciu/ccpulse#1' '2026-11-20 11:00:00 start martinciu/ccpulse#2' >"$QFF_LOG_DIR/runs.log"
+: >"$QFF_LOG_DIR/factory.log"
+printf '%s' '{"total_cost_usd":0.1}' >"$QFF_LOG_DIR/runs/2026-11-20-martinciu__ccpulse-1.json"
+printf '%s' '{"total_cost_usd":0.2}' >"$QFF_LOG_DIR/runs/2026-11-20-martinciu__ccpulse-2.json"
+run_cli report --since 2026-11-01 --json
+assert_eq "$rc:$(rj '[.runs[].cost_usd]'):$(rj '.totals.cost_usd')" "0:[0.1,0.2]:0.3" "report: the cost total is rounded (0.1 + 0.2 -> 0.3, not 0.30000000000000004)"
+
 # Text mode: control characters of a reason never reach the terminal.
 {
   printf '%s\n' '2026-11-20 15:00:00 start martinciu/ccpulse#6'

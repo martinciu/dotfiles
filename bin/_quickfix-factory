@@ -1667,7 +1667,7 @@ qff_report_json() {
                   by_outcome: (reduce ($rows[] | if .state == "done" then .outcome else .state end) as $k
                                  ({merged: 0, ready: 0, "needs-you": 0, unfinished: 0, running: 0};
                                   if has($k) then .[$k] += 1 else . end)),
-                  cost_usd: ([$rows[].cost_usd | numbers] | add // 0),
+                  cost_usd: ([$rows[].cost_usd | numbers] | add // 0 | (. * 1e6 | round) / 1e6),
                   wall_minutes: ([$rows[].wall_minutes | numbers] | add // 0) } }' \
     || { echo "quickfix-factory: report unavailable" >&2; return 1; }
 }
