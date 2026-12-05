@@ -1263,6 +1263,16 @@ assert_eq "$rc:$out" "0:martinciu/strava-timeline${TAB}11${TAB}$CO_STR" \
   "next: a candidate labelled since the search -> the filter sees the live labels"
 assert_contains "$(cat "$QFF_LOG_DIR/factory.log" 2>/dev/null)" "skip: martinciu/ccpulse#10 $EM label factory:working" "next: ... logged"
 reset_logs
+jq -c '.[0] | .state = "OPEN" | .labels = [{"name":"enhancement"}]' "$SHIM/search.json" >"$SHIM/issue-live-10.json"
+out=$(qff_next_issue); rc=$?
+assert_eq "$rc:$out" "0:martinciu/strava-timeline${TAB}11${TAB}$CO_STR" \
+  "next: a candidate whose quick-fix label was removed since the search -> skipped"
+assert_contains "$(cat "$QFF_LOG_DIR/factory.log" 2>/dev/null)" "skip: martinciu/ccpulse#10 $EM not quick-fix" "next: ... logged 'not quick-fix'"
+reset_logs
+jq -c '.[0] | .state = "OPEN" | .labels = "quick-fix"' "$SHIM/search.json" >"$SHIM/issue-live-10.json"
+out=$(qff_next_issue)
+assert_contains "$(cat "$QFF_LOG_DIR/factory.log" 2>/dev/null)" "skip: martinciu/ccpulse#10 $EM not quick-fix" "next: live labels not a list -> skipped, never eligible"
+reset_logs
 jq -c '.[0] | .state = "OPEN" | .author.login = "someone"' "$SHIM/search.json" >"$SHIM/issue-live-10.json"
 out=$(qff_next_issue)
 assert_contains "$(cat "$QFF_LOG_DIR/factory.log" 2>/dev/null)" "skip: martinciu/ccpulse#10 $EM author someone" "next: the filter runs on the live JSON"

@@ -432,7 +432,8 @@ qff_skip_reason() {
 # live (`gh issue view … --json number,author,labels,createdAt,state`) and the
 # skip reasons run on that answer, not on the search's copy. A live state
 # other than OPEN is a skip "issue <state>" ("issue unreadable" when there is
-# none); the re-read failing is rc 2.
+# none), a live answer without the quick-fix label is a skip "not quick-fix";
+# the re-read failing is rc 2.
 #
 #   --issue <owner/repo>#<n>   skip the search and its open-state / quick-fix
 #                              label filtering (the issue is read with
@@ -499,6 +500,10 @@ qff_next_issue() {
       if [[ $state != OPEN ]]; then
         state=${state//[$'\n\r']/ }
         qff_log "skip: $repo#$n — issue ${state:-unreadable}"
+        continue
+      fi
+      if ! printf '%s' "$json" | jq -e '[.labels[]?.name] | index("quick-fix")' >/dev/null 2>&1; then
+        qff_log "skip: $repo#$n — not quick-fix"
         continue
       fi
     fi
