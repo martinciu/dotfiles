@@ -117,6 +117,13 @@ fi
 #                       → $SHIM/default-branch, else main (repo-view.fail)
 #        api repos/<repo>/actions/workflows --jq .total_count
 #                       → $SHIM/workflows-count, else 0 (workflows.fail)
+#        api repos/<repo>/pulls/<pr>/files --paginate (required)
+#                       → $SHIM/pr-files.json as is (several arrays = pages),
+#                          else one modified cmd/main.go; always a "hint:" line
+#                          on stderr like the real tool (pr-files.fail)
+#        api repos/<repo>/pulls/<pr> --jq .changed_files
+#                       → $SHIM/pr-changed-files, else the number of entries in
+#                          pr-files.json (pr-changed.fail)
 #        anything else  → exit 99 (extend the shim when a task needs more)
 #   sesh list -c -j     → $SHIM/sesh.json              (sesh.fail)
 #   bd -C <dir> status  → exit 0 unless <dir> is listed in $SHIM/bd.fail
@@ -219,6 +226,24 @@ case "$1 $2" in
                    esac
                    [ -e "$d/workflows.fail" ] && die "HTTP 404: Not Found"
                    if [ -f "$d/workflows-count" ]; then cat "$d/workflows-count"; else echo 0; fi ;;
+  "api repos/"*/pulls/*/files)
+                   case $A in
+                     *" --paginate "*) ;;
+                     *) echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
+                   esac
+                   echo "hint: pages are printed one after another" >&2
+                   [ -e "$d/pr-files.fail" ] && die "HTTP 502"
+                   if [ -f "$d/pr-files.json" ]; then cat "$d/pr-files.json"
+                   else echo '[{"filename":"cmd/main.go","previous_filename":null,"status":"modified"}]'; fi ;;
+  "api repos/"*/pulls/*)
+                   case $A in
+                     *" --jq .changed_files "*) ;;
+                     *) echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
+                   esac
+                   [ -e "$d/pr-changed.fail" ] && die "HTTP 502"
+                   if [ -f "$d/pr-changed-files" ]; then cat "$d/pr-changed-files"
+                   elif [ -f "$d/pr-files.json" ]; then jq -s '[.[][]] | length' "$d/pr-files.json" 2>/dev/null || echo 1
+                   else echo 1; fi ;;
   "api graphql")   [ -e "$d/graphql.fail" ] && die "HTTP 502"
                    if [ -f "$d/graphql.json" ]; then cat "$d/graphql.json"; else cat "$d/graphql-clean.json"; fi ;;
   "api repos/"*/comments)
@@ -299,6 +324,9 @@ SHIM
 #         $SHIM/tmux-server: down (stale socket) / nosocket / anything else
 #         (permission denied) → every call fails like tmux with no server.
 #         tmux-list-clients.fail / tmux-kill.fail → that call fails.
+#         tmux-list-clients.queue: each list-clients call pops one line and
+#         prints it instead ("-" = no client), so a client can attach between
+#         two calls.
 #   osascript: each call appends its argv (one item per line) to
 #         osascript.argv, the -e program lines to osascript.e and every other
 #         item to osascript.args (osascript.fail → rc 1).
@@ -339,6 +367,13 @@ fi
 case "$1" in
   has-session)  exit 0 ;;
   list-clients) [ -e "$d/tmux-list-clients.fail" ] && { echo "server exited unexpectedly" >&2; exit 1; }
+                if [ -s "$d/tmux-list-clients.queue" ]; then
+                  q=$(head -n1 "$d/tmux-list-clients.queue")
+                  tail -n +2 "$d/tmux-list-clients.queue" >"$d/tmux-list-clients.queue.tmp"
+                  mv "$d/tmux-list-clients.queue.tmp" "$d/tmux-list-clients.queue"
+                  [ "$q" = - ] || printf '%s\n' "$q"
+                  exit 0
+                fi
                 f="$d/tmux-clients-${s//\//_}"
                 if [ -f "$f" ]; then cat "$f"; fi
                 exit 0 ;;
@@ -1285,7 +1320,8 @@ clear_fixtures() {
     "${SHIM:?}/prs-merged.json" "${SHIM:?}"/pr-view*.json "${SHIM:?}/mergeable.queue" \
     "${SHIM:?}"/tmux-clients-* "${SHIM:?}/working.json" "${SHIM:?}"/comments*.json "${SHIM:?}/graphql.json" \
     "${SHIM:?}/pr-head" "${SHIM:?}/default-branch" "${SHIM:?}/workflows-count" \
-    "${SHIM:?}"/merged-* "${SHIM:?}/pr-state.json" "${SHIM:?}/tmux-server"
+    "${SHIM:?}"/merged-* "${SHIM:?}/pr-state.json" "${SHIM:?}/tmux-server" \
+    "${SHIM:?}/pr-files.json" "${SHIM:?}/pr-changed-files" "${SHIM:?}/tmux-list-clients.queue"
 }
 
 # ─── section: run records ───────────────────
@@ -1630,8 +1666,7 @@ iso() { jq -nr --argjson e "$1" '$e | todate'; }
 set_pr() {
   jq -nc --arg sha "$GSHA" --arg c "$(iso "$NOW")" \
     '{state:"OPEN", isDraft:false, headRefOid:$sha, headRefName:"547-fix", baseRefName:"main", isCrossRepository:false,
-      author:{login:"martinciu", is_bot:false}, createdAt:$c, mergeable:"MERGEABLE",
-      files:[{path:"cmd/main.go", additions:3, deletions:1}], changedFiles:1} | '"${1:-.}" \
+      author:{login:"martinciu", is_bot:false}, createdAt:$c, mergeable:"MERGEABLE"} | '"${1:-.}" \
     >"$SHIM/pr-view.json"
 }
 # set_checks <rc> <stdout> [stderr] → what `gh pr checks` answers; no_checks →
@@ -1662,8 +1697,10 @@ set_pr; set_checks 0 "$GREEN"; reset_logs
 out=$(gate); rc=$?
 assert_eq "$rc:$out" "0:$GSHA" "gate: all green -> pass (rc 0 + the verified head oid)"
 log=$(logf gh.log)
-assert_contains "$log" "pr view 12 -R martinciu/ccpulse --json state,isDraft,headRefOid,headRefName,baseRefName,isCrossRepository,author,createdAt,mergeable,files,changedFiles" \
+assert_contains "$log" "pr view 12 -R martinciu/ccpulse --json state,isDraft,headRefOid,headRefName,baseRefName,isCrossRepository,author,createdAt,mergeable" \
   "gate: one 'gh pr view' with every field the PR checks need"
+assert_contains "$log" "api repos/martinciu/ccpulse/pulls/12/files --paginate" "gate: the PR's files from REST, every page"
+assert_contains "$log" "api repos/martinciu/ccpulse/pulls/12 --jq .changed_files" "gate: ... checked against the PR's changed_files"
 assert_contains "$log" "repo view martinciu/ccpulse --json defaultBranchRef --jq .defaultBranchRef.name" \
   "gate: the repo's default branch from 'gh repo view'"
 assert_eq "$(grep -c '^pr view' "$SHIM/gh.log")" "1" "gate: ... and only one PR read while mergeable is known"
@@ -1703,21 +1740,63 @@ gate_case '.' "base main" "the repo's default is trunk, the PR goes into main"
 set_pr '.baseRefName = "trunk"'; reset_logs
 out=$(gate "no CI configured"); rc=$?
 assert_eq "$rc:$out" "0:$GSHA" "gate: a PR into the default (trunk) -> pass"
-# The run writes code CI runs: a PR that touches a workflow is never auto-merged.
+# The run writes the code CI runs; it must not touch CI config: no path under
+# .github/ (or .github itself), by new name or old — renames and deletions count.
 rm -f "$SHIM/default-branch"
-gate_case '.files += [{path:".github/workflows/ci.yml"}] | .changedFiles = 2' "workflow changed" "a PR that edits a workflow"
-gate_case '.files = [{path:".github/workflows/new.yaml"}]' "workflow changed" "a PR that adds a workflow"
-gate_case '.changedFiles = 150' "workflow check failed" "a truncated file list (150 changed, 1 listed)"
-gate_case 'del(.files)' "workflow check failed" "no file list"
-gate_case '.files = "cmd/main.go"' "workflow check failed" "a file list that isn't a list"
-gate_case 'del(.changedFiles)' "workflow check failed" "no changed-file count"
-gate_case '.files = [{path:null}]' "workflow check failed" "a file without a path"
-gate_case '.baseRefName = "release" | .files = [{path:".github/workflows/ci.yml"}]' "base release" "base before workflow"
-gate_case '.files = [{path:".github/workflows/ci.yml"}] | .state = "CLOSED"' "workflow changed" "workflow before state"
-set_pr '.files = [{path:"docs/.github/workflows/x.yml"}, {path:".github/workflowsx/y.yml"}, {path:"README.md"}] | .changedFiles = 3'
-reset_logs
+pf() {   # pf <filename> [<previous_filename>] [<status>] → one REST file entry
+  jq -nc --arg f "$1" --arg p "${2-}" --arg s "${3:-modified}" \
+    '{filename:$f, previous_filename:(if $p == "" then null else $p end), status:$s}'
+}
+# files_case <pages> <reason> <desc> [set_pr filter] — through the call shape.
+files_case() {
+  set_pr "${4:-.}"; printf '%s' "$1" >"$SHIM/pr-files.json"; reset_logs
+  out=$(gate_then_merge "no CI configured"); rc=$?
+  assert_eq "$rc:$out" "1:blocked: $2" "gate: $3 -> '$2'"
+  assert_not_contains "$(logf gh.log)" "pr merge" "gate: $3 -> no pr merge"
+  assert_not_contains "$(logf gh.log)" "pr checks" "gate: $3 -> decided before the checks are read"
+}
+files_case "[$(pf src/ci.yml .github/workflows/ci.yml renamed)]" "ci config changed: .github/workflows/ci.yml" \
+  "a rename whose OLD path is .github/workflows/ci.yml"
+files_case "[$(pf .github/workflows/ci.yml "" removed)]" "ci config changed: .github/workflows/ci.yml" "a deleted workflow"
+files_case "[$(pf .github/workflows/new.yaml "" added)]" "ci config changed: .github/workflows/new.yaml" "an added workflow"
+files_case "[$(pf cmd/main.go),$(pf .github/actions/x/action.yml)]" "ci config changed: .github/actions/x/action.yml" \
+  "a modified composite action"
+files_case "[$(pf .github/CODEOWNERS "" added)]" "ci config changed: .github/CODEOWNERS" "CODEOWNERS"
+files_case "[$(pf .github "" added)]" "ci config changed: .github" "a file named .github"
+files_case "[$(pf .github/x.yml .github/y.yml copied)]" "ci config changed: .github/x.yml" "a copy inside .github"
+files_case "[$(pf a.go)][$(pf b.go),$(pf .github/dependabot.yml)]" "ci config changed: .github/dependabot.yml" \
+  "on the second page"
+files_case "[$(pf $'.github/a\nb')]" "ci config changed: .github/a?b" "a path with a line break (shown defused)"
+files_case "[$(pf .github/workflows/ci.yml)]" "base release" "base before ci config" '.baseRefName = "release"'
+files_case "[$(pf .github/workflows/ci.yml)]" "ci config changed: .github/workflows/ci.yml" "ci config before state" '.state = "CLOSED"'
+printf '2' >"$SHIM/pr-changed-files"
+files_case "[$(pf a.go)]" "ci config check failed" "changed_files 2 but one entry read (an incomplete list)"
+printf '0' >"$SHIM/pr-changed-files"
+files_case "[$(pf a.go)]" "ci config check failed" "changed_files 0 but one entry read"
+printf 'abc' >"$SHIM/pr-changed-files"
+files_case "[$(pf a.go)]" "ci config check failed" "changed_files not a number"
+rm -f "$SHIM/pr-changed-files"
+touch "$SHIM/pr-changed.fail"
+files_case "[$(pf a.go)]" "ci config check failed" "changed_files unreadable"
+rm -f "$SHIM/pr-changed.fail"
+touch "$SHIM/pr-files.fail"
+files_case "[$(pf a.go)]" "ci config check failed" "the files API fails"
+rm -f "$SHIM/pr-files.fail"
+for bad in '' 'garbage' '{"message":"Not Found"}' "[$(pf a.go)]{}" '[1]' '[{"previous_filename":null}]' \
+           '[{"filename":"a.go","previous_filename":7}]'; do
+  printf '1' >"$SHIM/pr-changed-files"
+  files_case "$bad" "ci config check failed" "files answer '${bad:-<empty>}'"
+done
+rm -f "$SHIM/pr-changed-files"
+printf '%s' "[$(pf docs/.github-notes.md),$(pf .githubx/a.yml),$(pf src/.github/workflows/x.yml),$(pf .github-ci.yml),$(pf b.go .github-old.go renamed)]" \
+  >"$SHIM/pr-files.json"
+set_pr; reset_logs
 out=$(gate "no CI configured"); rc=$?
-assert_eq "$rc:$out" "0:$GSHA" "gate: workflow look-alikes outside .github/workflows/ -> pass"
+assert_eq "$rc:$out" "0:$GSHA" "gate: .github look-alikes (docs/.github-notes.md, .githubx/, src/.github/, .github-ci.yml) -> pass"
+printf '%s' "[$(pf a.go)][$(pf b.go)][]" >"$SHIM/pr-files.json"
+out=$(gate "no CI configured"); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: several pages, changed_files = every entry -> pass"
+rm -f "$SHIM/pr-files.json"
 set_pr
 
 for bad in '' 'null' $'main\nx' 'ma in'; do
@@ -1968,7 +2047,7 @@ assert_order "merge: order — pr merge --squash --match-head-commit, pull --ff-
 assert_eq "$(git -C "$PCO" rev-parse HEAD)" "$ORIGIN_MAIN" "merge: the primary checkout is fast-forwarded to origin/main"
 assert_eq "$(remote_branch)" "" "merge: the remote branch is deleted"
 assert_eq "$(logf bd-closed)" "ccpulse-547" "merge: the bead is closed"
-assert_eq "$(logf wt.log)" "-C $PCO remove --yes --foreground --force-delete 547-fix" "merge: wt remove uses --yes --force-delete (a squash merge is no ancestor)"
+assert_eq "$(logf wt.log)" "-C $PCO remove --yes --foreground --force-delete 547-fix" "merge: wt remove uses --yes --foreground --force-delete (a squash merge is no ancestor; rc 0 = the worktree is gone)"
 assert_contains "$(logf gh.log)" "issue view 547 -R martinciu/ccpulse --json state" "merge: closes the issue only after checking it is still open"
 assert_eq "$(logf osascript.argv)" "" "merge: a clean merge sends no notification"
 
@@ -2184,6 +2263,11 @@ assert_eq "$(logf tmux-sessions)" "ccpulse/other" "janitor: ... only that sessio
 assert_eq "$(logf wt.log)" "-C $JCO remove --yes --foreground --force-delete 547-fix" "janitor: no client -> wt remove --yes --foreground --force-delete <branch>"
 assert_eq "$(logf bd-closed)" "ccpulse-547" "janitor: no client -> bd close <the record's bead>"
 assert_true "janitor: ... and the record is deleted" [ ! -e "$JREC" ]
+assert_eq "$(grep -c '^list-clients -t =ccpulse/547-fix:$' "$SHIM/tmux.log")" "2" \
+  "janitor: no client -> asked twice (again right before the kill)"
+assert_eq "$(awk '/^tmux list-clients/ {print "L"} /^git -C .* show-ref/ {print "G"} /^tmux kill-session/ {print "K"}' \
+  "$SHIM/calls.log" | uniq | tr -d '\n' | cut -c1-4)" "LGLK" \
+  "janitor: list-clients, the branch checks, list-clients again, then kill-session"
 assert_order "janitor: kill-session, wt remove, bd close, pull" \
   "tmux kill-session" "wt -C $JCO remove" "bd -C $JCO close" "git -C $JCO pull --ff-only"
 assert_eq "$(grep -- '-t ' "$SHIM/tmux.log" | grep -Evc -- '-t =[^ ]+:$')" "0" "janitor: every tmux target is exact (-t =<session>:)"
@@ -2240,6 +2324,13 @@ for c in "down|proceeds|no tmux server (stale socket)" "nosocket|proceeds|no tmu
     assert_contains "$(flog)" "tmux unavailable" "janitor: ... ($desc) logged"
   fi
 done
+# A client that attaches after the first check is seen by the second one.
+fresh_jan; printf -- '-\n/dev/ttys004: ccpulse/547-fix [80x24 xterm-256color] (utf8)\n' >"$SHIM/tmux-list-clients.queue"
+qff_janitor >/dev/null
+untouched "no client at the first check, one attached before the kill"
+assert_eq "$(grep -c '^list-clients' "$SHIM/tmux.log")" "2" "janitor: ... seen by the second list-clients"
+assert_contains "$(logf tmux-sessions)" "ccpulse/547-fix" "janitor: ... and the session lives on"
+assert_contains "$(flog)" "ccpulse/547-fix has a client attached" "janitor: ... logged"
 fresh_jan; touch "$SHIM/tmux-kill.fail"
 qff_janitor >/dev/null
 assert_eq "$(logf wt.log):$(logf bd-closed)" ":" "janitor: kill-session fails -> no wt remove, no bd close (the session may still run there)"

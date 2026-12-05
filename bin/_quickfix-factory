@@ -820,6 +820,44 @@ _qff_checks_reason() {
   return 0
 }
 
+# The CI-config condition of the gate: rc 0 and silent when no file of PR
+# <pr> is .github or under .github/ — by its new path or its old one
+# (previous_filename: a rename or a deletion out of .github counts too), any
+# status. The files come from REST (`gh api repos/<repo>/pulls/<pr>/files
+# --paginate`, stdout only: gh prints hints on stderr), and their number must
+# equal the PR's changed_files (the list is capped, so a short read can hide
+# a file). Else rc 1 + "ci config changed: <path>" (control characters shown
+# as "?") or "ci config check failed" (an API error, an empty / unparsable /
+# non-array page, an odd entry, or a count mismatch).
+_qff_ci_config_reason() {
+  local repo="$1" pr="$2" raw verdict total
+  raw=$(gh api "repos/$repo/pulls/$pr/files" --paginate 2>/dev/null </dev/null) \
+    || { echo "ci config check failed"; return 1; }
+  verdict=$(jq -r -s '
+      if length == 0 or any(.[]; type != "array") then error("bad page") else . end
+      | [.[][]] as $f
+      | if any($f[]; type != "object" or (.filename | type) != "string"
+              or ((.previous_filename | type) != "string" and .previous_filename != null))
+        then error("bad entry") else . end
+      | ([$f[] | (.filename, (.previous_filename // empty))
+          | select(. == ".github" or startswith(".github/"))][0]) as $hit
+      | if $hit != null
+        then "changed " + ($hit | explode | map(if . < 32 or . == 127 then 63 else . end) | implode)
+        else "count \($f | length)" end' <<<"$raw" 2>/dev/null) \
+    || { echo "ci config check failed"; return 1; }
+  case $verdict in
+    "changed "*) echo "ci config changed: ${verdict#changed }"; return 1 ;;
+    "count "*) ;;
+    *) echo "ci config check failed"; return 1 ;;
+  esac
+  total=$(gh api "repos/$repo/pulls/$pr" --jq .changed_files 2>/dev/null </dev/null) \
+    || { echo "ci config check failed"; return 1; }
+  if [[ ! $total =~ ^[0-9]+$ || $total != "${verdict#count }" ]]; then
+    echo "ci config check failed"; return 1
+  fi
+  return 0
+}
+
 # rc 0 and the PR's verified head oid (40 lowercase hex) on stdout when PR
 # <pr> of <owner/repo> may be merged for issue <n>: qff_merge merges exactly
 # that commit, so nothing pushed after this check gets in. Else rc 1 and the
@@ -836,10 +874,12 @@ _qff_checks_reason() {
 #   PR predates run        created more than 300 s before <started>
 #   base unavailable       the repo's default branch can't be read
 #   base <base>            the PR doesn't go into the default branch
-#   workflow changed       the PR touches .github/workflows/ (the run would
-#                          be writing the CI that judges it)
-#   workflow check failed  the PR's file list is missing, odd or truncated
-#                          (changedFiles > files listed)
+#   ci config changed: <path>
+#                          a file of the PR — new path or old (renames and
+#                          deletions count) — is .github or under .github/
+#                          (the run would be writing the CI that judges it)
+#   ci config check failed the PR's file list can't be read in full (see
+#                          _qff_ci_config_reason)
 #   PR not open | draft
 #   head moved             headRefOid isn't the worktree's HEAD (or HEAD unreadable)
 #   checks <bucket> | checks pending | checks unavailable | checks none
@@ -853,7 +893,7 @@ _qff_checks_reason() {
 # view feeds every PR check; null / missing fields fail.
 qff_merge_gate() {
   local repo="${1-}" n="${2-}" pr="${3-}" wt="${4-}" branch="${5-}" started="${6-}" text="${7-}"
-  local raw fields state draft oid head base cross author created mergeable wf local_oid out wait tries def
+  local raw fields state draft oid head base cross author created mergeable local_oid out wait tries def
   local -a f
   if ! qff_may_merge "$repo"; then echo "no-merge repo"; return 1; fi
   # <started> is compared arithmetically: no leading zero (bash would read it
@@ -864,26 +904,21 @@ qff_merge_gate() {
   fi
 
   raw=$(gh pr view "$pr" -R "$repo" \
-    --json state,isDraft,headRefOid,headRefName,baseRefName,isCrossRepository,author,createdAt,mergeable,files,changedFiles \
+    --json state,isDraft,headRefOid,headRefName,baseRefName,isCrossRepository,author,createdAt,mergeable \
     2>/dev/null </dev/null) || { echo "PR unavailable"; return 1; }
   # One field per line, then a "." sentinel (so an empty last field survives
   # $(…)); a field holding a line break breaks the count → unavailable.
   fields=$(jq -r 'if type != "object" then error("not an object") else . end
       | [.state, .isDraft, .headRefOid, .headRefName, .baseRefName, .isCrossRepository, .author.login,
-         (.createdAt | fromdateiso8601 | floor), .mergeable,
-         (if (.files | type) != "array" or (.changedFiles | type) != "number" then "failed"
-          elif any(.files[]; type != "object" or (.path | type) != "string") then "failed"
-          elif any(.files[]; .path | startswith(".github/workflows/")) then "changed"
-          elif .changedFiles > (.files | length) then "failed"
-          else "ok" end)]
+         (.createdAt | fromdateiso8601 | floor), .mergeable]
       | map(if . == null then "" else tostring end)
       | (.[], ".")' <<<"$raw" 2>/dev/null) || { echo "PR unavailable"; return 1; }
   mapfile -t f <<<"$fields"
-  if ((${#f[@]} != 11)) || [[ ${f[10]} != . || ! ${f[7]} =~ ^-?[0-9]+$ || ! ${f[2]} =~ ^[0-9a-f]{40}$ ]]; then
+  if ((${#f[@]} != 10)) || [[ ${f[9]} != . || ! ${f[7]} =~ ^-?[0-9]+$ || ! ${f[2]} =~ ^[0-9a-f]{40}$ ]]; then
     echo "PR unavailable"; return 1
   fi
   state=${f[0]} draft=${f[1]} oid=${f[2]} head=${f[3]} base=${f[4]} cross=${f[5]}
-  author=${f[6]} created=${f[7]} mergeable=${f[8]} wf=${f[9]}
+  author=${f[6]} created=${f[7]} mergeable=${f[8]}
 
   if [[ $head != "$branch" ]]; then echo "PR head ${head:-unknown}"; return 1; fi
   if [[ $cross != false ]]; then echo "PR from fork"; return 1; fi
@@ -897,11 +932,7 @@ qff_merge_gate() {
   if [[ $base != "$def" ]]; then echo "base ${base:-unknown}"; return 1; fi
 
   # The run writes the code CI runs; it must not write the CI itself.
-  case $wf in
-    ok) ;;
-    changed) echo "workflow changed"; return 1 ;;
-    *) echo "workflow check failed"; return 1 ;;
-  esac
+  if ! out=$(_qff_ci_config_reason "$repo" "$pr"); then echo "${out:-ci config check failed}"; return 1; fi
 
   if [[ $state != OPEN ]]; then echo "PR not open"; return 1; fi
   if [[ $draft != false ]]; then echo "draft"; return 1; fi
@@ -1116,10 +1147,27 @@ _qff_worktree_dirty() {
   git -C "$wt" status --porcelain 2>/dev/null </dev/null || return 1
 }
 
+# rc 0 when tmux session <session> may be killed: prints "absent", or
+# "present" when it has no client attached (list-clients on "=<session>:"
+# exits 0 and prints nothing). rc 1 + why not ("<session> has a client
+# attached", "list-clients failed for <session>", "tmux unavailable for
+# <session>"): then nothing may be touched.
+_qff_session_idle() {
+  local live clients
+  if ! live=$(_qff_tmux_session "$1"); then echo "tmux unavailable for $1"; return 1; fi
+  if [[ $live == present ]]; then
+    if ! clients=$(tmux list-clients -t "=$1:" 2>/dev/null </dev/null); then
+      echo "list-clients failed for $1"; return 1
+    fi
+    if [[ -n $clients ]]; then echo "$1 has a client attached"; return 1; fi
+  fi
+  echo "$live"
+}
+
 # One run record (see qff_janitor). Every early return leaves it in place.
 _qff_janitor_one() {
   local file="$1" raw repo n outcome branch pr checkout project bead
-  local view verdict merged="" merged_oid="" lookup=1 listed session live clients b src tip wtdirty have_branch=0
+  local view verdict merged="" merged_oid="" lookup=1 listed session live b src tip wtdirty have_branch=0
   local -a v failed=()
   raw=$(jq -r 'if type != "object" then error("not an object") else
       [.repo, .n, .outcome, .branch, .pr, .checkout, .project, .bead]
@@ -1184,16 +1232,8 @@ _qff_janitor_one() {
   if [[ $session == *:* ]]; then
     qff_log "janitor: $repo#$n — session name $session has a ':' (no exact tmux target) — left alone"; return 0
   fi
-  if ! live=$(_qff_tmux_session "$session"); then
-    qff_log "janitor: $repo#$n — tmux unavailable for $session — left alone"; return 0
-  fi
-  if [[ $live == present ]]; then
-    if ! clients=$(tmux list-clients -t "=$session:" 2>/dev/null </dev/null); then
-      qff_log "janitor: $repo#$n — list-clients failed for $session — left alone"; return 0
-    fi
-    if [[ -n $clients ]]; then
-      qff_log "janitor: $repo#$n — $session has a client attached — later"; return 0
-    fi
+  if ! live=$(_qff_session_idle "$session"); then
+    qff_log "janitor: $repo#$n — $live — left alone"; return 0
   fi
 
   # Never delete work the merge didn't take: a local branch must be the merged
@@ -1225,7 +1265,12 @@ _qff_janitor_one() {
     fi
   fi
 
-  # A session that won't die may still run in the worktree: keep it all.
+  # Asked again right before the kill: the owner may have attached while the
+  # branch was checked. A session that won't die may still run in the
+  # worktree: then keep it all.
+  if ! live=$(_qff_session_idle "$session"); then
+    qff_log "janitor: $repo#$n — $live — left alone"; return 0
+  fi
   if [[ $live == present ]] && ! tmux kill-session -t "=$session:" >/dev/null 2>&1 </dev/null; then
     qff_log "janitor: $repo#$n — kill-session $session failed — left alone"; return 0
   fi
@@ -1269,7 +1314,8 @@ _qff_janitor_one() {
 #     same-repo PR, else `gh pr list -R <repo> --head <branch> --state merged`
 #     filtered to same-repo PRs with exactly that head;
 #   • tmux session <project>/<branch> (exact target "=<session>:") is absent,
-#     or present with no client attached; any tmux error leaves it alone;
+#     or present with no client attached — asked once before the branch
+#     checks and again right before the kill; any tmux error leaves it alone;
 #   • the local branch, if any, is that PR's head or behind it (commits the
 #     merge didn't take are never deleted), and its worktree, if any, has no
 #     uncommitted changes.
