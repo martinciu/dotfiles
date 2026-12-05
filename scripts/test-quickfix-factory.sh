@@ -3951,6 +3951,223 @@ rm -f "${SHIM:?}/needs-you.json" "${SHIM:?}/ready.json" "${SHIM:?}/launchctl.las
 rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
 clear_fixtures
 
+# ─── section: CLI report ────────────────────
+echo
+echo "quickfix-factory report"
+
+# new_world replaced $SHIM (Ruling R1): the CLI shims and the sesh mapping of
+# the CLI checkouts are set again. TZ=UTC makes the expected stamps literal.
+new_world; write_cli_shims; set_sesh ccpulse "$CCO" gruppo "$GCO"; QFF_MERGEABLE_WAIT=0
+cli_reset
+echo MacBook >"$SHIM/hostname"   # not the Studio: passing proves there is no Studio guard
+CLI_ENV=(TZ=UTC)
+mkdir -p "$QFF_LOG_DIR/runs"
+rj() { jq -c "$1" <<<"$out"; }
+# rsnap → snap, plus the log dir's tree (report must not create a file there either).
+rsnap() { snap; find "$QFF_LOG_DIR" -print | sort; find "$QFF_LOG_DIR" -type f -exec shasum {} + | sort; }
+
+cat >"$QFF_LOG_DIR/runs.log" <<'EOF'
+2026-10-01 10:00:00 start martinciu/old#1
+2026-11-20 10:00:00 start martinciu/ccpulse#547
+2026-11-20 11:00:00 start martinciu/gruppo#93
+2026-11-20 12:00:00 start martinciu/gruppo#93
+2026-11-21 09:00:00 start martinciu/fitcat#7
+2026-11-21 10:00:00 start martinciu/fitcat#7
+2026-11-22 08:00:00 start martinciu/ccpulse#600
+EOF
+cat >"$QFF_LOG_DIR/factory.log" <<'EOF'
+2026-11-20 10:30:00 pass: martinciu/ccpulse#547 outcome=merged rc=0 reason=merged PR #12
+2026-11-20 11:20:00 pass: martinciu/gruppo#93 outcome=needs-you rc=0 reason=stopped — Step 1: see merged PR #77
+2026-11-20 11:21:00 pass: martinciu/gruppo#93 — removing factory:working failed
+2026-11-20 12:45:00 pass: martinciu/gruppo#93 outcome=ready rc=0 reason=ready to merge
+2026-11-21 10:40:00 pass: martinciu/fitcat#7 outcome=needs-you rc=0 reason=needs-you — merged PR #99
+EOF
+printf '%s' '{"total_cost_usd":2.5,"session_id":"s93","duration_ms":1,"modelUsage":{"m":{"inputTokens":1,"cacheReadInputTokens":10,"cacheCreationInputTokens":100,"outputTokens":7}}}' \
+  >"$QFF_LOG_DIR/runs/2026-11-20-martinciu__gruppo-93.json"
+: >"$QFF_LOG_DIR/runs/2026-11-20-martinciu__ccpulse-547.json"
+printf '[]' >"$QFF_LOG_DIR/runs/2026-11-21-martinciu__fitcat-7.json"
+qff_record_write martinciu/ccpulse 600 outcome=needs-you pr=15
+
+before=$(rsnap); run_cli report --since 2026-11-01 --json; after=$(rsnap)
+assert_eq "$rc" "0" "report: exit 0"
+assert_eq "$(rj '.since')" '"2026-11-01"' "report: since echoed"
+assert_eq "$(rj 'keys')" '["runs","since","totals"]' "report: exactly the documented keys"
+assert_eq "$(rj '[.runs[] | [.repo, .issue, .state, .outcome, .wall_minutes, .pr, .cost_usd]]')" \
+  '[["martinciu/ccpulse",547,"done","merged",30,12,null],["martinciu/gruppo",93,"done","needs-you",20,null,null],["martinciu/gruppo",93,"done","ready",45,null,2.5],["martinciu/fitcat",7,"unfinished",null,null,null,null],["martinciu/fitcat",7,"done","needs-you",40,null,null],["martinciu/ccpulse",600,"unfinished",null,null,15,null]]' \
+  "report: pairing (bounded by the next start), wall time, pr only from a merged reason or the latest row's record, cost only on the last same-day run"
+assert_eq "$(rj '.runs[0] | keys_unsorted')" '["repo","issue","started","ended","outcome","reason","state","wall_minutes","pr","cost_usd","tokens","session_id"]' "report: a row has exactly the documented fields"
+assert_eq "$(rj '.runs[0] | [.started, .ended]')" '["2026-11-20T10:00:00+00:00","2026-11-20T10:30:00+00:00"]' "report: ISO stamps"
+assert_eq "$(rj '.runs[1] | [.reason, .pr]')" '["stopped — Step 1: see merged PR #77",null]' "report: a needs-you reason that mentions a merged PR gives no pr"
+assert_eq "$(rj '.runs[2] | [.tokens, .session_id]')" '[{"m":{"in":111,"out":7}},"s93"]' "report: tokens in = input + cache read + cache creation; session id"
+assert_eq "$(rj '.runs[1] | [.tokens, .session_id]')" '[null,null]' "report: earlier same-day run -> no cost/tokens/session"
+assert_eq "$(rj '.runs[0] | [.tokens, .session_id]')" '[null,null]' "report: a 0-byte run JSON -> nulls"
+assert_eq "$(rj '.runs[4] | [.cost_usd, .tokens]')" '[null,null]' "report: a non-object run JSON -> nulls"
+assert_eq "$(rj '.runs[3] | [.ended, .reason]')" '[null,null]' "report: unfinished -> ended/reason null"
+assert_eq "$(rj '.totals')" '{"runs":6,"by_outcome":{"merged":1,"ready":1,"needs-you":2,"unfinished":2,"running":0},"cost_usd":2.5,"wall_minutes":135}' "report: totals"
+assert_eq "$after" "$before" "report: logs and state dir byte-identical"
+assert_eq "$(logf gh.log)" "" "report: no gh call at all"
+assert_eq "$(logf calls.log)" "" "report: no tmux / launchctl / any shimmed tool call"
+
+# A window that starts later drops the rows before it, not the pairing of the rest.
+run_cli report --since 2026-11-21 --json
+assert_eq "$(rj '[.runs[] | [.repo, .issue, .state]]')" '[["martinciu/fitcat",7,"unfinished"],["martinciu/fitcat",7,"done"],["martinciu/ccpulse",600,"unfinished"]]' "report: --since keeps only the starts on or after it"
+run_cli report --since 2026-12-01 --json
+assert_eq "$rc:$(rj '.runs')" "0:[]" "report: nothing in the window -> exit 0, no rows"
+assert_eq "$(rj '.totals')" '{"runs":0,"by_outcome":{"merged":0,"ready":0,"needs-you":0,"unfinished":0,"running":0},"cost_usd":0,"wall_minutes":0}' "report: ... and all-zero totals with all five outcome keys"
+
+# Running: the latest start of an issue, a live lock and a record that says running.
+qff_record_write martinciu/ccpulse 600 outcome=running
+mkdir -p "$QFF_STATE_DIR/lock"
+sleep 30 & LP=$!
+echo "$LP" >"$QFF_STATE_DIR/lock/pid"
+run_cli report --since 2026-11-01 --json
+assert_eq "$(rj '.runs[5] | [.state, .outcome, .pr]')" '["running",null,15]' "report: live lock + record running -> state running"
+assert_eq "$(rj '.totals.by_outcome | [.unfinished, .running]')" '[1,1]' "report: running counts under running, not unfinished"
+# A record's pr and running flag belong to the issue's latest start only.
+qff_record_write martinciu/fitcat 7 outcome=running pr=99
+run_cli report --since 2026-11-01 --json
+assert_eq "$(rj '[.runs[3], .runs[4] | [.state, .pr]]')" '[["unfinished",null],["done",99]]' "report: the record's pr and running only reach the issue's latest start; an earlier dead run stays unfinished"
+rm -f "${QFF_STATE_DIR:?}/runs/martinciu__fitcat__7.json"
+# Not running: a dead pid, or a live lock whose record isn't running.
+qff_record_write martinciu/ccpulse 600 outcome=needs-you
+run_cli report --since 2026-11-01 --json
+assert_eq "$(rj '.runs[5].state')" '"unfinished"' "report: live lock but the record isn't running -> unfinished"
+qff_record_write martinciu/ccpulse 600 outcome=running
+kill "$LP"; wait "$LP" 2>/dev/null
+run_cli report --since 2026-11-01 --json
+assert_eq "$(rj '.runs[5].state')" '"unfinished"' "report: record running but a dead lock -> unfinished"
+rm -rf "${QFF_STATE_DIR:?}/lock"
+qff_record_write martinciu/ccpulse 600 outcome=needs-you
+
+# Default since: 7 days back.
+run_cli report --json
+assert_eq "$(rj '.since')" "\"$(TZ=UTC date -v-7d +%F)\"" "report: default since = 7 days ago"
+
+# Usage
+run_cli report --since 2026-13-45
+assert_eq "$rc" "2" "report: an impossible date -> usage, exit 2"
+run_cli report --since 2026-02-30
+assert_eq "$rc" "2" "report: a date that rolls over (Feb 30) -> usage, exit 2"
+run_cli report --since yesterday
+assert_eq "$rc" "2" "report: a non-date -> usage, exit 2"
+run_cli report --since 2026-1-5
+assert_eq "$rc" "2" "report: a date not in YYYY-MM-DD form -> usage, exit 2"
+run_cli report --since ''
+assert_eq "$rc" "2" "report: an empty --since -> usage, exit 2"
+run_cli report --since
+assert_eq "$rc" "2" "report: --since without a value -> usage, exit 2"
+run_cli report --bogus
+assert_eq "$rc" "2" "report: unknown argument -> usage, exit 2"
+assert_contains "$(cat "$SHIM/cli.err")" "quickfix-factory report [--since YYYY-MM-DD] [--json]" "report: usage lists it"
+run_cli report extra
+assert_eq "$rc" "2" "report: a positional argument -> usage, exit 2"
+run_cli report --since 2026-11-01 --json extra
+assert_eq "$rc" "2" "report: an extra argument after the options -> usage, exit 2"
+run_cli report --json --since 2026-11-01
+assert_eq "$rc:$(rj '.since')" '0:"2026-11-01"' "report: the options come in either order"
+
+# Text mode
+run_cli report --since 2026-11-01
+assert_eq "$rc" "0" "report text: exit 0"
+assert_contains "$out" "gruppo#93" "report text: names the issue of a row"
+assert_contains "$out" "ccpulse#600" "report text: ... every row"
+assert_contains "$out" "135" "report text: shows the wall-minutes total"
+assert_contains "$out" "2.50" "report text: shows the cost"
+run_cli report --since 2026-12-01
+assert_eq "$rc" "0" "report text: an empty window -> exit 0"
+assert_true "report text: ... and still prints something" test -n "$out"
+
+# Lookalike log lines and hostile text stay data.
+HTITLE=$'tab\tand \\ back "quoted" 🏭'
+cat >"$QFF_LOG_DIR/runs.log" <<'EOF'
+2026-11-20 10:00:00 start martinciu/ccpulse#1
+2026-11-20 11:00:00 start martinciu/ccpulse#2
+2026-11-20 12:00:00 start martinciu/ccpulse#3
+2026-11-20 13:00:00 start martinciu/ccpulse#4
+2026-11-20 14:00:00 start martinciu/ccpulse#5
+not a start line at all
+2026-11-20 15:00:00 start martinciu/ccpulse#6 extra
+EOF
+{
+  printf '%s\n' '2026-11-20 09:00:00 pass: paused'
+  printf '%s\n' '2026-11-20 10:10:00 pass: martinciu/ccpulse#1 outcome=needs-you rc=0 reason=stopped — x outcome=merged rc=0 reason=merged PR #5'
+  printf '%s\n' '2026-11-20 11:10:00 pass: martinciu/ccpulse#2 outcome=merged rc=0 reason=merged PR #12 and more'
+  printf '2026-11-20 12:10:00 pass: martinciu/ccpulse#3 outcome=needs-you rc=0 reason=%s\n' "$HTITLE"
+  printf '%s\n' '2026-11-20 13:10:00 pass: martinciu/ccpulse#4 — run record update failed'
+  printf '%s\n' '2026-11-20 15:10:00 pass: martinciu/ccpulse#6 outcome=ready rc=0 reason=ready to merge'
+} >"$QFF_LOG_DIR/factory.log"
+printf '%s' '{{' >"$QFF_LOG_DIR/runs/2026-11-20-martinciu__ccpulse-1.json"
+printf '%s' '{"total_cost_usd":"3","session_id":7,"modelUsage":"x"}' >"$QFF_LOG_DIR/runs/2026-11-20-martinciu__ccpulse-2.json"
+printf '%s' '{"total_cost_usd":1.25} {"total_cost_usd":9}' >"$QFF_LOG_DIR/runs/2026-11-20-martinciu__ccpulse-3.json"
+printf '%s' '{"total_cost_usd":0.5,"modelUsage":{"a":{"outputTokens":3},"b":{"inputTokens":"x"}}}' >"$QFF_LOG_DIR/runs/2026-11-20-martinciu__ccpulse-4.json"
+printf '%s' '{"total_cost_usd":0.75,"session_id":"s5","modelUsage":{"a":{"inputTokens":2,"outputTokens":3}}}' >"$QFF_LOG_DIR/runs/2026-11-20-martinciu__ccpulse-5.json"
+qff_record_write martinciu/ccpulse 5 outcome=running pr=7
+printf '%s' 'garbage' >"$QFF_STATE_DIR/runs/martinciu__ccpulse__2.json"   # an unreadable record: no pr, no failure
+before=$(rsnap); run_cli report --since 2026-11-01 --json; after=$(rsnap)
+assert_eq "$rc" "0" "report: lookalike lines, odd run JSONs and an unreadable record -> exit 0"
+assert_eq "$(rj '[.runs[] | [.issue, .state, .outcome, .pr, .cost_usd]]')" \
+  '[[1,"done","needs-you",null,null],[2,"done","merged",null,null],[3,"done","needs-you",null,null],[4,"unfinished",null,null,0.5],[5,"unfinished",null,7,0.75]]' \
+  "report: the first outcome= is the pass's; a merged reason must be exactly 'merged PR #N'; a '—' line, 'pass: paused' and a start with trailing text are not pass lines or starts; odd run JSONs give null cost"
+assert_eq "$(jq -r '.runs[0].reason' <<<"$out")" 'stopped — x outcome=merged rc=0 reason=merged PR #5' "report: a reason that contains ' outcome=' is kept whole"
+assert_eq "$(jq -r '.runs[2].reason' <<<"$out")" "$HTITLE" "report: a reason with a tab, quotes, a backslash and an emoji round-trips"
+assert_eq "$(rj '.runs[3] | [.cost_usd, .tokens]')" '[0.5,null]' "report: token counts that aren't numbers -> tokens null, the cost is still read"
+assert_eq "$(rj '.runs[4] | [.tokens, .session_id]')" '[{"a":{"in":2,"out":3}},"s5"]' "report: a clean run JSON gives tokens and session"
+assert_eq "$after" "$before" "report: odd input leaves logs and state byte-identical"
+# The library alone is silent too (the unreadable record would otherwise log a line).
+before=$(rsnap); direct=$(TZ=UTC qff_report_json 2026-11-01); drc=$?; after=$(rsnap)
+assert_eq "$drc:$(jq -c '.totals.runs' <<<"$direct")" "0:5" "report lib: qff_report_json prints the same object"
+assert_eq "$after" "$before" "report lib: ... and, without QFF_NO_LOG, still writes no log line"
+out=$(qff_report_json 'not a date' 2>/dev/null); rc=$?
+assert_eq "$rc:$out" "1:" "report lib: a malformed since -> rc 1, nothing on stdout"
+# Text mode: control characters of a reason never reach the terminal.
+{
+  printf '%s\n' '2026-11-20 15:00:00 start martinciu/ccpulse#6'
+} >"$QFF_LOG_DIR/runs.log"
+printf '2026-11-20 15:10:00 pass: martinciu/ccpulse#6 outcome=needs-you rc=0 reason=evil \e[31mred\e[0m\ttab\n' >"$QFF_LOG_DIR/factory.log"
+run_cli report --since 2026-11-01
+assert_eq "$rc" "0" "report text: a reason with terminal escapes -> exit 0"
+assert_not_contains "$out" $'\e' "report text: control characters of a reason never reach the terminal"
+assert_contains "$out" "evil" "report text: ... but the text is still there"
+
+# Fresh machine: no state dir, no logs.
+rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
+run_cli report --json
+assert_eq "$rc" "0" "report: fresh machine (no state, no logs) -> exit 0"
+assert_eq "$(rj '.runs')" "[]" "report: fresh machine -> no rows"
+assert_eq "$(rj '.totals')" '{"runs":0,"by_outcome":{"merged":0,"ready":0,"needs-you":0,"unfinished":0,"running":0},"cost_usd":0,"wall_minutes":0}' "report: fresh machine -> all-zero totals"
+assert_true "report: ... and it creates neither the state nor the log dir" test ! -e "$QFF_STATE_DIR" -a ! -e "$QFF_LOG_DIR"
+run_cli report
+assert_eq "$rc" "0" "report text: fresh machine -> exit 0"
+assert_true "report text: ... and still creates no dir" test ! -e "$QFF_STATE_DIR" -a ! -e "$QFF_LOG_DIR"
+
+# Fail closed: a log that exists but can't be read is exit 1, one stderr line, no JSON.
+mkdir -p "$QFF_LOG_DIR"
+printf '2026-11-20 10:00:00 start martinciu/ccpulse#1\n' >"$QFF_LOG_DIR/runs.log"
+printf '2026-11-20 10:10:00 pass: martinciu/ccpulse#1 outcome=merged rc=0 reason=merged PR #5\n' >"$QFF_LOG_DIR/factory.log"
+chmod 000 "$QFF_LOG_DIR/factory.log"
+run_cli report --since 2026-11-01 --json
+assert_eq "$rc:$out" "1:" "report: an unreadable factory.log -> exit 1, nothing on stdout"
+assert_eq "$(wc -l <"$SHIM/cli.err" | tr -d ' ')" "1" "report: ... one stderr line"
+assert_contains "$(cat "$SHIM/cli.err")" "factory.log" "report: ... naming factory.log"
+chmod 644 "$QFF_LOG_DIR/factory.log"
+chmod 000 "$QFF_LOG_DIR/runs.log"
+run_cli report --since 2026-11-01 --json
+assert_eq "$rc:$out" "1:" "report: an unreadable runs.log -> exit 1, nothing on stdout"
+assert_contains "$(cat "$SHIM/cli.err")" "runs.log" "report: ... naming runs.log"
+run_cli report --since 2026-11-01
+assert_eq "$rc:$out" "1:" "report text: an unreadable runs.log -> exit 1, nothing on stdout"
+chmod 644 "$QFF_LOG_DIR/runs.log"
+run_cli report --since 2026-11-01 --json
+assert_eq "$rc:$(rj '.totals.by_outcome.merged')" "0:1" "report: both logs readable again -> the run is paired"
+# A log with no start line, or no pass line, is no failure.
+printf 'nothing here\n' >"$QFF_LOG_DIR/runs.log"
+: >"$QFF_LOG_DIR/factory.log"
+run_cli report --since 2026-11-01 --json
+assert_eq "$rc:$(rj '.runs')" "0:[]" "report: logs without a start line -> exit 0, no rows"
+
+rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
+clear_fixtures
+
 # ─── sections end here — append new sections ABOVE this line ──
 
 # ─── Summary ────────────────────────────────

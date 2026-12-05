@@ -78,6 +78,14 @@
 #                                  forced on inside); rc 1 + one stderr line and
 #                                  nothing on stdout when a source can't be read
 #   qff_status_text                that JSON on stdin, as a readable summary
+#   qff_report_json <since>        the runs since YYYY-MM-DD, one row per `start`
+#                                  line of runs.log paired with its pass summary
+#                                  (state, wall time, pr, cost), as one JSON
+#                                  object {since, runs, totals}; read-only (like
+#                                  status, no gh / tmux / launchctl call); rc 1 +
+#                                  one stderr line and nothing on stdout when a
+#                                  log can't be read
+#   qff_report_text                that JSON on stdin, as a totals header + table
 #
 # Conventions:
 #   • Every QFF_* knob has its default HERE (`: "${QFF_X:=default}"`), so the
@@ -1499,6 +1507,201 @@ qff_status_text() {
     "",
     "Last pass: " + (if .last_pass == null then "none in the log"
                      else (.last_pass | "\(.at // "?" | clean)  \(issue)  \(.outcome | clean)  \(.reason | clean)") end)'
+}
+
+# A `start` line of runs.log, "<date> <time> start <repo>#<n>": groups 1 date,
+# 2 time, 3 repo, 4 issue.
+_QFF_START_LINE_RE='^([0-9-]+) ([0-9:]+) start ([^ #]+/[^ #]+)#([0-9]+)$'
+
+# What the headless run of <repo>#<n> started on <day> printed, from
+# $QFF_LOG_DIR/runs/<day>-<owner>__<repo>-<n>.json: {cost_usd, tokens,
+# session_id}, each null on its own when that field is missing or not what it
+# should be (tokens: per model, in = input + cache read + cache creation tokens,
+# out = output tokens). The whole answer is `null` when the file is missing,
+# unreadable, empty (a live run's file is 0 bytes) or not exactly one JSON
+# object, and when <repo> isn't a plain slug (it is part of a file name).
+_qff_report_run_json() {
+  local day="${1-}" repo="${2-}" n="${3-}" f out
+  if ! _qff_repo_ok "$repo"; then echo null; return 0; fi
+  f="$QFF_LOG_DIR/runs/$day-${repo%%/*}__${repo#*/}-$n.json"
+  out=$(jq -c -s '
+    if length == 1 and (.[0] | type) == "object" then .[0] | {
+      cost_usd: (.total_cost_usd | if type == "number" then . else null end),
+      tokens: (try (.modelUsage | if type == "object"
+                      then with_entries(.value |= {in: ((.inputTokens // 0) + (.cacheReadInputTokens // 0)
+                                                         + (.cacheCreationInputTokens // 0)),
+                                                   out: (.outputTokens // 0)})
+                      else null end) catch null),
+      session_id: (.session_id | if type == "string" then . else null end)}
+    else null end' "$f" 2>/dev/null </dev/null) || out=""
+  echo "${out:-null}"
+}
+
+# The runs of the last days, as one JSON object (<since> is YYYY-MM-DD):
+#   {since, runs[], totals{runs, by_outcome{merged, ready, needs-you, unfinished,
+#    running}, cost_usd, wall_minutes}}
+# One row per `start` line of runs.log dated on or after <since>, in file order:
+#   {repo, issue, started, ended, outcome, reason, state, wall_minutes, pr,
+#    cost_usd, tokens, session_id}
+# - ended / outcome / reason: the first pass summary of factory.log (see
+#   _QFF_PASS_LINE_RE) for that repo and issue stamped at or after the start and
+#   before the next start of the same issue, else null (a run that died, then
+#   rerun, never takes the rerun's summary).
+# - state: done (a summary was paired), running (the issue's latest start, a
+#   live pass lock and a run record saying `running`) or unfinished.
+# - wall_minutes: ended - started, rounded; never the run JSON's duration_ms.
+# - pr: N for outcome merged with the reason exactly "merged PR #N"; else, on
+#   the issue's latest start only, the run record's pr when it is a number;
+#   else null. Never read out of model text.
+# - cost_usd, tokens, session_id: _qff_report_run_json, on the issue's last
+#   start of that date only (a same-day rerun overwrites the file).
+# Stamps are ISO 8601 local with offset. Read-only: nothing is logged or
+# written, `gh`, tmux and launchctl are never called. rc 1, one line on stderr
+# and nothing on stdout, when runs.log or factory.log exists but can't be read
+# (a missing log is no rows), or <since> isn't a date shape.
+qff_report_json() {
+  local QFF_NO_LOG=1   # dynamic scope: the record reads stay silent too
+  local since="${1-}" f rc line stamp day repo n epoch iso outcome reason key rkey rec_o rec_p run entry live=false
+  local seen_window=0 starts_raw passes_raw
+  local -a entries=()
+  local -A recs_outcome=() recs_pr=() runs_of=()
+  if [[ ! $since =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+    echo "quickfix-factory: not a YYYY-MM-DD date to report from" >&2; return 1
+  fi
+
+  # Both logs are read before anything is computed or printed.
+  f="$QFF_LOG_DIR/runs.log" starts_raw=""
+  if [[ -e $f ]]; then
+    rc=0
+    starts_raw=$(grep -a -E -- "$_QFF_START_LINE_RE" "$f" 2>/dev/null </dev/null) || rc=$?
+    if ((rc > 1)); then echo "quickfix-factory: runs.log unreadable" >&2; return 1; fi
+  fi
+  f="$QFF_LOG_DIR/factory.log" passes_raw=""
+  if [[ -e $f ]]; then
+    rc=0
+    passes_raw=$(grep -a -E -- "$_QFF_PASS_LINE_RE" "$f" 2>/dev/null </dev/null) || rc=$?
+    if ((rc > 1)); then echo "quickfix-factory: factory.log unreadable" >&2; return 1; fi
+  fi
+  if qff_lock_live; then live=true; fi
+
+  # Starts, from the first one in the window on: a row's pairing bound is the
+  # next start of its issue LATER IN THE FILE, so nothing before the window's
+  # first row matters. Later lines stay even when dated before <since>.
+  while IFS= read -r line; do
+    if [[ ! $line =~ $_QFF_START_LINE_RE ]]; then continue; fi
+    day=${BASH_REMATCH[1]} stamp="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}" repo=${BASH_REMATCH[3]} n=${BASH_REMATCH[4]}
+    if ((!seen_window)); then
+      if [[ $day < $since ]]; then continue; fi
+      seen_window=1
+    fi
+    if ! epoch=$(_qff_stamp_epoch "$stamp"); then continue; fi
+    iso="" rec_o="" rec_p="" run=null
+    if [[ ! $day < $since ]]; then
+      iso=$(_qff_iso "$epoch") || iso=""
+      if _qff_repo_ok "$repo"; then   # the run record per issue, the run JSON per issue and day: read once
+        key="$repo#$n" rkey="$day $repo#$n"
+        if [[ -z ${recs_outcome[$key]+x} ]]; then
+          recs_outcome[$key]=$(qff_record_get "$repo" "$n" outcome) || recs_outcome[$key]=""
+          recs_pr[$key]=$(qff_record_get "$repo" "$n" pr) || recs_pr[$key]=""
+          if [[ ! ${recs_pr[$key]} =~ ^[0-9]+$ ]]; then recs_pr[$key]=""; fi
+        fi
+        if [[ -z ${runs_of[$rkey]+x} ]]; then runs_of[$rkey]=$(_qff_report_run_json "$day" "$repo" "$n"); fi
+        rec_o=${recs_outcome[$key]} rec_p=${recs_pr[$key]} run=${runs_of[$rkey]}
+      fi
+    fi
+    entry=$(jq -nc --arg date "$day" --arg repo "$repo" --arg n "$n" --argjson epoch "$epoch" --arg iso "$iso" \
+      --arg rec_outcome "$rec_o" --arg rec_pr "$rec_p" --argjson run "$run" \
+      '{kind: "start", date: $date, repo: $repo, issue: ($n | tonumber), epoch: $epoch,
+        iso: (if $iso == "" then null else $iso end), rec_outcome: $rec_outcome, rec_pr: $rec_pr, run: $run}') \
+      || { echo "quickfix-factory: report unavailable" >&2; return 1; }
+    entries+=("$entry")
+  done <<<"$starts_raw"
+
+  # Pass summaries: one dated before <since> can't pair with a start on or after it.
+  while IFS= read -r line; do
+    if [[ ! $line =~ $_QFF_PASS_LINE_RE ]]; then continue; fi
+    stamp=${BASH_REMATCH[1]} repo=${BASH_REMATCH[2]} n=${BASH_REMATCH[3]} outcome=${BASH_REMATCH[4]} reason=${BASH_REMATCH[5]}
+    day=${stamp%% *}
+    if [[ $day < $since ]]; then continue; fi
+    if ! epoch=$(_qff_stamp_epoch "$stamp"); then continue; fi
+    iso=$(_qff_iso "$epoch") || iso=""
+    entry=$(jq -nc --arg repo "$repo" --arg n "$n" --argjson epoch "$epoch" --arg iso "$iso" \
+      --arg outcome "$outcome" --arg reason "$reason" \
+      '{kind: "pass", repo: $repo, issue: ($n | tonumber), epoch: $epoch,
+        iso: (if $iso == "" then null else $iso end), outcome: $outcome, reason: $reason}') \
+      || { echo "quickfix-factory: report unavailable" >&2; return 1; }
+    entries+=("$entry")
+  done <<<"$passes_raw"
+
+  # Stdin, not arguments: the entries can outgrow the argument limit.
+  printf '%s\n' ${entries[@]+"${entries[@]}"} | jq -sc --arg since "$since" --argjson live "$live" '
+    map(select(.kind == "start")) as $S
+    | map(select(.kind == "pass")) as $P
+    | [ range(0; $S | length) as $i
+        | $S[$i] as $s
+        | select($s.date >= $since)
+        | [ $S[$i + 1:][] | select(.repo == $s.repo and .issue == $s.issue) ] as $later
+        | ( first($P[] | select(.repo == $s.repo and .issue == $s.issue and .epoch >= $s.epoch
+                                and (($later | length) == 0 or .epoch < $later[0].epoch))) // null ) as $p
+        | (($later | length) == 0) as $latest
+        | ([ $later[] | select(.date == $s.date) ] | length == 0) as $lastday
+        | ($p != null) as $done
+        | { repo: $s.repo, issue: $s.issue, started: $s.iso,
+            ended: $p.iso, outcome: $p.outcome, reason: $p.reason,
+            state: (if $done then "done"
+                    elif $latest and $live and $s.rec_outcome == "running" then "running"
+                    else "unfinished" end),
+            wall_minutes: (if $done then ((($p.epoch - $s.epoch) / 60) | round) else null end),
+            pr: (if $done and $p.outcome == "merged" and ($p.reason | test("\\Amerged PR #[0-9]+\\z"))
+                 then ($p.reason | ltrimstr("merged PR #") | tonumber)
+                 elif $latest and $s.rec_pr != "" then ($s.rec_pr | tonumber)
+                 else null end),
+            cost_usd: (if $lastday then $s.run.cost_usd else null end),
+            tokens: (if $lastday then $s.run.tokens else null end),
+            session_id: (if $lastday then $s.run.session_id else null end) } ]
+    | . as $rows
+    | { since: $since, runs: $rows,
+        totals: { runs: ($rows | length),
+                  # the five keys only: a summary with any other outcome counts in `runs` alone
+                  by_outcome: (reduce ($rows[] | if .state == "done" then .outcome else .state end) as $k
+                                 ({merged: 0, ready: 0, "needs-you": 0, unfinished: 0, running: 0};
+                                  if has($k) then .[$k] += 1 else . end)),
+                  cost_usd: ([$rows[].cost_usd | numbers] | add // 0),
+                  wall_minutes: ([$rows[].wall_minutes | numbers] | add // 0) } }' \
+    || { echo "quickfix-factory: report unavailable" >&2; return 1; }
+}
+
+# qff_report_json's object on stdin, as a totals header and a table. Reasons
+# are model text: control characters become spaces, so nothing in them can
+# drive the terminal.
+qff_report_text() {
+  jq -r '
+    def clean: tostring | gsub("[[:cntrl:]]"; " ");
+    def padr($n): if $n > length then . + (" " * ($n - length)) else . end;
+    def padl($n): if $n > length then (" " * ($n - length)) + . else . end;
+    def money: if . == null then "-"
+      else (. * 100 | round) as $c
+        | "$\($c / 100 | floor).\($c % 100 | tostring | if length < 2 then "0" + . else . end)" end;
+    .totals as $t
+    | (.runs | map([
+        (.started | if . == null then "?" else .[0:10] + " " + .[11:16] end),
+        "\(.repo | clean)#\(.issue)",
+        (if .state == "done" then (.outcome | clean) else .state end),
+        (if .wall_minutes == null then "-" else (.wall_minutes | tostring) end),
+        (if .pr == null then "-" else "#\(.pr)" end),
+        (.cost_usd | money),
+        ((.reason // "-") | clean)])) as $rows
+    | ([["STARTED", "ISSUE", "RESULT", "MIN", "PR", "COST"]] + ($rows | map(.[0:6]))
+       | transpose | map(map(length) | max)) as $w
+    | def line($r): [range(0; 6) as $i | $r[$i] | if $i == 3 then padl($w[$i]) else padr($w[$i]) end]
+                    | join("  ") + "  " + $r[6];
+    "quickfix-factory report, since \(.since)",
+    "",
+    "\($t.runs) runs: \($t.by_outcome | to_entries | map("\(.value) \(.key)") | join(", "))",
+    "\($t.wall_minutes) min of wall time, \($t.cost_usd | money) spent",
+    "",
+    (if ($rows | length) == 0 then "No runs in this window."
+     else line(["STARTED", "ISSUE", "RESULT", "MIN", "PR", "COST", "REASON"]), ($rows[] | line(.)) end)'
 }
 
 # ─── janitor ─────────────────────────────────────

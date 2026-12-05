@@ -194,6 +194,8 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   5/day, timeout 5400 s, owner, trusted commenters, state/log dirs). After a
   merge to `main`, the owner runs bootstrap, then `quickfix-factory install`
   (refuses off the Studio, or before bootstrap linked `~/.local/bin/quickfix-factory`).
+  Read-only `quickfix-factory status [--json]` (now: lock, queue, waiting) and
+  `report [--since D] [--json]` (runs, wall time, cost).
   **Out of sandbox scope.** Smoke: `scripts/test-quickfix-factory.sh`.
 - **`vim`/`vimdiff` alias to nvim; `vi` is `command vim`** (legacy minimal vim,
   `.vimrc` + `solarized8`). All guarded on `command -v nvim`. Don't add

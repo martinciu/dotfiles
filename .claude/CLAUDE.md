@@ -186,6 +186,13 @@ How to apply:
   "<keyword>"`. `bd search` queries a different (per-project, stealth)
   store and won't surface GitHub issues.
 
+## quickfix-factory questions
+
+When I ask what the factory is doing, what waits for me, or what it did /
+how long / how much: run `quickfix-factory status --json` or
+`quickfix-factory report [--since …] --json` and answer from that, in my
+language. Never start a pass, `install`, or touch its labels to answer.
+
 ## Web search tool routing
 
 Web search happens almost only in the `notes` vault (99.5% of Exa, Tavily,
