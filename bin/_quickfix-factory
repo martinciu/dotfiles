@@ -34,9 +34,16 @@
 #                                  rc 1 + reason (fails closed)
 #   qff_skip_reason <owner/repo> <n> <checkout> <issue_json>
 #                                  rc 0, silent: eligible; else rc 1 + reason
+#   qff_queue_walk [--all] [--issue <owner/repo>#<n>]
+#                                  one compact JSON object per candidate, oldest
+#                                  first: {repo, issue, checkout, eligible,
+#                                  reason, created, title}; stops after the
+#                                  first eligible one unless --all; rc 2: a
+#                                  source (search, issue view, sesh) failed
 #   qff_next_issue [--issue <owner/repo>#<n>]
 #                                  the oldest eligible issue (re-read live and
-#                                  filtered again), or nothing
+#                                  filtered again), or nothing: the eligible
+#                                  line of qff_queue_walk
 #   qff_record_write <owner/repo> <n> <key=value>…
 #   qff_record_get <owner/repo> <n> <key>
 #   qff_record_delete <owner/repo> <n>
@@ -469,11 +476,36 @@ qff_skip_reason() {
   return 0
 }
 
-# The oldest eligible issue, as one line "<owner/repo>\t<n>\t<checkout>"; rc 0
-# and nothing when none is eligible; rc 2 when the search / `issue view` /
-# `sesh list` itself failed (or the arguments are wrong). Each skipped issue is logged:
-# "skip: <owner/repo>#<n> — <reason>", including "no checkout" (no sesh entry
-# for its repo). Stops at the first eligible issue. The search leaves out
+# One line of the queue walk (see qff_queue_walk): <n> becomes a JSON number
+# (null when it isn't numeric), <eligible> is `true` / `false`. <entry> is the
+# candidate's compact JSON as the walk first saw it, before the live re-read
+# replaces it: created and title are read from there. Every text goes in
+# through jq --arg, so an issue title is data and never part of the filter.
+_qff_walk_line() {
+  local repo="${1-}" n="${2-}" checkout="${3-}" eligible="${4-}" reason="${5-}" entry="${6:-null}"
+  jq -nc --arg repo "$repo" --arg n "$n" --arg checkout "$checkout" \
+    --argjson eligible "$eligible" --arg reason "$reason" --argjson entry "$entry" '
+    (if ($entry | type) == "object" then $entry else {} end) as $e
+    | {repo: $repo, issue: ($n | tonumber? // null), checkout: $checkout,
+       eligible: $eligible, reason: $reason,
+       created: ($e.createdAt // "" | tostring), title: ($e.title // "" | tostring)}'
+}
+
+# Walk the queue: one compact JSON object per evaluated candidate, oldest
+# first, on stdout:
+#   {"repo": "<owner/repo>", "issue": <n>, "checkout": "<path>" or "",
+#    "eligible": <bool>, "reason": "<why not>" or "", "created": "<createdAt>",
+#    "title": "<title>" or ""}
+# The reason of a skipped candidate is also logged, "skip: <owner/repo>#<n> —
+# <reason>": "no checkout" (no sesh entry for its repo), "issue <STATE>" /
+# "issue unreadable", "not quick-fix", or what qff_skip_reason says. created
+# and title come from the search entry (the --issue view has a createdAt and
+# no title), read before the live re-read replaces it.
+#
+# Without --all the walk stops after the first eligible candidate, so that one
+# is its last line; with --all it walks every candidate. rc 0; rc 2 when the
+# search / `issue view` / `sesh list` itself failed or the arguments are wrong
+# (what was printed before an rc 2 means nothing). The search leaves out
 # archived repos (`--archived=false`): nothing there can be claimed.
 #
 # The search index lags, so each search candidate with a checkout is re-read
@@ -483,32 +515,35 @@ qff_skip_reason() {
 # none), a live answer without the quick-fix label is a skip "not quick-fix";
 # the re-read failing is rc 2.
 #
+#   --all                      walk every candidate, not just up to the first
+#                              eligible one
 #   --issue <owner/repo>#<n>   skip the search and its open-state / quick-fix
 #                              label filtering (the issue is read with
 #                              `gh issue view`, once), but still apply the skip
 #                              reasons above — for trying one named issue.
-qff_next_issue() {
-  local only="" raw sorted line repo n json checkout reason state
+qff_queue_walk() {
+  local only="" all=0 raw sorted line repo n json entry checkout reason state
   local re_issue='^([^/#[:space:]]+/[^/#[:space:]]+)#([0-9]+)$'
   local -a lines
   while (($#)); do
     case $1 in
+      --all) all=1; shift ;;
       --issue)
         if (($# < 2)); then
-          echo "qff_next_issue: --issue needs <owner/repo>#<n>" >&2; return 2
+          echo "qff_queue_walk: --issue needs <owner/repo>#<n>" >&2; return 2
         fi
         only=$2; shift 2 ;;
       *)
-        echo "qff_next_issue: unknown argument: $1" >&2; return 2 ;;
+        echo "qff_queue_walk: unknown argument: $1" >&2; return 2 ;;
     esac
   done
 
   if [[ -n $only ]]; then
     if [[ ! $only =~ $re_issue ]]; then
-      echo "qff_next_issue: --issue wants <owner/repo>#<n>, got: $only" >&2; return 2
+      echo "qff_queue_walk: --issue wants <owner/repo>#<n>, got: $only" >&2; return 2
     fi
     repo=${BASH_REMATCH[1]} n=${BASH_REMATCH[2]}
-    raw=$(gh issue view "$n" -R "$repo" --json number,author,labels,createdAt) \
+    raw=$(gh issue view "$n" -R "$repo" --json number,author,labels,createdAt </dev/null) \
       || { qff_log "issue view failed: $repo#$n"; return 2; }
     json=$(printf '%s' "$raw" | jq -c .) \
       || { qff_log "issue view unreadable: $repo#$n"; return 2; }
@@ -518,7 +553,7 @@ qff_next_issue() {
     # edits are read-only there), and as the oldest it would be picked first on
     # every pass, so no other issue would ever be processed.
     raw=$(gh search issues --owner "$QFF_OWNER" --label quick-fix --state open \
-      --archived=false --json repository,number,author,labels,createdAt --limit 100) \
+      --archived=false --json repository,number,author,labels,createdAt,title --limit 100) \
       || { qff_log "search failed"; return 2; }
     if ! printf '%s' "$raw" | jq -e 'type == "array"' >/dev/null 2>&1; then
       qff_log "search output unreadable"; return 2
@@ -536,11 +571,13 @@ qff_next_issue() {
   for line in "${lines[@]}"; do
     if [[ -z $line ]]; then continue; fi
     IFS=$'\t' read -r repo n json <<<"$line"
+    entry=$json
     if checkout=$(qff_checkout_for "$repo"); then
       :
     else
       if (($? >= 2)); then qff_log "sesh list failed"; return 2; fi
       qff_log "skip: $repo#$n — no checkout"
+      _qff_walk_line "$repo" "$n" "" false "no checkout" "$entry" || return 2
       continue
     fi
     if [[ -z $only ]]; then
@@ -551,19 +588,38 @@ qff_next_issue() {
       if [[ $state != OPEN ]]; then
         state=${state//[$'\n\r']/ }
         qff_log "skip: $repo#$n — issue ${state:-unreadable}"
+        _qff_walk_line "$repo" "$n" "$checkout" false "issue ${state:-unreadable}" "$entry" || return 2
         continue
       fi
       if ! printf '%s' "$json" | jq -e '[.labels[]?.name] | index("quick-fix")' >/dev/null 2>&1; then
         qff_log "skip: $repo#$n — not quick-fix"
+        _qff_walk_line "$repo" "$n" "$checkout" false "not quick-fix" "$entry" || return 2
         continue
       fi
     fi
     if reason=$(qff_skip_reason "$repo" "$n" "$checkout" "$json"); then
-      printf '%s\t%s\t%s\n' "$repo" "$n" "$checkout"
+      _qff_walk_line "$repo" "$n" "$checkout" true "" "$entry" || return 2
+      if ((all)); then continue; fi
       return 0
     fi
     qff_log "skip: $repo#$n — ${reason:-not eligible}"
+    _qff_walk_line "$repo" "$n" "$checkout" false "${reason:-not eligible}" "$entry" || return 2
   done
+  return 0
+}
+
+# The oldest eligible issue, as one line "<owner/repo>\t<n>\t<checkout>"; rc 0
+# and nothing when none is eligible; rc 2 when the search / `issue view` /
+# `sesh list` itself failed (or the arguments are wrong). It is the eligible
+# line of qff_queue_walk, which logs each skipped issue and takes the same
+# --issue argument.
+qff_next_issue() {
+  local out line
+  out=$(qff_queue_walk "$@") || return $?
+  line=$(printf '%s\n' "$out" | jq -r \
+    'first(select(.eligible == true) | [.repo, (.issue | tostring), .checkout] | join("\t")) // empty' \
+    2>/dev/null) || { qff_log "queue walk output unreadable"; return 2; }
+  if [[ -n $line ]]; then printf '%s\n' "$line"; fi
   return 0
 }
 

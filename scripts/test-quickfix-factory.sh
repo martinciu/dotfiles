@@ -1208,7 +1208,7 @@ assert_eq "$out" "martinciu/strava-timeline${TAB}11${TAB}$CO_STR" \
 assert_contains "$(cat "$QFF_LOG_DIR/factory.log")" "skip: martinciu/fitcat#12 $EM author someone" \
   "next: logs 'skip: <repo>#<n> — <reason>' for the skipped issue"
 assert_contains "$(cat "$SHIM/gh.log")" \
-  "search issues --owner martinciu --label quick-fix --state open --archived=false --json repository,number,author,labels,createdAt --limit 100" \
+  "search issues --owner martinciu --label quick-fix --state open --archived=false --json repository,number,author,labels,createdAt,title --limit 100" \
   "next: searches the owner's open quick-fix issues, archived repos excluded"
 assert_not_contains "$(cat "$SHIM/gh.log")" "issues/10/comments" "next: stops at the first eligible issue"
 
@@ -3632,6 +3632,102 @@ echo "$LP" >"$QFF_STATE_DIR/lock/pid"; kill "$LP"; wait "$LP" 2>/dev/null
 qff_lock_live; assert_eq "$?" "1" "lock-live: dead pid -> rc 1"
 rm -rf "$QFF_STATE_DIR/lock"
 qff_lock_live; assert_eq "$?" "1" "lock-live: no lock dir -> rc 1"
+
+# ─── section: qff_queue_walk ────────────────
+echo
+echo "qff_queue_walk"
+
+# new_world replaced $SHIM: the sesh mapping of the checkouts built by the
+# qff_next_issue section is set again.
+new_world
+set_sesh ccpulse "$CO_CCP" strava "$CO_STR" fitcat "$CO_FIT"
+titled() { jq -c --arg t "$2" '.title = $t' <<<"$1"; }   # titled <issue_obj> <title>
+WALK_TITLE_STR="tab${TAB}and \\ back"
+set_search \
+  "$(titled "$(issue_obj martinciu/ccpulse 10 martinciu 2026-11-01T00:00:00Z quick-fix factory:needs-you)" "🏭 emoji")" \
+  "$(titled "$(issue_obj martinciu/strava-timeline 11 martinciu 2026-10-01T00:00:00Z quick-fix)" "$WALK_TITLE_STR")" \
+  "$(titled "$(issue_obj martinciu/fitcat 12 someone 2026-09-01T00:00:00Z quick-fix)" 'old "one"')"
+
+reset_logs
+out=$(qff_queue_walk --all); rc=$?
+assert_eq "$rc" "0" "walk --all: rc 0"
+assert_eq "$(jq -sc '[.[] | [.repo, .issue, .eligible, .reason]]' <<<"$out")" \
+  '[["martinciu/fitcat",12,false,"author someone"],["martinciu/strava-timeline",11,true,""],["martinciu/ccpulse",10,false,"label factory:needs-you"]]' \
+  "walk --all: every candidate, oldest first, eligible flag + reason"
+assert_eq "$(jq -sr '.[1].title' <<<"$out")" "$WALK_TITLE_STR" "walk: a title with a tab and a backslash round-trips"
+assert_eq "$(jq -sr '.[2].title' <<<"$out")" "🏭 emoji" "walk: an emoji title round-trips"
+assert_eq "$(jq -sr '.[0].title' <<<"$out")" 'old "one"' "walk: a title with quotes round-trips"
+assert_eq "$(jq -sr '.[0].created' <<<"$out")" "2026-09-01T00:00:00Z" "walk: created is the search's createdAt"
+assert_eq "$(jq -sr '.[1].checkout' <<<"$out")" "$CO_STR" "walk: eligible candidate carries its checkout"
+assert_eq "$(jq -sc '[.[] | .issue | type] | unique' <<<"$out")" '["number"]' "walk: issue is a JSON number"
+assert_eq "$(wc -l <<<"$out" | tr -d ' ')" "3" "walk: one line per candidate (a tab in a title never splits one)"
+assert_contains "$(flog)" "skip: martinciu/fitcat#12 $EM author someone" "walk: the pass log still has the skip line (author)"
+assert_contains "$(flog)" "skip: martinciu/ccpulse#10 $EM label factory:needs-you" "walk: the pass log still has the skip line (label)"
+assert_not_contains "$(flog)" "strava-timeline" "walk: an eligible candidate logs nothing"
+
+out=$(qff_queue_walk); rc=$?
+assert_eq "$(jq -sc '[.[].issue]' <<<"$out")" "[12,11]" "walk: without --all stops at the first eligible"
+assert_eq "$(jq -sr '.[-1].eligible' <<<"$out")" "true" "walk: ... which is its last line"
+
+touch "$SHIM/search.fail"; out=$(qff_queue_walk --all 2>/dev/null); rc=$?
+assert_eq "$rc" "2" "walk: search failure -> rc 2"; rm -f "$SHIM/search.fail"
+touch "$SHIM/sesh.fail"; out=$(qff_queue_walk --all); rc=$?
+assert_eq "$rc" "2" "walk: sesh failure -> rc 2"; rm -f "$SHIM/sesh.fail"
+touch "$SHIM/issue-live.fail"; out=$(qff_queue_walk --all 2>/dev/null); rc=$?
+assert_eq "$rc" "2" "walk: live re-read failure -> rc 2"; rm -f "$SHIM/issue-live.fail"
+out=$(qff_queue_walk --bogus 2>&1); rc=$?
+assert_eq "$rc" "2" "walk: unknown argument -> rc 2"
+assert_contains "$out" "unknown argument: --bogus" "walk: ... and says which"
+out=$(qff_queue_walk --issue nonsense 2>&1); rc=$?
+assert_eq "$rc" "2" "walk: malformed --issue -> rc 2"
+
+reset_logs; QFF_NO_LOG=1 qff_queue_walk --all >/dev/null
+assert_true "walk: QFF_NO_LOG=1 -> no skip lines written" test ! -e "$QFF_LOG_DIR/factory.log"
+
+# A repo with no sesh entry is listed too: no checkout, not eligible.
+set_search \
+  "$(titled "$(issue_obj martinciu/ghost 5 martinciu 2026-08-01T00:00:00Z quick-fix)" "no home")"
+reset_logs
+out=$(qff_queue_walk --all); rc=$?
+assert_eq "$rc:$(jq -sc '[.[] | [.repo, .issue, .checkout, .eligible, .reason, .title]]' <<<"$out")" \
+  '0:[["martinciu/ghost",5,"",false,"no checkout","no home"]]' \
+  "walk: no sesh entry -> listed with checkout \"\", not eligible, reason 'no checkout'"
+assert_contains "$(flog)" "skip: martinciu/ghost#5 $EM no checkout" "walk: ... and logged as before"
+
+# The live re-read decides: closed since the search / label removed since.
+set_search "$(issue_obj martinciu/ccpulse 10 martinciu 2026-11-01T00:00:00Z quick-fix)"
+reset_logs
+jq -c '.[0] | .state = "CLOSED"' "$SHIM/search.json" >"$SHIM/issue-live-10.json"
+out=$(qff_queue_walk --all)
+assert_eq "$(jq -sc '[.[] | [.eligible, .reason]]' <<<"$out")" '[[false,"issue CLOSED"]]' "walk: closed since the search -> reason 'issue CLOSED'"
+assert_contains "$(flog)" "skip: martinciu/ccpulse#10 $EM issue CLOSED" "walk: ... and logged"
+jq -c '.[0] | .state = "OPEN" | .labels = [{"name":"enhancement"}]' "$SHIM/search.json" >"$SHIM/issue-live-10.json"
+out=$(qff_queue_walk --all)
+assert_eq "$(jq -sc '[.[] | [.eligible, .reason]]' <<<"$out")" '[[false,"not quick-fix"]]' "walk: quick-fix label removed since the search -> reason 'not quick-fix'"
+printf '%s' 'garbage' >"$SHIM/issue-live-10.json"
+out=$(qff_queue_walk --all)
+assert_eq "$(jq -sc '[.[] | [.eligible, .reason]]' <<<"$out")" '[[false,"issue unreadable"]]' "walk: unreadable live answer -> reason 'issue unreadable'"
+rm -f "$SHIM/issue-live-10.json"
+
+# --issue: no search, no title; created comes from the issue view.
+issue_obj martinciu/ccpulse 547 martinciu 2026-11-02T00:00:00Z >"$SHIM/issue-view.json"
+set_comments 547 martinciu
+out=$(qff_queue_walk --issue martinciu/ccpulse#547); rc=$?
+assert_eq "$rc:$out" "0:{\"repo\":\"martinciu/ccpulse\",\"issue\":547,\"checkout\":\"$CO_CCP\",\"eligible\":true,\"reason\":\"\",\"created\":\"2026-11-02T00:00:00Z\",\"title\":\"\"}" \
+  "walk --issue: the one line, created from the issue view, no title"
+: >"$SHIM/issue-view.json"
+reset_logs
+out=$(qff_queue_walk --issue martinciu/ccpulse#547); rc=$?
+assert_eq "$rc:$(jq -sc '[.[] | [.eligible, .reason, .created]]' <<<"$out")" '0:[[false,"issue unreadable",""]]' \
+  "walk --issue: an empty issue view -> skipped 'issue unreadable', not a failure"
+assert_contains "$(flog)" "skip: martinciu/ccpulse#547 $EM issue unreadable" "walk --issue: ... and logged"
+
+# qff_next_issue is the eligible line of the walk.
+set_search \
+  "$(titled "$(issue_obj martinciu/strava-timeline 11 martinciu 2026-10-01T00:00:00Z quick-fix)" "$WALK_TITLE_STR")" \
+  "$(issue_obj martinciu/fitcat 12 someone 2026-09-01T00:00:00Z quick-fix)"
+out=$(qff_next_issue); rc=$?
+assert_eq "$rc:$out" "0:martinciu/strava-timeline${TAB}11${TAB}$CO_STR" "next on the walk: still '<repo>TAB<n>TAB<checkout>'"
 
 # ─── sections end here — append new sections ABOVE this line ──
 
