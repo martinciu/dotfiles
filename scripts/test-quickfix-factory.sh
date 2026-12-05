@@ -3201,14 +3201,19 @@ run_cli
 assert_eq "$rc" "0" "pass: empty queue -> exit 0"
 assert_not_contains "$(logf calls.log)" "ccpulse" "pass: empty queue -> ccpulse is never asked"
 
+# A bad QFF_QUOTA_* knob stops only the claim. It is not a brake before the
+# lock: that would silently stop orphan recovery and the janitor too.
 cli_reset
 CLI_ENV=(QFF_QUOTA_HEADROOM=abc)
 run_cli
 assert_eq "$rc" "1" "pass: a bad QFF_QUOTA_HEADROOM -> exit 1"
-assert_contains "$(flog)" "pass: bad QFF_QUOTA_HEADROOM (abc)" "pass: ... logged"
-assert_eq "$(logf gh.log)" "" "pass: ... before any gh call"
-assert_eq "$(logf ccpulse.log)" "" "pass: ... and before ccpulse"
-assert_true "pass: ... no lock left behind" test ! -e "$QFF_STATE_DIR/lock"
+assert_contains "$(flog)" "pass: quota unavailable (bad QFF_QUOTA_HEADROOM (abc)) $EM skipping martinciu/ccpulse#547" \
+  "pass: ... logged as quota unavailable, with the picked issue"
+assert_contains "$(logf gh.log)" "search issues --owner martinciu --label factory:working" \
+  "pass: ... orphan recovery still ran"
+assert_not_contains "$(logf gh.log)" "issue edit" "pass: ... no claim"
+assert_eq "$(logf ccpulse.log)" "" "pass: ... ccpulse is not called on a bad knob"
+assert_true "pass: ... the lock is released" test ! -e "$QFF_STATE_DIR/lock"
 
 # ── queue ──
 cli_reset

@@ -4,18 +4,19 @@
 #
 #   quickfix-factory [--no-merge] [--issue <owner/repo>#<n>]
 #       One pass (launchd starts one every 10 min), on the Studio only:
-#         1. brakes: the pause file, the daily cap (a bad QFF_DAILY_CAP,
-#            QFF_TIMEOUT or QFF_QUOTA_* knob: exit 1), the pass lock; then
-#            every tool the pass needs must be on PATH (ccpulse is not one);
+#         1. brakes: the pause file, the daily cap (a bad QFF_DAILY_CAP or
+#            QFF_TIMEOUT: exit 1), the pass lock; then every tool the pass
+#            needs must be on PATH (ccpulse is not one);
 #         2. orphan recovery, then the janitor (the pass ends here, exit 1,
 #            when the orphan search failed);
 #         3. the oldest eligible issue (or the one --issue names: the search
 #            is skipped, the skip reasons are not);
 #         4. the quota check, once there is an issue to claim: ccpulse's 7-day
 #            figure past the reserve line, older than QFF_QUOTA_MAX_AGE or from
-#            before the weekly reset → skip, exit 0; ccpulse unusable → skip,
-#            exit 1; nothing is claimed either way (one "pass: <reason> —
-#            skipping <repo>#<n>" line);
+#            before the weekly reset → skip, exit 0; ccpulse unusable or a bad
+#            QFF_QUOTA_* knob → skip, exit 1 (not a brake: orphan recovery and
+#            the janitor have run); nothing is claimed either way (one
+#            "pass: <reason> — skipping <repo>#<n>" line);
 #         5. claim it (factory:working) and open its run record (when that
 #            can't be written: factory:needs-you, no run, exit 1), then bead +
 #            branch (issue_prepare), the primary checkout fast-forwarded (a new
@@ -477,7 +478,6 @@ if [[ ! $QFF_DAILY_CAP =~ ^(0|[1-9][0-9]*)$ || ! $QFF_TIMEOUT =~ ^[1-9][0-9]*$ ]
   qff_log "pass: bad QFF_DAILY_CAP ($QFF_DAILY_CAP) or QFF_TIMEOUT ($QFF_TIMEOUT)"
   exit 1
 fi
-if ! out=$(qff_quota_knobs_reason); then qff_log "pass: $out"; exit 1; fi
 rc=0
 cap_reached || rc=$?
 case $rc in
