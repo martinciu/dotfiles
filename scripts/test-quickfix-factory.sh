@@ -3044,7 +3044,8 @@ cli_reset
 touch "$SHIM/working.fail"
 qff_record_write martinciu/ccpulse 500 checkout="$CCO" project=ccpulse branch=500-fix outcome=ready
 run_cli
-assert_eq "$rc" "0" "pass: the orphan search failing -> exit 0"
+assert_eq "$rc" "1" "pass: the orphan search failing -> exit 1 (factory failure: gh outage / expired auth)"
+assert_contains "$(flog)" "pass: orphan search failed" "pass: orphan search failing -> logged"
 assert_contains "$(logf gh.log)" "pr list -R martinciu/ccpulse --head 500-fix --state merged" \
   "pass: orphan search failing -> the janitor still runs"
 assert_not_contains "$(logf gh.log)" "--label quick-fix" "pass: orphan search failing -> no new issue this pass"
@@ -3119,6 +3120,27 @@ assert_true "pass: claim failing -> no runs.log start line" test ! -s "$QFF_LOG_
 rec outcome >/dev/null 2>&1; assert_eq "$?" "1" "pass: claim failing -> no run record"
 assert_eq "$(logf claude.log)" "" "pass: claim failing -> no run"
 assert_not_contains "$(logf gh.log)" "--remove-label" "pass: claim failing -> no label removal"
+
+# The claim-time run record can't be written (a file where the runs dir should
+# be): the headless run never starts, the issue goes to the owner as it is.
+cli_reset
+mkdir -p "$QFF_STATE_DIR"; : >"$QFF_STATE_DIR/runs"
+run_cli
+assert_eq "$rc" "1" "pass: the claim-time run record can't be written -> exit 1 (factory failure)"
+assert_eq "$(logf claude.log)" "" "pass: run record unavailable -> no claude run"
+assert_not_contains "$(logf wt.log)" "switch" "pass: run record unavailable -> no worktree"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --add-label factory:working" "pass: run record unavailable -> the issue was claimed"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --add-label factory:needs-you" "pass: run record unavailable -> factory:needs-you"
+assert_contains "$(comments)" "quickfix-factory: run record unavailable" "pass: run record unavailable -> one comment with that reason"
+assert_not_contains "$(comments)" "/pull/" "pass: run record unavailable -> the comment links no PR"
+assert_eq "$(logf s.log)" "" "pass: run record unavailable -> no tmux (no session to resume)"
+assert_order "pass: run record unavailable -> claim, then needs-you, then factory:working removed" \
+  "gh issue edit 547 -R martinciu/ccpulse --add-label factory:working" \
+  "gh issue edit 547 -R martinciu/ccpulse --add-label factory:needs-you" \
+  "gh issue edit 547 -R martinciu/ccpulse --remove-label factory:working"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=- reason=run record unavailable" \
+  "pass: run record unavailable -> summary line (no run: rc=-)"
+assert_true "pass: run record unavailable -> the lock is released" test ! -e "$QFF_STATE_DIR/lock"
 
 # ── merge-ready, not merged ──
 cli_reset
@@ -3428,6 +3450,30 @@ rm -f "$SHIM/launchctl.loaded"
 out=$(HOME="$IH" PATH="$SHIM:$ORIG_PATH" "$CLI" install 2>"$SHIM/cli.err"); rc=$?
 assert_eq "$rc" "1" "install: launchctl bootstrap failing -> exit 1"
 rm -f "$SHIM/launchctl-bootstrap.fail"
+
+# A pass holds the lock: booting the loaded agent out would orphan its
+# headless run, so install refuses before writing or calling anything.
+reset_logs
+rm -f "$IPL"
+touch "$SHIM/launchctl.loaded"
+rm -rf "$QFF_STATE_DIR"; mkdir -p "$QFF_STATE_DIR/lock"
+sleep 30 &
+LPID=$!
+echo "$LPID" >"$QFF_STATE_DIR/lock/pid"
+out=$(HOME="$IH" PATH="$SHIM:$ORIG_PATH" "$CLI" install 2>"$SHIM/cli.err"); rc=$?
+assert_eq "$rc" "1" "install: a pass holds the lock -> exit 1"
+assert_eq "$(logf launchctl.log)" "" "install: a pass holds the lock -> no launchctl call at all"
+assert_true "install: a pass holds the lock -> the plist is not (re)written" test ! -e "$IPL"
+assert_true "install: a pass holds the lock -> the agent stays loaded" test -e "$SHIM/launchctl.loaded"
+assert_contains "$(cat "$SHIM/cli.err")" "a pass is running — try again when it ends" "install: a pass holds the lock -> says why"
+assert_eq "$(cat "$QFF_STATE_DIR/lock/pid" 2>/dev/null)" "$LPID" "install: a pass holds the lock -> the pass's lock is left in place"
+kill "$LPID" 2>/dev/null; wait "$LPID" 2>/dev/null
+# The pass is gone but its lock dir stayed (it died): stale, so no obstacle.
+out=$(HOME="$IH" PATH="$SHIM:$ORIG_PATH" "$CLI" install 2>"$SHIM/cli.err"); rc=$?
+assert_eq "$rc" "0" "install: a stale lock (dead pid) -> exit 0"
+assert_true "install: a stale lock -> the plist is rendered" test -f "$IPL"
+assert_contains "$(logf launchctl.log)" "bootout gui/$(id -u)/com.martinciu.quickfix-factory" "install: a stale lock -> the loaded agent is booted out"
+rm -rf "$QFF_STATE_DIR"
 clear_fixtures
 
 # ─── sections end here — append new sections ABOVE this line ──

@@ -6,11 +6,13 @@
 #       One pass (launchd starts one every 10 min), on the Studio only:
 #         1. brakes: the pause file, the daily cap, the pass lock; then every
 #            tool the pass needs must be on PATH;
-#         2. orphan recovery, then the janitor;
+#         2. orphan recovery, then the janitor (the pass ends here, exit 1,
+#            when the orphan search failed);
 #         3. the oldest eligible issue (or the one --issue names: the search
 #            is skipped, the skip reasons are not);
-#         4. claim it (factory:working), then bead + branch (issue_prepare)
-#            and its worktree;
+#         4. claim it (factory:working) and open its run record (when that
+#            can't be written: factory:needs-you, no run, exit 1), then bead +
+#            branch (issue_prepare) and its worktree;
 #         5. claude -p "/mc:factory <n>" in the worktree, under an alarm;
 #         6. the issue's comments and edit history are checked again: input
 #            from anyone untrusted since the claim → factory:needs-you,
@@ -24,10 +26,13 @@
 #   quickfix-factory install
 #       Renders launchd/com.martinciu.quickfix-factory.plist into
 #       ~/Library/LaunchAgents and (re)loads it. Studio only, and only once
-#       bootstrap has linked ~/.local/bin/quickfix-factory (what it runs).
+#       bootstrap has linked ~/.local/bin/quickfix-factory (what it runs); not
+#       while a pass is running (booting out would orphan its headless run).
 #
 # Exit: 0 ok (paused, capped, locked, nothing to do, merged, handed to the
-# owner); 142 the run hit the alarm; 1 the factory itself failed; 2 usage.
+# owner); 142 the run hit the alarm; 1 the factory itself failed (a failed
+# orphan search or queue search, a run record that can't be written, ...);
+# 2 usage. `install` exits 1 while a pass holds the lock.
 #
 # Glue only: every decision lives in the sibling library _quickfix-factory.
 # Everything the headless run prints is untrusted; it reaches GitHub, tmux and
@@ -94,6 +99,17 @@ install_agent() {
   fi
   tpl="$HERE/../launchd/$AGENT.plist"
   if [[ ! -f $tpl ]]; then echo "quickfix-factory: template missing: $tpl" >&2; return 1; fi
+  # Booting out the agent mid-pass SIGTERMs the pass (bash defers its TERM
+  # trap until the foreground headless run ends) and, past launchd's exit
+  # timeout, SIGKILLs it; AbandonProcessGroup keeps the headless claude alive
+  # on its session, which the next pass's orphan recovery would then resume in
+  # tmux while it is still writing. Checked before anything is written.
+  # (lock_live is defined below: resolved at call time, after the whole script
+  # has been read.)
+  if lock_live; then
+    echo "quickfix-factory: a pass is running — try again when it ends" >&2
+    return 1
+  fi
   dir="$HOME/Library/LaunchAgents"
   plist="$dir/$AGENT.plist"
   mkdir -p "$dir" "$HOME/Library/Logs/quickfix-factory"
@@ -438,8 +454,11 @@ rc=0
 qff_recover_orphans || rc=$?
 qff_janitor
 if ((rc != 0)); then
+  # The orphan search is the pass's first GitHub call: a gh outage or an
+  # expired gh token fails here first, and has to show as a failed pass (same
+  # as the queue below), not as an idle one.
   qff_log "pass: orphan search failed — no new issue this pass"
-  exit 0
+  exit 1
 fi
 
 args=()
@@ -466,7 +485,15 @@ project=$(qff_project_for "$checkout") || project=""
 record checkout="$checkout" project="$project" started="$started" outcome=running \
   branch= bead= worktree= session_id= pr=
 
-work_issue
+# Every claimed issue has a run record until it is cleaned up: without one a
+# pass that dies mid-run leaves orphan recovery nothing to hand off and the
+# janitor nothing to clean. So when the record can't be written (record() has
+# set internal), the run doesn't start: the issue goes to the owner as it is.
+if ((internal)); then
+  outcome=needs-you reason="run record unavailable"
+else
+  work_issue
+fi
 
 # Hand-off. Until the owner is told (label added), factory:working stays:
 # an unlabelled issue would be queued again.
