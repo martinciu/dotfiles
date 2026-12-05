@@ -1,0 +1,3614 @@
+#!/opt/homebrew/bin/bash
+# Smoke tests for bin/_quickfix-factory (the quickfix-factory library), the
+# bin/quickfix-factory CLI (run as a child process) and its launchd plist.
+# Invoked from scripts/test-helpers.sh; can also be run standalone.
+#
+# Harness: the library is SOURCED into this shell so the functions are
+# exercised in their real call shapes (`x=$(qff_fn …) || …`, and under
+# `set -euo pipefail` in a child shell). gh / sesh / bd are PATH shims that
+# read fixture files from their own dir and fail like the real tools when
+# asked to; git is real, against temp repos with a bare-repo origin.
+# Nothing here touches real GitHub, tmux, or ~/.config: HOME, QFF_STATE_DIR
+# and QFF_LOG_DIR all point into one temp tree that the EXIT trap removes.
+#
+# Layout: harness + shared helpers first, then one `# ─── section ───` block
+# per library area. New sections go ABOVE the "sections end here" marker.
+set -u
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+LIB="$REPO/bin/_quickfix-factory"
+
+pass=0
+fail=0
+fail_msgs=()
+
+assert_eq() {
+  local got="$1" want="$2" desc="$3"
+  if [ "$got" = "$want" ]; then
+    pass=$((pass+1))
+    echo "  PASS  $desc"
+  else
+    fail=$((fail+1))
+    fail_msgs+=("FAIL  $desc"$'\n'"        got:  '$got'"$'\n'"        want: '$want'")
+    echo "  FAIL  $desc"
+  fi
+}
+
+assert_contains() {
+  local got="$1" needle="$2" desc="$3"
+  if printf '%s' "$got" | grep -q -F -- "$needle"; then
+    pass=$((pass+1))
+    echo "  PASS  $desc"
+  else
+    fail=$((fail+1))
+    fail_msgs+=("FAIL  $desc"$'\n'"        got:  '$got'"$'\n'"        needle: '$needle'")
+    echo "  FAIL  $desc"
+  fi
+}
+
+assert_not_contains() {
+  local got="$1" needle="$2" desc="$3"
+  if printf '%s' "$got" | grep -q -F -- "$needle"; then
+    fail=$((fail+1))
+    fail_msgs+=("FAIL  $desc"$'\n'"        got:  '$got'"$'\n'"        unwanted: '$needle'")
+    echo "  FAIL  $desc"
+  else
+    pass=$((pass+1))
+    echo "  PASS  $desc"
+  fi
+}
+
+echo
+echo "bin/_quickfix-factory"
+echo "─────────────────────"
+
+# ─── hermetic environment ───────────────────
+ORIG_PATH="$PATH"
+T=$(mktemp -d "${TMPDIR:-/tmp}/qff-test.XXXXXX") || exit 1
+trap 'rm -rf "$T"' EXIT
+export HOME="$T/home"
+mkdir -p "$HOME"
+export QFF_STATE_DIR="$T/state" QFF_LOG_DIR="$T/logs"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_TERMINAL_PROMPT=0
+export GIT_CEILING_DIRECTORIES="$T"   # a "not a repo" fixture must not find an enclosing repo
+unset TMUX
+
+# Tracked file: missing = FAIL (once). The tests still run, so each one
+# fails on its own ("command not found") instead of the suite going silent.
+if [ -f "$LIB" ]; then
+  # shellcheck source=../bin/_quickfix-factory
+  source "$LIB"
+else
+  fail=$((fail+1))
+  fail_msgs+=("FAIL  $LIB missing")
+  echo "  FAIL  $LIB missing"
+fi
+
+# ─── shared shim + fixture helpers ──────────
+# Later sections reuse these. new_world makes a fresh shim dir ($SHIM)
+# holding every shim below, puts it first on PATH, points QFF_BIN_DIR at
+# $SHIM/bin (the `s` shim) and clears the state + log dirs. Each shim logs its
+# args to <tool>.log under $SHIM, and most also append "<tool> <args>" to
+# $SHIM/calls.log, so tests can assert the order of calls across tools.
+#
+#   gh   search issues  → $SHIM/search.json            (search.fail → exit 1)
+#          --label factory:working → $SHIM/working.json, else []  (working.fail)
+#        issue view     → $SHIM/issue-view.json        (issue-view.fail)
+#          --json state[,labels] → $SHIM/issue-state-<n>.json, else the
+#                          world's $SHIM/issue-state.json, else
+#                          {"state":"OPEN","labels":[]} (issue-state.fail; with
+#                          issue-state.rc it answers, then exits with that rc)
+#          --json number,author,labels,createdAt,state (the queue's live
+#                          re-read) → $SHIM/issue-live-<n>.json, else the
+#                          issue's search.json entry with state OPEN (issue-live.fail)
+#          --json title,body,url (issue_prepare) → $SHIM/issue-meta.json, else
+#                          a plain title/body/url      (issue-view.fail)
+#        issue edit     --add-label (add-label.fail, or add-label.<label>.fail
+#                          for that label only) / --remove-label (remove-label.fail)
+#        label list     → $SHIM/labels.json, else []   (label-list.fail)
+#        label create   → rc 0                          (label-create.fail)
+#        every call also appends "<cwd>\t<args>" to gh-cwd.log, and first
+#        runs $SHIM/gh.hook <args> when it exists (a side effect mid-pass)
+#        issue comment  (comment.fail)   issue close (issue-close.fail)
+#        api …/<n>/comments → $SHIM/comments-<n>.json, else comments.json,
+#                          else []                     (comments.fail)
+#        api graphql    → $SHIM/graphql.json, else a clean edit history
+#                          (graphql-clean.json)        (graphql.fail)
+#        pr list        → $SHIM/prs.json, else []      (prs.fail)
+#          --state merged → $SHIM/prs-merged.json, else [] (prs-merged.fail)
+#        pr view        → $SHIM/pr-view-<pr>.json, else pr-view.json (pr-view.fail);
+#          --json mergeable (a re-query) → next line of mergeable.queue, else MERGEABLE
+#          --json state  → $SHIM/pr-state.json, else MERGED once `pr merge`
+#                          succeeded for <pr> (merged-<pr>), else OPEN
+#        pr checks      → stdout checks.out, stderr checks.err, rc checks.rc; with
+#                          no checks.rc: like the real tool when no check is
+#                          registered (stderr "no checks reported…", rc 1)
+#        pr merge       → rc 0 (pr-merge.fail: rc 1 + a two-line stderr); with
+#                          $SHIM/pr-head, refused (rc 1) unless --match-head-commit
+#                          names exactly that oid, like GitHub when the head moved
+#        repo view --json defaultBranchRef --jq .defaultBranchRef.name
+#                       → $SHIM/default-branch, else main (repo-view.fail)
+#        repo view --json nameWithOwner -q .nameWithOwner (the repo of the cwd)
+#                       → $SHIM/repo-name, else <owner/repo> from the cwd's
+#                          origin URL, like gh (repo-name.fail; with
+#                          repo-name.rc it answers, then exits with that rc)
+#        api repos/<repo>/actions/workflows --jq .total_count
+#                       → $SHIM/workflows-count, else 0 (workflows.fail)
+#        api repos/<repo>/pulls/<pr>/files --paginate (required)
+#                       → $SHIM/pr-files.json as is (several arrays = pages),
+#                          else one modified cmd/main.go; always a "hint:" line
+#                          on stderr like the real tool (pr-files.fail)
+#        api repos/<repo>/pulls/<pr> --jq .changed_files
+#                       → $SHIM/pr-changed-files, else the number of entries in
+#                          pr-files.json (pr-changed.fail)
+#        anything else  → exit 99 (extend the shim when a task needs more)
+#   sesh list -c -j     → $SHIM/sesh.json              (sesh.fail)
+#   bd -C <dir> status  → exit 0 unless <dir> is listed in $SHIM/bd.fail
+#      -C <dir> show <id> --json → status closed when <id> is in bd-closed (bd-show.fail)
+#      -C <dir> close <id>       → appends <id> to bd-closed (bd-close.fail)
+#      -C <dir> config get issue_prefix → $SHIM/bd-prefix, else "ccpulse"
+#      -C <dir> update … / label add … → rc 0 (issue_prepare's bead shaping)
+#   tmux, osascript, wt, git (pass-through), $SHIM/bin/s — see write_ops_shims
+REAL_GIT_BIN=$(PATH="$ORIG_PATH" command -v git)
+
+write_gh_shim() {
+  cat >"$SHIM/gh" <<'SHIM'
+#!/opt/homebrew/bin/bash
+d=$(cd "$(dirname "$0")" && pwd)
+echo "$*" >>"$d/gh.log"
+echo "gh $*" >>"$d/calls.log"
+printf '%s\t%s\n' "$(pwd -P)" "$*" >>"$d/gh-cwd.log"
+[ -x "$d/gh.hook" ] && "$d/gh.hook" "$@"
+die() { echo "gh: $1" >&2; exit 1; }
+A=" $* "
+# Anything not listed below is a bug in the caller: exit 99, never a silent success.
+case "$1 $2" in
+  "search issues") case $A in
+                     *" --label factory:working "*)
+                       [ -e "$d/working.fail" ] && die "HTTP 502"
+                       if [ -f "$d/working.json" ]; then cat "$d/working.json"; else echo '[]'; fi ;;
+                     *) [ -e "$d/search.fail" ] && die "HTTP 401: Bad credentials"
+                       cat "$d/search.json" ;;
+                   esac ;;
+  "issue view")    case $A in
+                     *" --json state"*)
+                       [ -e "$d/issue-state.fail" ] && die "HTTP 502"
+                       if [ -f "$d/issue-state-$3.json" ]; then cat "$d/issue-state-$3.json"
+                       elif [ -f "$d/issue-state.json" ]; then cat "$d/issue-state.json"
+                       else echo '{"state":"OPEN","labels":[]}'; fi
+                       [ -f "$d/issue-state.rc" ] && exit "$(cat "$d/issue-state.rc")"; : ;;
+                     *" --json number,author,labels,createdAt,state "*)
+                       [ -e "$d/issue-live.fail" ] && die "HTTP 502"
+                       if [ -f "$d/issue-live-$3.json" ]; then cat "$d/issue-live-$3.json"
+                       else jq -c --arg r "$5" --argjson n "$3" \
+                         '[.[] | select(.repository.nameWithOwner == $r and .number == $n)][0] | .state //= "OPEN"' \
+                         "$d/search.json"; fi ;;
+                     *" --json title,body,url "*)
+                       [ -e "$d/issue-view.fail" ] && die "Could not resolve to an Issue"
+                       if [ -f "$d/issue-meta.json" ]; then cat "$d/issue-meta.json"
+                       else printf '{"title":"Fix the thing","body":"sketch","url":"https://github.com/x/y/issues/%s"}\n' "$3"; fi ;;
+                     *) [ -e "$d/issue-view.fail" ] && die "Could not resolve to an Issue"
+                       cat "$d/issue-view.json" ;;
+                   esac ;;
+  "label list")    [ -e "$d/label-list.fail" ] && die "HTTP 502"
+                   if [ -f "$d/labels.json" ]; then cat "$d/labels.json"; else echo '[]'; fi ;;
+  "label create")  [ -e "$d/label-create.fail" ] && die "HTTP 422: already exists"
+                   echo "✓ Label \"$3\" created" ;;
+  "issue edit")    case $A in
+                     *" --add-label "*)    [ -e "$d/add-label.fail" ] && die "HTTP 502"
+                                           lab=$A; lab=${lab#* --add-label }; lab=${lab%% *}
+                                           [ -e "$d/add-label.$lab.fail" ] && die "HTTP 502" ;;
+                     *" --remove-label "*) [ -e "$d/remove-label.fail" ] && die "HTTP 502" ;;
+                     *) echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
+                   esac
+                   echo "https://github.com/x/y/issues/$3" ;;
+  "issue comment") [ -e "$d/comment.fail" ] && die "HTTP 502"
+                   echo "https://github.com/x/y/issues/$3#issuecomment-1" ;;
+  "issue close")   [ -e "$d/issue-close.fail" ] && die "HTTP 502"
+                   echo "✓ Closed issue #$3" ;;
+  "pr list")       case $A in
+                     *" --state merged "*)
+                       [ -e "$d/prs-merged.fail" ] && die "HTTP 502"
+                       if [ -f "$d/prs-merged.json" ]; then cat "$d/prs-merged.json"; else echo '[]'; fi ;;
+                     *) [ -e "$d/prs.fail" ] && die "HTTP 502"
+                       if [ -f "$d/prs.json" ]; then cat "$d/prs.json"; else echo '[]'; fi ;;
+                   esac ;;
+  "pr view")       [ -e "$d/pr-view.fail" ] && die "GraphQL: Could not resolve to a PullRequest with the number of $3."
+                   case $A in
+                     *" --json state "*)
+                       if [ -f "$d/pr-state.json" ]; then cat "$d/pr-state.json"
+                       elif [ -e "$d/merged-$3" ]; then echo '{"state":"MERGED"}'
+                       else echo '{"state":"OPEN"}'; fi ;;
+                     *" --json mergeable "*)
+                       m=MERGEABLE
+                       if [ -s "$d/mergeable.queue" ]; then
+                         m=$(head -n1 "$d/mergeable.queue")
+                         tail -n +2 "$d/mergeable.queue" >"$d/mergeable.queue.tmp"
+                         mv "$d/mergeable.queue.tmp" "$d/mergeable.queue"
+                       fi
+                       printf '{"mergeable":"%s"}\n' "$m" ;;
+                     *) if [ -f "$d/pr-view-$3.json" ]; then cat "$d/pr-view-$3.json"
+                       elif [ -f "$d/pr-view.json" ]; then cat "$d/pr-view.json"
+                       else die "no PR fixture for #$3"; fi ;;
+                   esac ;;
+  "pr checks")     if [ ! -e "$d/checks.rc" ]; then
+                     echo "no checks reported on the '547-fix' branch" >&2; exit 1
+                   fi
+                   [ -f "$d/checks.err" ] && cat "$d/checks.err" >&2
+                   [ -f "$d/checks.out" ] && cat "$d/checks.out"
+                   exit "$(cat "$d/checks.rc")" ;;
+  "pr merge")      if [ -e "$d/pr-merge.fail" ]; then
+                     printf 'X Pull request martinciu/ccpulse#%s is not mergeable: the merge commit cannot be cleanly created.\nTo have the pull request merged after all the requirements have been met, add the `--auto` flag.\n' "$3" >&2
+                     exit 1
+                   fi
+                   if [ -f "$d/pr-head" ]; then
+                     m="" prev=""
+                     for a in "$@"; do [ "$prev" = --match-head-commit ] && m=$a; prev=$a; done
+                     if [ "$m" != "$(cat "$d/pr-head")" ]; then
+                       echo "GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)" >&2
+                       exit 1
+                     fi
+                   fi
+                   touch "$d/merged-$3"
+                   echo "✓ Squashed and merged pull request #$3" ;;
+  "repo view")     case $A in
+                     *" --json nameWithOwner -q .nameWithOwner "*)
+                       [ -e "$d/repo-name.fail" ] && die "none of the git remotes configured for this repository point to a known GitHub host"
+                       if [ -f "$d/repo-name" ]; then cat "$d/repo-name"
+                       else u=$(git remote get-url origin 2>/dev/null) || die "not a git repository"
+                         u=${u%.git}; printf '%s\n' "${u##*github.com[:/]}"; fi
+                       [ -f "$d/repo-name.rc" ] && exit "$(cat "$d/repo-name.rc")"; : ;;
+                     *" --json defaultBranchRef --jq .defaultBranchRef.name "*)
+                       [ -e "$d/repo-view.fail" ] && die "HTTP 502"
+                       if [ -f "$d/default-branch" ]; then cat "$d/default-branch"; else echo main; fi ;;
+                     *) echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
+                   esac ;;
+  "api repos/"*/actions/workflows)
+                   case $A in
+                     *" --jq .total_count "*) ;;
+                     *) echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
+                   esac
+                   [ -e "$d/workflows.fail" ] && die "HTTP 404: Not Found"
+                   if [ -f "$d/workflows-count" ]; then cat "$d/workflows-count"; else echo 0; fi ;;
+  "api repos/"*/pulls/*/files)
+                   case $A in
+                     *" --paginate "*) ;;
+                     *) echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
+                   esac
+                   echo "hint: pages are printed one after another" >&2
+                   [ -e "$d/pr-files.fail" ] && die "HTTP 502"
+                   if [ -f "$d/pr-files.json" ]; then cat "$d/pr-files.json"
+                   else echo '[{"filename":"cmd/main.go","previous_filename":null,"status":"modified"}]'; fi ;;
+  "api repos/"*/pulls/*)
+                   case $A in
+                     *" --jq .changed_files "*) ;;
+                     *) echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
+                   esac
+                   [ -e "$d/pr-changed.fail" ] && die "HTTP 502"
+                   if [ -f "$d/pr-changed-files" ]; then cat "$d/pr-changed-files"
+                   elif [ -f "$d/pr-files.json" ]; then jq -s '[.[][]] | length' "$d/pr-files.json" 2>/dev/null || echo 1
+                   else echo 1; fi ;;
+  "api graphql")   [ -e "$d/graphql.fail" ] && die "HTTP 502"
+                   if [ -f "$d/graphql.json" ]; then cat "$d/graphql.json"; else cat "$d/graphql-clean.json"; fi ;;
+  "api repos/"*/comments)
+                   [ -e "$d/comments.fail" ] && die "HTTP 502"
+                   n=${2%/comments}; n=${n##*/}
+                   if [ -f "$d/comments-$n.json" ]; then cat "$d/comments-$n.json"
+                   elif [ -f "$d/comments.json" ]; then cat "$d/comments.json"
+                   else echo '[]'; fi ;;
+  *)               echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
+esac
+SHIM
+  chmod +x "$SHIM/gh"
+  # What a never-edited issue with one comment by its owner looks like (the
+  # shape verified against the real API); tests override with $SHIM/graphql.json.
+  cat >"$SHIM/graphql-clean.json" <<'JSON'
+{"data":{"repository":{"issue":{"author":{"__typename":"User","login":"martinciu"},"editor":null,"lastEditedAt":null,"userContentEdits":{"pageInfo":{"hasNextPage":false},"nodes":[]},"timelineItems":{"pageInfo":{"hasNextPage":false},"nodes":[]},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"author":{"__typename":"User","login":"martinciu"},"editor":null,"userContentEdits":{"pageInfo":{"hasNextPage":false},"nodes":[]}}]}}}}}
+JSON
+}
+
+write_sesh_shim() {
+  cat >"$SHIM/sesh" <<'SHIM'
+#!/opt/homebrew/bin/bash
+d=$(cd "$(dirname "$0")" && pwd)
+echo "$*" >>"$d/sesh.log"
+if [ "$1" = list ]; then
+  [ -e "$d/sesh.fail" ] && { echo "sesh: boom" >&2; exit 1; }
+  if [ -f "$d/sesh.json" ]; then cat "$d/sesh.json"; else echo '[]'; fi
+  exit 0
+fi
+echo "sesh shim: unsupported args: $*" >&2; exit 99
+SHIM
+  chmod +x "$SHIM/sesh"
+}
+
+write_bd_shim() {
+  cat >"$SHIM/bd" <<'SHIM'
+#!/opt/homebrew/bin/bash
+d=$(cd "$(dirname "$0")" && pwd)
+echo "$*" >>"$d/bd.log"
+echo "bd $*" >>"$d/calls.log"
+if [ "$1" = -C ]; then
+  case "$3" in
+    status)
+      if [ -f "$d/bd.fail" ] && grep -qxF -- "$2" "$d/bd.fail"; then
+        echo "bd: no beads database found" >&2; exit 1
+      fi
+      exit 0 ;;
+    show)
+      [ -e "$d/bd-show.fail" ] && { echo "bd: no issue found: $4" >&2; exit 1; }
+      st=in_progress
+      if [ -f "$d/bd-closed" ] && grep -qxF -- "$4" "$d/bd-closed"; then st=closed; fi
+      printf '[{"id":"%s","status":"%s"}]\n' "$4" "$st"; exit 0 ;;
+    close)
+      # The real bd closes the LAST TOUCHED issue when the id is missing.
+      [ -n "${4-}" ] || { echo "bd shim: close without an id" >&2; exit 98; }
+      [ -e "$d/bd-close.fail" ] && { echo "bd: close failed" >&2; exit 1; }
+      echo "$4" >>"$d/bd-closed"; echo "✓ Closed $4"; exit 0 ;;
+    config)
+      if [ "$4 $5" = "get issue_prefix" ]; then
+        if [ -f "$d/bd-prefix" ]; then cat "$d/bd-prefix"; else echo ccpulse; fi
+        exit 0
+      fi ;;
+    update | label)   # issue_prepare shaping an adopted bead
+      exit 0 ;;
+  esac
+fi
+echo "bd shim: unsupported args: $*" >&2; exit 99
+SHIM
+  chmod +x "$SHIM/bd"
+}
+
+# tmux, osascript, wt, a logging git pass-through and the `s` shim
+# ($SHIM/bin/s, reached through QFF_BIN_DIR — never through PATH).
+#   tmux: sessions are the lines of $SHIM/tmux-sessions; the clients of
+#         session S are the lines of $SHIM/tmux-clients-<S with / → _>.
+#         Targets parse like tmux 3.8's: "<name>:" is a session; without a
+#         ":", a "." splits window.pane ("=a.b/1" → "can't find window: a");
+#         "=name" is exact, a bare name is exact and then PREFIX. Errors use
+#         tmux's texts ("can't find session: <name>").
+#         $SHIM/tmux-server: down (stale socket) / nosocket / anything else
+#         (permission denied) → every call fails like tmux with no server.
+#         tmux-list-clients.fail / tmux-kill.fail → that call fails.
+#         tmux-list-clients.queue: each list-clients call pops one line and
+#         prints it instead ("-" = no client), so a client can attach between
+#         two calls.
+#   osascript: each call appends its argv (one item per line) to
+#         osascript.argv, the -e program lines to osascript.e and every other
+#         item to osascript.args (osascript.fail → rc 1).
+#   wt:   rc 0 and a line on stdout (wt.fail → rc 1); `-C <dir> switch …`
+#         prints {"path": <the path in $SHIM/wt-switch.path>} (wt-switch.fail
+#         → rc 1, two stderr lines). Every call appends "<cwd>\t<args>" to
+#         wt-cwd.log.
+#   s:    records its argv and S_NO_ATTACH / S_CLAUDE_CMD in $SHIM/s.log,
+#         prints "<project>/<name>" (s.fail → rc 1).
+write_ops_shims() {
+  cat >"$SHIM/tmux" <<'SHIM'
+#!/opt/homebrew/bin/bash
+d=$(cd "$(dirname "$0")" && pwd)
+echo "$*" >>"$d/tmux.log"
+echo "tmux $*" >>"$d/calls.log"
+sock=/private/tmp/tmux-501/default
+if [ -f "$d/tmux-server" ]; then
+  case $(cat "$d/tmux-server") in
+    down)     echo "no server running on $sock" >&2 ;;
+    nosocket) echo "error connecting to $sock (No such file or directory)" >&2 ;;
+    *)        echo "error connecting to $sock (Permission denied)" >&2 ;;
+  esac
+  exit 1
+fi
+t=""; prev=""
+for a in "$@"; do [ "$prev" = -t ] && t=$a; prev=$a; done
+touch "$d/tmux-sessions"
+case $t in
+  *:*) name=${t%%:*}
+       [ -z "${t#*:}" ] || { echo "tmux shim: window targets unsupported: $t" >&2; exit 99; } ;;
+  *.*) w=${t%%.*}; echo "can't find window: ${w#=}" >&2; exit 1 ;;
+  *)   name=$t ;;
+esac
+if [[ $name == =* ]]; then
+  s=$(grep -xF -- "${name#=}" "$d/tmux-sessions" | head -n1)
+else
+  s=$(grep -xF -- "$name" "$d/tmux-sessions" | head -n1)
+  [ -n "$s" ] || s=$(awk -v p="$name" 'index($0, p) == 1 { print; exit }' "$d/tmux-sessions")
+fi
+[ -n "$s" ] || { echo "can't find session: ${name#=}" >&2; exit 1; }
+case "$1" in
+  has-session)  exit 0 ;;
+  list-clients) [ -e "$d/tmux-list-clients.fail" ] && { echo "server exited unexpectedly" >&2; exit 1; }
+                if [ -s "$d/tmux-list-clients.queue" ]; then
+                  q=$(head -n1 "$d/tmux-list-clients.queue")
+                  tail -n +2 "$d/tmux-list-clients.queue" >"$d/tmux-list-clients.queue.tmp"
+                  mv "$d/tmux-list-clients.queue.tmp" "$d/tmux-list-clients.queue"
+                  [ "$q" = - ] || printf '%s\n' "$q"
+                  exit 0
+                fi
+                f="$d/tmux-clients-${s//\//_}"
+                if [ -f "$f" ]; then cat "$f"; fi
+                exit 0 ;;
+  kill-session) [ -e "$d/tmux-kill.fail" ] && { echo "lost server" >&2; exit 1; }
+                grep -vxF -- "$s" "$d/tmux-sessions" >"$d/tmux-sessions.tmp"
+                mv "$d/tmux-sessions.tmp" "$d/tmux-sessions" ;;
+  *)            echo "tmux shim: unsupported args: $*" >&2; exit 99 ;;
+esac
+SHIM
+  cat >"$SHIM/osascript" <<'SHIM'
+#!/opt/homebrew/bin/bash
+d=$(cd "$(dirname "$0")" && pwd)
+echo "osascript" >>"$d/calls.log"
+echo "--- call" >>"$d/osascript.argv"
+e=0
+for a in "$@"; do
+  printf '%s\n' "$a" >>"$d/osascript.argv"
+  if [ "$e" = 1 ]; then printf '%s\n' "$a" >>"$d/osascript.e"; e=0
+  elif [ "$a" = -e ]; then e=1
+  else printf '%s\n' "$a" >>"$d/osascript.args"; fi
+done
+[ -e "$d/osascript.fail" ] && { echo "osascript: execution error" >&2; exit 1; }
+exit 0
+SHIM
+  cat >"$SHIM/wt" <<'SHIM'
+#!/opt/homebrew/bin/bash
+d=$(cd "$(dirname "$0")" && pwd)
+echo "$*" >>"$d/wt.log"
+echo "wt $*" >>"$d/calls.log"
+printf '%s\t%s\n' "$(pwd -P)" "$*" >>"$d/wt-cwd.log"
+[ -e "$d/wt.fail" ] && { echo "wt: boom" >&2; exit 1; }
+if [ "$3" = switch ]; then
+  [ -e "$d/wt-switch.fail" ] && { printf 'wt: branch is checked out elsewhere\nhint: run wt list\n' >&2; exit 1; }
+  printf '{"action":"created","path":"%s"}\n' "$(cat "$d/wt-switch.path")"
+  exit 0
+fi
+echo "✓ Removed worktree"
+exit 0
+SHIM
+  cat >"$SHIM/git" <<SHIM
+#!/opt/homebrew/bin/bash
+echo "git \$*" >>"$SHIM/calls.log"
+exec "$REAL_GIT_BIN" "\$@"
+SHIM
+  mkdir -p "$SHIM/bin"
+  cat >"$SHIM/bin/s" <<'SHIM'
+#!/opt/homebrew/bin/bash
+d=$(cd "$(dirname "$0")/.." && pwd)
+{ printf 'argv:'; printf ' [%s]' "$@"; printf '\n'
+  echo "S_NO_ATTACH=${S_NO_ATTACH-<unset>}"
+  echo "S_CLAUDE_CMD=${S_CLAUDE_CMD-<unset>}"; } >>"$d/s.log"
+echo "s $*" >>"$d/calls.log"
+[ -e "$d/s.fail" ] && { echo "s: boom" >&2; exit 1; }
+printf '%s/%s\n' "$1" "$2"
+SHIM
+  chmod +x "$SHIM/tmux" "$SHIM/osascript" "$SHIM/wt" "$SHIM/git" "$SHIM/bin/s"
+}
+
+new_world() {
+  SHIM=$(mktemp -d "$T/shim.XXXXXX")
+  write_gh_shim; write_sesh_shim; write_bd_shim; write_ops_shims
+  PATH="$SHIM:$ORIG_PATH"
+  QFF_BIN_DIR="$SHIM/bin"
+  rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
+}
+
+# reset_logs → forget every shim call and the factory log (fixtures stay).
+reset_logs() {
+  rm -f "${SHIM:?}"/*.log "${SHIM:?}"/osascript.*
+  rm -rf "${QFF_LOG_DIR:?}"
+}
+
+# set_sesh <name> <path> [<name> <path> …] → what `sesh list -c -j` prints.
+set_sesh() {
+  jq -nc '[$ARGS.positional as $p | range(0; $p|length; 2) | {Name:$p[.], Path:$p[.+1]}]' \
+    --args "$@" >"$SHIM/sesh.json"
+}
+
+# mk_repo <root> <owner/repo> → prints the checkout path. origin is a real
+# bare repo whose path ends in github.com/<owner/repo>.git, so
+# qff_checkout_for's remote match works against a repo ls-remote can reach.
+mk_repo() {
+  local root="$1" slug="$2" bare co
+  bare="$root/github.com/$slug.git"
+  co="$root/checkouts/${slug#*/}"
+  mkdir -p "$(dirname "$bare")" "$co"
+  git init -q --bare -b main "$bare"
+  git init -q -b main "$co"
+  git -C "$co" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
+  git -C "$co" remote add origin "$bare"
+  git -C "$co" push -q origin main
+  printf '%s\n' "$co"
+}
+
+# issue_obj <owner/repo> <n> <author> <createdAt> [label …] → one gh-style
+# issue object (same shape for `search issues` and `issue view`).
+issue_obj() {
+  local repo="$1" n="$2" author="$3" created="$4"
+  shift 4
+  jq -nc --arg r "$repo" --argjson n "$n" --arg a "$author" --arg c "$created" \
+    '{repository:{name:($r|split("/")[1]), nameWithOwner:$r}, number:$n,
+      author:{login:$a, is_bot:false}, labels:($ARGS.positional|map({name:.})),
+      createdAt:$c}' --args "$@"
+}
+
+# set_search <issue_obj …> → the `gh search issues` result array.
+set_search() { printf '%s\n' "$@" | jq -s . >"$SHIM/search.json"; }
+
+# set_comments <file-suffix> <login …> → comments fixture. Suffix is an issue
+# number (comments-<n>.json) or "" for the default (comments.json).
+set_comments() {
+  local suffix="$1" f
+  shift
+  if [ -n "$suffix" ]; then f="$SHIM/comments-$suffix.json"; else f="$SHIM/comments.json"; fi
+  jq -nc '$ARGS.positional | map({user:{login:.}, body:"x"})' --args "$@" >"$f"
+}
+
+# set_graphql <jq-filter> → the edit-history answer: the clean fixture with
+# <jq-filter> applied to .data.repository.issue (so a test names only what differs).
+set_graphql() {
+  jq -c ".data.repository.issue |= ($1)" "$SHIM/graphql-clean.json" >"$SHIM/graphql.json"
+}
+# actor JSON snippets for set_graphql filters
+A_USER='{"__typename":"User","login":"%s"}'
+actor() { printf "$A_USER" "$1"; }
+
+TAB=$'\t'
+EM='—'
+
+# ─── section: library defaults ──────────────
+echo
+echo "defaults"
+
+out=$(env -i HOME=/nohome PATH="$ORIG_PATH" "$BASH" -c \
+  'source "$1"; printf "%s|%s|%s|%s|%s|%s|%s" "$QFF_OWNER" "$QFF_NO_MERGE" "$QFF_DAILY_CAP" "$QFF_TIMEOUT" "$QFF_STATE_DIR" "$QFF_LOG_DIR" "$QFF_TRUSTED_COMMENTERS"' _ "$LIB")
+assert_eq "$out" "martinciu|gruppo dotfiles|5|5400|/nohome/.config/quickfix-factory|/nohome/Library/Logs/quickfix-factory|claude[bot]" \
+  "defaults: every QFF_* variable has its table default"
+
+out=$(env -i HOME=/nohome PATH="$ORIG_PATH" QFF_OWNER=bob QFF_NO_MERGE=foo QFF_DAILY_CAP=9 "$BASH" -c \
+  'source "$1"; printf "%s|%s|%s" "$QFF_OWNER" "$QFF_NO_MERGE" "$QFF_DAILY_CAP"' _ "$LIB")
+assert_eq "$out" "bob|foo|9" "defaults: env overrides win"
+
+out=$(env -i HOME=/nohome PATH="$ORIG_PATH" QFF_TRUSTED_COMMENTERS= QFF_NO_MERGE= "$BASH" -c \
+  'source "$1"; printf "[%s][%s]" "$QFF_TRUSTED_COMMENTERS" "$QFF_NO_MERGE"' _ "$LIB")
+assert_eq "$out" "[][gruppo dotfiles]" \
+  "defaults: QFF_TRUSTED_COMMENTERS set-but-empty stays empty (trust nobody); other empty knobs get their default"
+
+mkdir -p "$T/h2"
+env -i HOME="$T/h2" PATH="$ORIG_PATH" "$BASH" -c 'source "$1"' _ "$LIB"
+assert_eq "$(ls -A "$T/h2")" "" "defaults: sourcing creates no directories"
+
+mkdir -p "$T/linkdir"
+ln -sf "$LIB" "$T/linkdir/_quickfix-factory"
+want=$(cd "$REPO/bin" && pwd -P)
+out=$(env -i HOME=/nohome PATH="$ORIG_PATH" "$BASH" -c 'source "$1"; printf "%s" "$QFF_BIN_DIR"' _ "$T/linkdir/_quickfix-factory")
+assert_eq "$out" "$want" "defaults: QFF_BIN_DIR is the library's real dir, even sourced through a symlink"
+out=$(env -i HOME=/nohome PATH="$ORIG_PATH" QFF_BIN_DIR=/shims "$BASH" -c 'source "$1"; printf "%s" "$QFF_BIN_DIR"' _ "$LIB")
+assert_eq "$out" "/shims" "defaults: QFF_BIN_DIR env override wins"
+
+if [ -f "$LIB" ] && [ ! -x "$LIB" ]; then
+  pass=$((pass+1)); echo "  PASS  library file is not executable (sourced, not run)"
+else
+  fail=$((fail+1)); fail_msgs+=("FAIL  library file must exist and not be executable")
+  echo "  FAIL  library file must exist and not be executable"
+fi
+
+# ─── section: qff_log ───────────────────────
+echo
+echo "qff_log"
+
+rm -rf "$QFF_LOG_DIR"
+qff_log "hello — world"; rc=$?
+assert_eq "$rc" "0" "log: rc 0"
+line=$(cat "$QFF_LOG_DIR/factory.log" 2>/dev/null)
+if printf '%s' "$line" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} hello — world$'; then
+  pass=$((pass+1)); echo "  PASS  log: creates the dir and appends '<date> <time> <msg>'"
+else
+  fail=$((fail+1)); fail_msgs+=("FAIL  log line format"$'\n'"        got: '$line'")
+  echo "  FAIL  log: creates the dir and appends '<date> <time> <msg>'"
+fi
+qff_log "second"
+assert_eq "$(wc -l <"$QFF_LOG_DIR/factory.log" | tr -d ' ')" "2" "log: appends, never truncates"
+
+# An unwritable log dir must not make the library fail (it is a diagnostic).
+printf x >"$T/afile"
+out=$(QFF_LOG_DIR="$T/afile/logs" qff_log "nope" 2>&1); rc=$?
+assert_eq "$rc" "0" "log: unwritable log dir -> still rc 0"
+assert_eq "$out" "" "log: unwritable log dir -> silent"
+
+# ─── section: qff_classify ──────────────────
+echo
+echo "qff_classify"
+
+assert_eq "$(qff_classify $'did things\nFACTORY: merge-ready PR #12')" "merge-ready 12" \
+  "classify: merge-ready"
+assert_eq "$(qff_classify $'FACTORY: merge-ready PR #1\nmore work\nFACTORY: needs-you PR #2 — Smoke test not run: tui')" \
+  "needs-you 2 Smoke test not run: tui" "classify: last FACTORY line wins"
+assert_eq "$(qff_classify "FACTORY: stopped — Step 1: the issue has no usable sketch")" \
+  "stopped Step 1: the issue has no usable sketch" "classify: stopped"
+assert_eq "$(qff_classify "")" "none" "classify: empty input -> none"
+assert_eq "$(qff_classify $'all done\nno marker here')" "none" "classify: no FACTORY line -> none"
+assert_eq "$(qff_classify $'FACTORY: merge-ready PR #12\n\n  \n')" "merge-ready 12" \
+  "classify: trailing blank lines after the FACTORY line are fine"
+assert_eq "$(qff_classify $'FACTORY: merge-ready PR #12  \r\n')" "merge-ready 12" \
+  "classify: trailing whitespace / CR on merge-ready is tolerated"
+
+# merge-ready is only ever the exact line (a merge hangs on this).
+assert_eq "$(qff_classify "FACTORY: merge-ready PR #12 and then some")" "none" \
+  "classify: merge-ready with trailing text -> none"
+assert_eq "$(qff_classify "FACTORY: merge-ready PR 12")" "none" \
+  "classify: merge-ready without '#' -> none"
+assert_eq "$(qff_classify "FACTORY: merge-ready PR #")" "none" \
+  "classify: merge-ready without a number -> none"
+assert_eq "$(qff_classify "FACTORY: merge-ready PR #12a")" "none" \
+  "classify: merge-ready with a non-numeric suffix -> none"
+assert_eq "$(qff_classify "FACTORY: merge-ready")" "none" \
+  "classify: bare merge-ready -> none"
+assert_eq "$(qff_classify "FACTORY: merge-ready PR #12 — ok")" "none" \
+  "classify: merge-ready with a reason -> none"
+assert_eq "$(qff_classify "FACTORY:merge-ready PR #12")" "none" \
+  "classify: no space after 'FACTORY:' -> none"
+assert_eq "$(qff_classify "  FACTORY: merge-ready PR #12")" "none" \
+  "classify: indented FACTORY line is not a line start -> none"
+assert_eq "$(qff_classify "see FACTORY: merge-ready PR #12")" "none" \
+  "classify: FACTORY mid-line -> none"
+
+# A malformed LAST line does not fall back to an earlier valid one.
+assert_eq "$(qff_classify $'FACTORY: merge-ready PR #1\nFACTORY: merge-ready PR #2 soon')" "none" \
+  "classify: malformed last FACTORY line -> none (no fallback to an earlier one)"
+assert_eq "$(qff_classify "FACTORY: needs-you PR #2 - ascii hyphen")" "none" \
+  "classify: needs-you with an ASCII hyphen instead of the em dash -> none"
+assert_eq "$(qff_classify "FACTORY: needs-you PR #2 $EM ")" "none" \
+  "classify: needs-you with an empty reason -> none"
+assert_eq "$(qff_classify "FACTORY: stopped $EM ")" "none" \
+  "classify: stopped with an empty reason -> none"
+assert_eq "$(qff_classify "FACTORY: stopped")" "none" "classify: bare stopped -> none"
+assert_eq "$(qff_classify "FACTORY: whatever else")" "none" "classify: unknown FACTORY verb -> none"
+assert_eq "$(qff_classify $'FACTORY: needs-you PR #7 — CI is red — twice\r')" "needs-you 7 CI is red — twice" \
+  "classify: a reason may contain an em dash; CR is stripped"
+
+# launchd gives the daemon no LANG: the em-dash regexes and the whitespace trim
+# must work byte-wise in the C locale too.
+out=$(env -i HOME="$HOME" PATH="$ORIG_PATH" LC_ALL=C "$BASH" -c \
+  'source "$1"; qff_classify "FACTORY: needs-you PR #2 — CI réd"; qff_classify "FACTORY: stopped — Step 1: x"; qff_classify $'"'"'FACTORY: merge-ready PR #12  \r'"'"'; qff_classify "FACTORY: needs-you PR #2 - ascii"' _ "$LIB")
+assert_eq "$out" $'needs-you 2 CI réd\nstopped Step 1: x\nmerge-ready 12\nnone' \
+  "classify: same results in the C locale (launchd has no LANG)"
+
+# ─── section: qff_may_merge ─────────────────
+echo
+echo "qff_may_merge"
+
+qff_may_merge gruppo;   assert_eq "$?" "1" "may_merge: gruppo -> rc 1"
+qff_may_merge dotfiles; assert_eq "$?" "1" "may_merge: dotfiles -> rc 1"
+qff_may_merge ccpulse;  assert_eq "$?" "0" "may_merge: ccpulse -> rc 0"
+qff_may_merge gruppo-x; assert_eq "$?" "0" "may_merge: a name that merely starts with a listed one -> rc 0"
+qff_may_merge martinciu/gruppo; assert_eq "$?" "1" "may_merge: owner/repo form is reduced to the repo name -> rc 1"
+qff_may_merge "";       assert_eq "$?" "1" "may_merge: empty name -> rc 1 (never mergeable)"
+qff_may_merge "x/";     assert_eq "$?" "1" "may_merge: a name that reduces to nothing -> rc 1"
+( QFF_NO_MERGE="martinciu/dotfiles foo"; qff_may_merge dotfiles ); assert_eq "$?" "1" "may_merge: owner/repo entries in the list match the bare repo name"
+( QFF_NO_MERGE="martinciu/dotfiles"; qff_may_merge martinciu/ccpulse ); assert_eq "$?" "0" "may_merge: ... and not other repos"
+( QFF_NO_MERGE="foo"; qff_may_merge gruppo ); assert_eq "$?" "0" "may_merge: QFF_NO_MERGE override replaces the list"
+( QFF_NO_MERGE="foo bar"; qff_may_merge bar ); assert_eq "$?" "1" "may_merge: QFF_NO_MERGE override is a space-separated word list"
+
+# ─── section: qff_project_for / qff_checkout_for ──
+echo
+echo "qff_project_for / qff_checkout_for"
+
+new_world
+mkdir -p "$T/notarepo"
+R="$T/lookup"
+DECOY=$(mk_repo "$R" martinciu/ccpulse-x)
+C_CCP=$(mk_repo "$R" martinciu/ccpulse)
+C_STR=$(mk_repo "$R" martinciu/strava-timeline)
+# Remote URL forms that never get contacted: ssh, https, https without .git.
+SSHR="$T/lookup/ssh"; mkdir -p "$SSHR"; git init -q -b main "$SSHR"
+git -C "$SSHR" remote add origin git@github.com:martinciu/fitcat.git
+HTTPR="$T/lookup/http"; mkdir -p "$HTTPR"; git init -q -b main "$HTTPR"
+git -C "$HTTPR" remote add origin https://github.com/martinciu/watch-face-test
+OWNX="$T/lookup/ownx"; mkdir -p "$OWNX"; git init -q -b main "$OWNX"
+git -C "$OWNX" remote add origin https://github.com/xmartinciu/ccpulse.git
+DOTX="$T/lookup/dotx"; mkdir -p "$DOTX"; git init -q -b main "$DOTX"
+git -C "$DOTX" remote add origin https://github.com/martinciu/ciunelisXpl.git
+DOTR="$T/lookup/dot"; mkdir -p "$DOTR"; git init -q -b main "$DOTR"
+git -C "$DOTR" remote add origin https://github.com/martinciu/ciunelis.pl.git
+# The decoy and the non-repo come first so a loose or fragile match would hit them.
+set_sesh decoy "$DECOY" ownx "$OWNX" notarepo "$T/notarepo" missing "$T/does-not-exist" \
+  ccpulse "$C_CCP" strava "$C_STR" fitcat "$SSHR" watch "$HTTPR" dotx "$DOTX" dot "$DOTR"
+
+assert_eq "$(qff_project_for "$C_CCP")" "ccpulse" "project_for: Path equal -> sesh Name"
+assert_eq "$(qff_project_for "$HTTPR")" "watch" "project_for: another entry"
+out=$(qff_project_for "$T/elsewhere"); rc=$?
+assert_eq "$rc:$out" "1:" "project_for: no such Path -> empty, rc 1"
+out=$(qff_project_for "$C_CCP/"); rc=$?
+assert_eq "$rc:$out" "1:" "project_for: exact Path equality (trailing slash is a different path)"
+
+assert_eq "$(qff_checkout_for martinciu/ccpulse)" "$C_CCP" \
+  "checkout_for: anchored — ccpulse is matched by neither ccpulse-x nor xmartinciu/ccpulse listed first"
+assert_eq "$(qff_checkout_for martinciu/ccpulse-x)" "$DECOY" "checkout_for: the -x repo finds its own checkout"
+assert_eq "$(qff_checkout_for martinciu/strava-timeline)" "$C_STR" "checkout_for: https remote with .git"
+assert_eq "$(qff_checkout_for martinciu/fitcat)" "$SSHR" "checkout_for: ssh remote (github.com:owner/repo.git)"
+assert_eq "$(qff_checkout_for martinciu/watch-face-test)" "$HTTPR" "checkout_for: https remote without .git"
+assert_eq "$(qff_checkout_for martinciu/ciunelis.pl)" "$DOTR" "checkout_for: '.' in a repo name is literal, not a wildcard"
+assert_eq "$(qff_checkout_for Martinciu/CCPulse)" "$C_CCP" "checkout_for: owner/repo match is case-insensitive"
+out=$(qff_checkout_for martinciu/nothing); rc=$?
+assert_eq "$rc:$out" "1:" "checkout_for: unknown repo -> empty, rc 1"
+out=$(qff_checkout_for martinciu/ccp); rc=$?
+assert_eq "$rc:$out" "1:" "checkout_for: a prefix of a repo name does not match"
+out=$(qff_checkout_for ""); rc=$?
+assert_eq "$rc:$out" "1:" "checkout_for: empty argument -> empty, rc 1"
+touch "$SHIM/sesh.fail"
+out=$(qff_checkout_for martinciu/ccpulse); rc=$?
+assert_eq "$rc:$out" "2:" "checkout_for: sesh failing -> empty, rc 2 (distinct from 'no such project')"
+out=$(qff_project_for "$C_CCP"); rc=$?
+assert_eq "$rc:$out" "1:" "project_for: sesh failing -> empty, rc 1"
+rm -f "$SHIM/sesh.fail"
+printf '%s' 'not json' >"$SHIM/sesh.json"
+out=$(qff_checkout_for martinciu/ccpulse); rc=$?
+assert_eq "$rc:$out" "2:" "checkout_for: unparseable sesh output -> empty, rc 2"
+
+# ─── section: qff_comment_reason ────────────
+echo
+echo "qff_comment_reason"
+
+new_world
+cr() { qff_comment_reason martinciu/ccpulse 547; }
+out=$(cr); rc=$?
+assert_eq "$rc:$out" "0:" "comments: no comments at all -> clean (rc 0, silent)"
+assert_contains "$(cat "$SHIM/gh.log")" "api repos/martinciu/ccpulse/issues/547/comments --paginate" \
+  "comments: read via 'gh api repos/<repo>/issues/<n>/comments --paginate'"
+set_comments "" martinciu "claude[bot]"
+out=$(cr); rc=$?
+assert_eq "$rc:$out" "0:" "comments: owner + claude[bot] only -> clean"
+set_comments "" martinciu bob "claude[bot]"
+out=$(cr); rc=$?
+assert_eq "$rc:$out" "1:comment by bob" "comments: a foreign commenter -> rc 1, 'comment by bob'"
+set_comments "" bob mallory
+out=$(cr); assert_eq "$out" "comment by bob" "comments: the first foreign commenter is named"
+printf '%s' '[{"user":{"login":"martinciu"}}][{"user":{"login":"bob"}}]' >"$SHIM/comments.json"
+out=$(cr); rc=$?
+assert_eq "$rc:$out" "1:comment by bob" "comments: a foreign commenter on a later page is found"
+printf '%s' '[{"user":null}]' >"$SHIM/comments.json"
+out=$(cr); rc=$?
+assert_eq "$rc:$out" "1:comment by unknown" "comments: a comment with no user is not trusted"
+rm -f "$SHIM/comments.json"
+touch "$SHIM/comments.fail"
+out=$(cr 2>&1); rc=$?
+assert_eq "$rc:$out" "1:comments unavailable" "comments: gh api fails (non-zero + stderr) -> rc 1, 'comments unavailable'"
+rm -f "$SHIM/comments.fail"
+for bad in '' 'not json' '{"message":"Not Found"}' '[][{"user":{"login":"martinciu"}}'; do
+  printf '%s' "$bad" >"$SHIM/comments.json"
+  out=$(cr); rc=$?
+  assert_eq "$rc:$out" "1:comments unavailable" "comments: answer '${bad:-<empty>}' -> 'comments unavailable' (never read as no comments)"
+done
+rm -f "$SHIM/comments.json"
+out=$(qff_comment_reason martinciu 547); rc=$?
+assert_eq "$rc:$out" "1:comments unavailable" "comments: repo without an owner -> 'comments unavailable'"
+out=$(qff_comment_reason martinciu/ccpulse 5x); rc=$?
+assert_eq "$rc:$out" "1:comments unavailable" "comments: non-numeric issue number -> 'comments unavailable'"
+set_comments "" "helper[bot]" other
+out=$(QFF_TRUSTED_COMMENTERS="helper[bot] other" cr); rc=$?
+assert_eq "$rc:$out" "0:" "comments: QFF_TRUSTED_COMMENTERS override is a word list"
+out=$(QFF_TRUSTED_COMMENTERS="helper[bot]" cr); rc=$?
+assert_eq "$rc:$out" "1:comment by other" "comments: ... and replaces the default trusted list"
+set_comments "" martinciu "claude[bot]"
+out=$(QFF_TRUSTED_COMMENTERS="" cr); rc=$?
+assert_eq "$rc:$out" "1:comment by claude[bot]" "comments: QFF_TRUSTED_COMMENTERS set-but-empty distrusts every bot"
+set_comments "" martinciu
+out=$(QFF_TRUSTED_COMMENTERS="" cr); rc=$?
+assert_eq "$rc:$out" "0:" "comments: ... and the owner is always trusted"
+# The contract is rc 0 = clean, so the safe call shape is `if ! r=$(…)`.
+set_comments "" bob
+if ! r=$(cr); then v="blocked: $r"; else v="clean"; fi
+assert_eq "$v" "blocked: comment by bob" "comments: 'if ! r=\$(qff_comment_reason …)' blocks a foreign commenter"
+touch "$SHIM/comments.fail"
+if ! r=$(cr); then v="blocked: $r"; else v="clean"; fi
+assert_eq "$v" "blocked: comments unavailable" "comments: ... and an unreadable thread"
+rm -f "$SHIM/comments.fail"
+
+# ─── section: qff_skip_reason ───────────────
+echo
+echo "qff_skip_reason"
+
+new_world
+SR=0
+# fresh_co → a brand-new repo + origin per case (CO), so branch fixtures never leak.
+fresh_co() { SR=$((SR+1)); CO=$(mk_repo "$T/sr$SR" martinciu/ccpulse); ORIGIN="$T/sr$SR/github.com/martinciu/ccpulse.git"; }
+skip() { qff_skip_reason martinciu/ccpulse 547 "${CO}" "$1"; }
+J_OK=$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T10:00:00Z bug quick-fix)
+
+fresh_co
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "0:" "skip: a clean issue is eligible (rc 0, no output)"
+
+out=$(skip "$(issue_obj martinciu/ccpulse 547 someone 2026-11-01T10:00:00Z quick-fix)"); rc=$?
+assert_eq "$rc:$out" "1:author someone" "skip: foreign author -> 'author someone'"
+for lbl in factory:needs-you factory:working factory:ready; do
+  out=$(skip "$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T10:00:00Z quick-fix "$lbl")"); rc=$?
+  assert_eq "$rc:$out" "1:label $lbl" "skip: factory label -> 'label $lbl'"
+done
+out=$(skip "$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T10:00:00Z quick-fix factory-ish)"); rc=$?
+assert_eq "$rc:$out" "0:" "skip: a label that merely resembles factory:* is not a skip"
+
+printf '%s\n' "$CO" >"$SHIM/bd.fail"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:no beads" "skip: bd status fails in the checkout -> 'no beads'"
+rm -f "$SHIM/bd.fail"
+assert_contains "$(cat "$SHIM/bd.log")" "-C $CO status" "skip: beads probed with 'bd -C <checkout> status'"
+
+# The repo gh resolves inside the checkout (what issue_prepare and the run
+# will use) must be the issue's own repo.
+printf 'martinciu/other\n' >"$SHIM/repo-name"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:repo mismatch: martinciu/other" "skip: the checkout resolves to another repo -> 'repo mismatch: <x>'"
+printf 'MartinCiu/CCPulse\n' >"$SHIM/repo-name"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "0:" "skip: repo names compare case-insensitively"
+printf '' >"$SHIM/repo-name"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:repo check failed" "skip: an empty answer -> 'repo check failed'"
+rm -f "$SHIM/repo-name"; touch "$SHIM/repo-name.fail"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:repo check failed" "skip: gh repo view failing -> 'repo check failed'"
+rm -f "$SHIM/repo-name.fail"
+echo 1 >"$SHIM/repo-name.rc"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:repo check failed" "skip: gh repo view prints the right repo but exits 1 -> 'repo check failed'"
+rm -f "$SHIM/repo-name.rc"
+assert_contains "$(cat "$SHIM/gh-cwd.log")" "$(cd "$CO" && pwd -P)${TAB}repo view --json nameWithOwner -q .nameWithOwner" \
+  "skip: the repo is asked with 'gh repo view --json nameWithOwner -q .nameWithOwner' inside the checkout"
+printf 'martinciu/other\n' >"$SHIM/repo-name"
+printf '%s\n' "$CO" >"$SHIM/bd.fail"
+out=$(skip "$J_OK")
+assert_eq "$out" "no beads" "skip order: no beads before repo mismatch"
+rm -f "$SHIM/bd.fail"
+set_comments "" bob
+out=$(skip "$J_OK")
+assert_eq "$out" "repo mismatch: martinciu/other" "skip order: repo mismatch before comments"
+rm -f "$SHIM/repo-name" "$SHIM/comments.json"
+
+# The checkout must be a real directory before anything runs in it.
+out=$(qff_skip_reason martinciu/ccpulse 547 "" "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:no checkout" "skip: empty checkout argument -> 'no checkout'"
+out=$(qff_skip_reason martinciu/ccpulse 547 "$T/does-not-exist" "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:no checkout" "skip: checkout that is not a directory -> 'no checkout'"
+out=$(qff_skip_reason martinciu/ccpulse 547 "" "$(issue_obj martinciu/ccpulse 547 someone 2026-11-01T10:00:00Z quick-fix)"); rc=$?
+assert_eq "$rc:$out" "1:author someone" "skip order: author before no-checkout"
+
+# `labels` missing or not a list is an unreadable issue, not "no labels".
+for shape in 'del(.labels)' '.labels = null' '.labels = "quick-fix"'; do
+  out=$(skip "$(jq -c "$shape" <<<"$J_OK")"); rc=$?
+  assert_eq "$rc:$out" "1:issue unreadable" "skip: issue JSON with labels ($shape) -> 'issue unreadable'"
+done
+
+set_comments "" bob
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:comment by bob" "skip: foreign comment -> 'comment by bob'"
+set_comments "" martinciu "claude[bot]"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "0:" "skip: owner + claude[bot] comments -> still eligible"
+set_comments "" martinciu "claude[bot]" bob "claude[bot]"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:comment by bob" "skip: a foreign comment among trusted ones is still found"
+printf '%s' '[{"user":{"login":"martinciu"}}][{"user":{"login":"bob"}}]' >"$SHIM/comments.json"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:comment by bob" "skip: paginated comments (arrays back to back) are all read"
+printf '%s' '[{"user":null}]' >"$SHIM/comments.json"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:comment by unknown" "skip: a comment with no user is not trusted"
+( QFF_TRUSTED_COMMENTERS="helper[bot] other"; set_comments "" "helper[bot]" other
+  skip "$J_OK" >/dev/null ); assert_eq "$?" "0" "skip: QFF_TRUSTED_COMMENTERS override is a word list"
+( QFF_TRUSTED_COMMENTERS="helper[bot]"; set_comments "" "claude[bot]"
+  skip "$J_OK" >/dev/null ); assert_eq "$?" "1" "skip: ... and replaces the default trusted list"
+rm -f "$SHIM/comments.json"
+assert_contains "$(cat "$SHIM/gh.log")" "api repos/martinciu/ccpulse/issues/547/comments --paginate" \
+  "skip: comments read via 'gh api repos/<repo>/issues/<n>/comments --paginate'"
+
+fresh_co; git -C "$CO" branch 547-dst
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:local branch 547-dst" "skip: local branch 547-dst -> 'local branch 547-dst'"
+fresh_co; git -C "$CO" branch 547
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:local branch 547" "skip: local branch named exactly <n> counts"
+
+fresh_co; git -C "$CO" push -q origin main:refs/heads/547-x
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:remote branch 547-x" "skip: origin has refs/heads/547-x -> 'remote branch 547-x'"
+
+# issue_prepare names the branch just "<n>" when no slug is generated: a pushed
+# bare refs/heads/<n> (another machine, local branch deleted) must count too.
+fresh_co; git -C "$CO" push -q origin main:refs/heads/547
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:remote branch 547" "skip: origin has bare refs/heads/547 -> 'remote branch 547'"
+# ... but only that exact name: a longer number or a nested path is no match.
+fresh_co
+git -C "$CO" push -q origin main:refs/heads/5470
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "0:" "skip: origin has only refs/heads/5470 -> still eligible (no false skip)"
+git -C "$CO" push -q origin main:refs/heads/foo/547
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "0:" "skip: origin has refs/heads/5470 and refs/heads/foo/547 -> still eligible"
+
+# ls-remote runs with no prompts and a bounded ssh (launchd has no terminal).
+REAL_GIT=$(command -v git)
+GS=$(mktemp -d "$T/gitshim.XXXXXX")
+cat >"$GS/git" <<SHIM
+#!/opt/homebrew/bin/bash
+case "\$*" in *ls-remote*) { echo "SSH=\${GIT_SSH_COMMAND-<unset>}"; echo "PROMPT=\${GIT_TERMINAL_PROMPT-<unset>}"; } >"$GS/ls-remote.env" ;; esac
+exec "$REAL_GIT" "\$@"
+SHIM
+chmod +x "$GS/git"
+fresh_co
+( PATH="$GS:$PATH"; unset GIT_SSH_COMMAND GIT_TERMINAL_PROMPT; skip "$J_OK" >/dev/null )
+env_seen=$(cat "$GS/ls-remote.env" 2>/dev/null)
+assert_contains "$env_seen" "BatchMode=yes" "remote check: ssh runs in BatchMode (no password / host-key prompt)"
+assert_contains "$env_seen" "ConnectTimeout=15" "remote check: ssh connect is bounded"
+assert_contains "$env_seen" "ServerAliveInterval=15" "remote check: a dead connection is detected"
+assert_contains "$env_seen" "PROMPT=0" "remote check: GIT_TERMINAL_PROMPT=0"
+rm -f "$GS/ls-remote.env"
+( PATH="$GS:$PATH"; export GIT_SSH_COMMAND="my-ssh -v"; skip "$J_OK" >/dev/null )
+assert_contains "$(cat "$GS/ls-remote.env" 2>/dev/null)" "SSH=my-ssh -v" "remote check: a caller's own GIT_SSH_COMMAND is left alone"
+
+fresh_co; printf '%s' '[{"number":88,"headRefName":"547-y"}]' >"$SHIM/prs.json"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:open PR #88" "skip: open PR with head 547-y -> 'open PR #88'"
+printf '%s' '[{"number":89,"headRefName":"547"}]' >"$SHIM/prs.json"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:open PR #89" "skip: open PR with head exactly <n> counts"
+assert_contains "$(cat "$SHIM/gh.log")" "pr list -R martinciu/ccpulse --state open --json number,headRefName" \
+  "skip: PRs read via 'gh pr list -R <repo> --state open --json number,headRefName'"
+rm -f "$SHIM/prs.json"
+
+# Anchored matching: look-alike branches / heads must not count.
+fresh_co
+git -C "$CO" branch 5470-foo
+git -C "$CO" branch 5471
+git -C "$CO" branch x547-foo
+git -C "$CO" branch feature/547-foo   # local: no leading <n> segment
+git -C "$CO" push -q origin main:refs/heads/foo/547-z
+git -C "$CO" push -q origin main:refs/heads/5470-q
+git -C "$CO" push -q origin main:refs/heads/5471
+printf '%s' '[{"number":1,"headRefName":"5470-x"},{"number":2,"headRefName":"foo/547-y"},{"number":3,"headRefName":"x547"},{"number":4,"headRefName":"main"}]' >"$SHIM/prs.json"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "0:" "skip: look-alike local/remote branches and PR heads (5470-*, foo/547-*, x547) do not count"
+
+# A full page of open PRs may hide the issue's own: fail closed.
+fresh_co
+jq -nc '[range(1; 201) | {number: ., headRefName: "other-\(.)"}]' >"$SHIM/prs.json"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:PR check failed" "skip: 200 open PRs (the list limit) -> 'PR check failed'"
+jq -nc '[range(1; 200) | {number: ., headRefName: "other-\(.)"}]' >"$SHIM/prs.json"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "0:" "skip: 199 open PRs, none the issue's -> eligible"
+rm -f "$SHIM/prs.json"
+rm -f "$SHIM/prs.json"
+
+# Reason order: author, label, no beads, comment, local, remote, PR.
+fresh_co; git -C "$CO" branch 547-a; git -C "$CO" push -q origin main:refs/heads/547-b
+printf '%s' '[{"number":5,"headRefName":"547-c"}]' >"$SHIM/prs.json"
+set_comments "" bob
+printf '%s\n' "$CO" >"$SHIM/bd.fail"
+JB=$(issue_obj martinciu/ccpulse 547 someone 2026-11-01T10:00:00Z factory:ready)
+out=$(skip "$JB"); assert_eq "$out" "author someone" "skip order: author before label"
+JB=$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T10:00:00Z factory:ready)
+out=$(skip "$JB"); assert_eq "$out" "label factory:ready" "skip order: label before no-beads"
+JB=$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T10:00:00Z quick-fix factory:merged)
+out=$(skip "$JB"); assert_eq "$out" "label factory:merged" "skip: a factory:merged issue is never claimed again"
+out=$(skip "$J_OK"); assert_eq "$out" "no beads" "skip order: no-beads before comment"
+rm -f "$SHIM/bd.fail"
+out=$(skip "$J_OK"); assert_eq "$out" "comment by bob" "skip order: comment before edit check"
+set_graphql ".editor = $(actor mallory)"
+out=$(skip "$J_OK"); assert_eq "$out" "comment by bob" "skip order: comment before edit check (edit also present)"
+set_comments ""
+out=$(skip "$J_OK"); assert_eq "$out" "edited by mallory" "skip order: edit check before local branch"
+rm -f "$SHIM/graphql.json"
+out=$(skip "$J_OK"); assert_eq "$out" "local branch 547-a" "skip order: local branch before remote branch"
+git -C "$CO" branch -q -D 547-a
+out=$(skip "$J_OK"); assert_eq "$out" "remote branch 547-b" "skip order: remote branch before open PR"
+git -C "$CO" push -q origin --delete 547-b
+out=$(skip "$J_OK"); assert_eq "$out" "open PR #5" "skip order: open PR last"
+rm -f "$SHIM/prs.json"
+
+# Fail closed: a failing check is never "eligible".
+fresh_co
+touch "$SHIM/comments.fail"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:comments unavailable" "fail-closed: gh api comments fails -> 'comments unavailable'"
+rm -f "$SHIM/comments.fail"
+printf '%s' 'this is not json' >"$SHIM/comments.json"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:comments unavailable" "fail-closed: unparseable comments -> 'comments unavailable'"
+for bad in '' '{"message":"Not Found"}' '[][{"user":{"login":"bob"}}'; do
+  printf '%s' "$bad" >"$SHIM/comments.json"
+  out=$(skip "$J_OK"); rc=$?
+  assert_eq "$rc:$out" "1:comments unavailable" "fail-closed: comments answer '${bad:-<empty>}' -> 'comments unavailable'"
+done
+rm -f "$SHIM/comments.json"
+touch "$SHIM/graphql.fail"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "fail-closed: gh api graphql fails -> 'edit check failed'"
+rm -f "$SHIM/graphql.fail"
+set_graphql ".userContentEdits.nodes = [{editor: $(actor mallory)}]"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:edited by mallory" "skip: issue body edited by someone else -> 'edited by mallory'"
+set_graphql ".comments.nodes[0].editor = $(actor mallory)"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:comment edited by mallory" "skip: comment edited by someone else -> 'comment edited by mallory'"
+rm -f "$SHIM/graphql.json"
+touch "$SHIM/prs.fail"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:PR check failed" "fail-closed: gh pr list fails -> 'PR check failed'"
+rm -f "$SHIM/prs.fail"
+printf '%s' 'this is not json' >"$SHIM/prs.json"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:PR check failed" "fail-closed: unparseable PR list -> 'PR check failed'"
+for bad in '' '{"message":"Not Found"}'; do
+  printf '%s' "$bad" >"$SHIM/prs.json"
+  out=$(skip "$J_OK"); rc=$?
+  assert_eq "$rc:$out" "1:PR check failed" "fail-closed: PR list answer '${bad:-<empty>}' -> 'PR check failed'"
+done
+rm -f "$SHIM/prs.json"
+git -C "$CO" remote set-url origin "$T/nowhere/github.com/martinciu/ccpulse.git"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:remote check failed" "fail-closed: origin unreachable -> 'remote check failed'"
+CO="$T/notarepo"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:repo check failed" "fail-closed: checkout is not a git repo -> 'repo check failed' (gh can't tell its repo)"
+printf 'martinciu/ccpulse\n' >"$SHIM/repo-name"
+out=$(skip "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:local branch check failed" "fail-closed: ... and git can't list its branches -> 'local branch check failed'"
+rm -f "$SHIM/repo-name"
+fresh_co
+out=$(skip "this is not json"); rc=$?
+assert_eq "$rc:$out" "1:issue unreadable" "fail-closed: unparseable issue JSON -> 'issue unreadable'"
+out=$(skip ""); rc=$?
+assert_eq "$rc:$out" "1:issue unreadable" "fail-closed: empty issue JSON -> 'issue unreadable'"
+out=$(qff_skip_reason martinciu/ccpulse "5x" "$CO" "$J_OK"); rc=$?
+assert_eq "$rc:$out" "1:bad issue number" "fail-closed: non-numeric issue number -> 'bad issue number'"
+
+# ─── section: qff_edit_reason ───────────────
+echo
+echo "qff_edit_reason"
+
+new_world
+edit() { qff_edit_reason martinciu/ccpulse 547; }
+UM=$(actor mallory); UO=$(actor martinciu)
+BOT_CLAUDE='{"__typename":"Bot","login":"claude"}'
+BOT_HELPER='{"__typename":"Bot","login":"helper"}'
+# comment_with <author> <editor> <history-editor> → .comments.nodes filter
+comment_with() {
+  printf '.comments.nodes = [{author: %s, editor: %s, userContentEdits: {pageInfo: {hasNextPage: false}, nodes: [{editor: %s}]}}]' "$1" "$2" "$3"
+}
+
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "0:" "edits: never-edited issue and comments -> clean (rc 0, silent)"
+log=$(cat "$SHIM/gh.log")
+assert_contains "$log" "api graphql -f owner=martinciu -f name=ccpulse -F number=547" "edits: one 'gh api graphql' call with owner / name / number"
+assert_contains "$log" "RENAMED_TITLE_EVENT" "edits: the query asks for title renames"
+assert_contains "$log" "__typename" "edits: the query asks for the actor type (Bot vs User)"
+assert_eq "$(grep -c '^api graphql' "$SHIM/gh.log")" "1" "edits: exactly one API call"
+
+set_graphql ".editor = $UO | .userContentEdits.nodes = [{editor: $UO}, {editor: $UO}] | .timelineItems.nodes = [{actor: $UO}]"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "0:" "edits: body edited and title renamed by the owner only -> clean"
+
+set_graphql ".userContentEdits.nodes = [{editor: $UO}, {editor: $UM}]"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edited by mallory" "edits: body edit-history node by mallory -> 'edited by mallory'"
+set_graphql ".editor = $UM"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edited by mallory" "edits: body's last editor is mallory -> 'edited by mallory'"
+set_graphql ".timelineItems.nodes = [{actor: $UM}]"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edited by mallory" "edits: title renamed by mallory -> 'edited by mallory'"
+set_graphql ".userContentEdits.nodes = [{editor: $BOT_CLAUDE}]"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edited by claude[bot]" "edits: the issue body is owner-only — a bot edit is not trusted there"
+
+set_graphql "$(comment_with "$UO" "$UM" "$UM")"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:comment edited by mallory" "edits: the owner's comment edited by mallory -> 'comment edited by mallory'"
+set_graphql "$(comment_with "$UO" null "$UM")"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:comment edited by mallory" "edits: ... also when only the edit history shows mallory"
+set_graphql "$(comment_with "$UO" "$BOT_CLAUDE" "$BOT_CLAUDE")"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "0:" "edits: comment edited by Bot 'claude' -> normalised to claude[bot], trusted -> clean"
+set_graphql "$(comment_with "$UO" "$UO" "$UO")"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "0:" "edits: comment edited by the owner -> clean"
+set_graphql "$(comment_with "$UO" "$BOT_HELPER" "$BOT_HELPER")"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:comment edited by helper[bot]" "edits: an untrusted bot's comment edit -> 'comment edited by helper[bot]'"
+( QFF_TRUSTED_COMMENTERS="claude[bot] helper[bot]"; edit >/dev/null )
+assert_eq "$?" "0" "edits: QFF_TRUSTED_COMMENTERS extends who may edit a comment"
+set_graphql "$(comment_with "$UO" "$(actor claude)" "$(actor claude)")"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:comment edited by claude" "edits: a USER named claude is not the claude[bot] bot"
+
+# A null actor is a deleted account → "ghost" (never trusted). A null top-level
+# editor just means "never edited" (the clean fixture), so it is not "ghost".
+set_graphql ".userContentEdits.nodes = [{editor: null}]"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edited by ghost" "edits: body edited by a deleted user -> 'edited by ghost'"
+set_graphql ".timelineItems.nodes = [{actor: null}]"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edited by ghost" "edits: title renamed by a deleted user -> 'edited by ghost'"
+set_graphql ".comments.nodes[0].userContentEdits.nodes = [{editor: null}]"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:comment edited by ghost" "edits: comment edited by a deleted user -> 'comment edited by ghost'"
+
+# Odd node shapes are an unreadable answer, not "no edits".
+for shape in '.timelineItems.nodes = [null]' '.timelineItems.nodes = ["x"]' '.userContentEdits.nodes = [null]' '.comments.nodes = [null]' '.comments.nodes[0].userContentEdits.nodes = [null]'; do
+  set_graphql "$shape"
+  out=$(edit); rc=$?
+  assert_eq "$rc:$out" "1:edit check failed" "edits: $shape -> 'edit check failed'"
+done
+set_graphql "$(comment_with "$UO" "$BOT_CLAUDE" "$BOT_CLAUDE")"
+out=$(QFF_TRUSTED_COMMENTERS="" edit); rc=$?
+assert_eq "$rc:$out" "1:comment edited by claude[bot]" "edits: QFF_TRUSTED_COMMENTERS set-but-empty distrusts the bot's comment edit"
+
+# Truncated histories can't be proven clean.
+for where in '.userContentEdits' '.timelineItems' '.comments' '.comments.nodes[0].userContentEdits'; do
+  set_graphql "$where.pageInfo.hasNextPage = true"
+  out=$(edit); rc=$?
+  assert_eq "$rc:$out" "1:too many edits" "edits: hasNextPage on $where -> 'too many edits'"
+done
+set_graphql ".userContentEdits.pageInfo.hasNextPage = true | .userContentEdits.nodes = [{editor: $UM}]"
+out=$(edit); assert_eq "$out" "edited by mallory" "edits: a visible foreign edit is named even when the history is truncated"
+set_graphql "$(comment_with "$UO" "$UM" "$UM") | .comments.pageInfo.hasNextPage = true"
+out=$(edit); assert_eq "$out" "comment edited by mallory" "edits: a visible comment edit is named even when truncated"
+set_graphql "$(comment_with "$UO" "$UM" "$UM") | .userContentEdits.nodes = [{editor: $UM}]"
+out=$(edit); assert_eq "$out" "edited by mallory" "edits: body/title reason takes precedence over comment edits"
+
+# Fail closed.
+rm -f "$SHIM/graphql.json"; touch "$SHIM/graphql.fail"
+out=$(edit 2>&1); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "edits: gh api graphql fails (non-zero + stderr) -> 'edit check failed'"
+rm -f "$SHIM/graphql.fail"
+printf '%s' 'not json' >"$SHIM/graphql.json"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "edits: unparseable answer -> 'edit check failed'"
+printf '%s' '{"errors":[{"message":"Something went wrong"}],"data":{"repository":{"issue":null}}}' >"$SHIM/graphql.json"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "edits: GraphQL errors payload -> 'edit check failed'"
+printf '%s' '{"data":{"repository":{"issue":null}}}' >"$SHIM/graphql.json"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "edits: no such issue in the answer -> 'edit check failed'"
+printf '%s' '' >"$SHIM/graphql.json"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "edits: empty answer -> 'edit check failed'"
+set_graphql "del(.userContentEdits.pageInfo)"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "edits: missing pageInfo (can't tell if truncated) -> 'edit check failed'"
+set_graphql ".comments.nodes = null"
+out=$(edit); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "edits: comments.nodes not a list -> 'edit check failed'"
+rm -f "$SHIM/graphql.json"
+out=$(qff_edit_reason martinciu 547); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "edits: repo without an owner -> 'edit check failed'"
+out=$(qff_edit_reason martinciu/ccpulse 5x); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "edits: non-numeric issue number -> 'edit check failed'"
+
+# ─── section: qff_next_issue ────────────────
+echo
+echo "qff_next_issue"
+
+new_world
+NR="$T/next"
+CO_CCP=$(mk_repo "$NR" martinciu/ccpulse)
+CO_STR=$(mk_repo "$NR" martinciu/strava-timeline)
+CO_FIT=$(mk_repo "$NR" martinciu/fitcat)
+set_sesh ccpulse "$CO_CCP" strava "$CO_STR" fitcat "$CO_FIT"
+
+# oldest eligible wins; an older ineligible issue is skipped and logged.
+set_search \
+  "$(issue_obj martinciu/ccpulse 10 martinciu 2026-11-01T00:00:00Z quick-fix)" \
+  "$(issue_obj martinciu/strava-timeline 11 martinciu 2026-10-01T00:00:00Z quick-fix bug)" \
+  "$(issue_obj martinciu/fitcat 12 someone 2026-09-01T00:00:00Z quick-fix)"
+out=$(qff_next_issue); rc=$?
+assert_eq "$rc" "0" "next: rc 0"
+assert_eq "$out" "martinciu/strava-timeline${TAB}11${TAB}$CO_STR" \
+  "next: oldest eligible wins (older ineligible skipped)"
+assert_contains "$(cat "$QFF_LOG_DIR/factory.log")" "skip: martinciu/fitcat#12 $EM author someone" \
+  "next: logs 'skip: <repo>#<n> — <reason>' for the skipped issue"
+assert_contains "$(cat "$SHIM/gh.log")" \
+  "search issues --owner martinciu --label quick-fix --state open --archived=false --json repository,number,author,labels,createdAt --limit 100" \
+  "next: searches the owner's open quick-fix issues, archived repos excluded"
+assert_not_contains "$(cat "$SHIM/gh.log")" "issues/10/comments" "next: stops at the first eligible issue"
+
+# creation order is by createdAt, not by search order.
+set_search \
+  "$(issue_obj martinciu/ccpulse 10 martinciu 2026-11-01T00:00:00Z quick-fix)" \
+  "$(issue_obj martinciu/strava-timeline 11 martinciu 2026-10-01T00:00:00Z quick-fix)"
+out=$(qff_next_issue)
+assert_eq "$out" "martinciu/strava-timeline${TAB}11${TAB}$CO_STR" "next: sorted by createdAt, not by result order"
+
+# nothing eligible → nothing, rc 0, every skip logged.
+rm -rf "$QFF_LOG_DIR"
+set_search \
+  "$(issue_obj martinciu/ccpulse 10 martinciu 2026-11-01T00:00:00Z quick-fix factory:working)" \
+  "$(issue_obj martinciu/fitcat 12 someone 2026-09-01T00:00:00Z quick-fix)"
+out=$(qff_next_issue); rc=$?
+assert_eq "$rc:$out" "0:" "next: nothing eligible -> rc 0, empty stdout"
+log=$(cat "$QFF_LOG_DIR/factory.log")
+assert_contains "$log" "skip: martinciu/ccpulse#10 $EM label factory:working" "next: logs every skip (label)"
+assert_contains "$log" "skip: martinciu/fitcat#12 $EM author someone" "next: logs every skip (author)"
+
+# a repo with no sesh entry → 'no checkout', and the next issue is considered.
+rm -rf "$QFF_LOG_DIR"
+set_search \
+  "$(issue_obj martinciu/ghost 5 martinciu 2026-08-01T00:00:00Z quick-fix)" \
+  "$(issue_obj martinciu/ccpulse 10 martinciu 2026-11-01T00:00:00Z quick-fix)"
+out=$(qff_next_issue)
+assert_eq "$out" "martinciu/ccpulse${TAB}10${TAB}$CO_CCP" "next: an issue in a repo without a checkout is passed over"
+assert_contains "$(cat "$QFF_LOG_DIR/factory.log")" "skip: martinciu/ghost#5 $EM no checkout" "next: logs 'no checkout'"
+
+# sesh itself failing is a factory failure (rc 2), not "no checkout" for everything.
+rm -rf "$QFF_LOG_DIR"
+set_search "$(issue_obj martinciu/ccpulse 10 martinciu 2026-11-01T00:00:00Z quick-fix)"
+touch "$SHIM/sesh.fail"
+out=$(qff_next_issue); rc=$?
+assert_eq "$rc:$out" "2:" "next: sesh list fails -> rc 2, empty stdout"
+log=$(cat "$QFF_LOG_DIR/factory.log")
+assert_contains "$log" "sesh list failed" "next: ... and says why"
+assert_not_contains "$log" "no checkout" "next: ... instead of logging 'no checkout' per issue"
+rm -f "$SHIM/sesh.fail"
+
+# a fail-closed check inside the filter → the issue is skipped, not claimed.
+rm -rf "$QFF_LOG_DIR"
+set_search "$(issue_obj martinciu/ccpulse 10 martinciu 2026-11-01T00:00:00Z quick-fix)"
+touch "$SHIM/comments.fail"
+out=$(qff_next_issue); rc=$?
+assert_eq "$rc:$out" "0:" "next: comments unavailable -> nothing claimed"
+assert_contains "$(cat "$QFF_LOG_DIR/factory.log")" "skip: martinciu/ccpulse#10 $EM comments unavailable" \
+  "next: ... and the reason is logged"
+rm -f "$SHIM/comments.fail"
+
+# The candidate is re-read live before it is returned: the search index lags.
+reset_logs
+set_search \
+  "$(issue_obj martinciu/ccpulse 10 martinciu 2026-10-01T00:00:00Z quick-fix)" \
+  "$(issue_obj martinciu/strava-timeline 11 martinciu 2026-11-01T00:00:00Z quick-fix)"
+jq -c '.[0] | .state = "CLOSED"' "$SHIM/search.json" >"$SHIM/issue-live-10.json"
+out=$(qff_next_issue); rc=$?
+assert_eq "$rc:$out" "0:martinciu/strava-timeline${TAB}11${TAB}$CO_STR" \
+  "next: a candidate closed since the search -> skipped, the next one wins"
+assert_contains "$(cat "$QFF_LOG_DIR/factory.log" 2>/dev/null)" "skip: martinciu/ccpulse#10 $EM issue CLOSED" "next: ... logged 'issue <state>'"
+assert_contains "$(cat "$SHIM/gh.log" 2>/dev/null)" "issue view 10 -R martinciu/ccpulse --json number,author,labels,createdAt,state" \
+  "next: the live re-read is 'gh issue view <n> -R <repo> --json number,author,labels,createdAt,state'"
+reset_logs
+jq -c '.[0] | .state = "OPEN" | .labels += [{"name":"factory:working"}]' "$SHIM/search.json" >"$SHIM/issue-live-10.json"
+out=$(qff_next_issue); rc=$?
+assert_eq "$rc:$out" "0:martinciu/strava-timeline${TAB}11${TAB}$CO_STR" \
+  "next: a candidate labelled since the search -> the filter sees the live labels"
+assert_contains "$(cat "$QFF_LOG_DIR/factory.log" 2>/dev/null)" "skip: martinciu/ccpulse#10 $EM label factory:working" "next: ... logged"
+reset_logs
+jq -c '.[0] | .state = "OPEN" | .labels = [{"name":"enhancement"}]' "$SHIM/search.json" >"$SHIM/issue-live-10.json"
+out=$(qff_next_issue); rc=$?
+assert_eq "$rc:$out" "0:martinciu/strava-timeline${TAB}11${TAB}$CO_STR" \
+  "next: a candidate whose quick-fix label was removed since the search -> skipped"
+assert_contains "$(cat "$QFF_LOG_DIR/factory.log" 2>/dev/null)" "skip: martinciu/ccpulse#10 $EM not quick-fix" "next: ... logged 'not quick-fix'"
+reset_logs
+jq -c '.[0] | .state = "OPEN" | .labels = "quick-fix"' "$SHIM/search.json" >"$SHIM/issue-live-10.json"
+out=$(qff_next_issue)
+assert_contains "$(cat "$QFF_LOG_DIR/factory.log" 2>/dev/null)" "skip: martinciu/ccpulse#10 $EM not quick-fix" "next: live labels not a list -> skipped, never eligible"
+reset_logs
+jq -c '.[0] | .state = "OPEN" | .author.login = "someone"' "$SHIM/search.json" >"$SHIM/issue-live-10.json"
+out=$(qff_next_issue)
+assert_contains "$(cat "$QFF_LOG_DIR/factory.log" 2>/dev/null)" "skip: martinciu/ccpulse#10 $EM author someone" "next: the filter runs on the live JSON"
+reset_logs
+printf '%s' 'garbage' >"$SHIM/issue-live-10.json"
+out=$(qff_next_issue)
+assert_contains "$(cat "$QFF_LOG_DIR/factory.log" 2>/dev/null)" "skip: martinciu/ccpulse#10 $EM issue unreadable" "next: an unreadable live answer -> skipped"
+reset_logs
+jq -c '.[0] | del(.state)' "$SHIM/search.json" >"$SHIM/issue-live-10.json"
+out=$(qff_next_issue)
+assert_contains "$(cat "$QFF_LOG_DIR/factory.log" 2>/dev/null)" "skip: martinciu/ccpulse#10 $EM issue unreadable" "next: a live answer without a state -> skipped"
+rm -f "$SHIM/issue-live-10.json"
+touch "$SHIM/issue-live.fail"
+out=$(qff_next_issue 2>/dev/null); rc=$?
+assert_eq "$rc:$out" "2:" "next: the live re-read failing -> rc 2, nothing returned"
+rm -f "$SHIM/issue-live.fail"
+
+# empty result / search failures.
+printf '[]' >"$SHIM/search.json"
+out=$(qff_next_issue); rc=$?
+assert_eq "$rc:$out" "0:" "next: empty search result -> rc 0, empty stdout"
+touch "$SHIM/search.fail"
+out=$(qff_next_issue 2>/dev/null); rc=$?
+assert_eq "$rc:$out" "2:" "next: gh search fails -> rc 2, empty stdout"
+rm -f "$SHIM/search.fail"
+printf '%s' 'garbage' >"$SHIM/search.json"
+out=$(qff_next_issue 2>/dev/null); rc=$?
+assert_eq "$rc:$out" "2:" "next: unparseable search output -> rc 2, empty stdout"
+for bad in '' '{"message":"Bad credentials"}'; do
+  printf '%s' "$bad" >"$SHIM/search.json"
+  out=$(qff_next_issue 2>/dev/null); rc=$?
+  assert_eq "$rc:$out" "2:" "next: search answer '${bad:-<empty>}' -> rc 2, empty stdout"
+done
+
+# --issue: bypass the search, not the filter.
+new_world
+CO_CCP=$(mk_repo "$T/next2" martinciu/ccpulse)
+set_sesh ccpulse "$CO_CCP"
+issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T00:00:00Z bug >"$SHIM/issue-view.json"   # no quick-fix label
+set_comments 547 bob
+out=$(qff_next_issue --issue martinciu/ccpulse#547); rc=$?
+assert_eq "$rc:$out" "0:" "next: --issue with a foreign comment -> nothing (filter still runs)"
+assert_contains "$(cat "$SHIM/gh.log")" "issue view 547 -R martinciu/ccpulse --json number,author,labels,createdAt" \
+  "next: --issue reads the issue via 'gh issue view'"
+assert_not_contains "$(cat "$SHIM/gh.log")" "search" "next: --issue never runs the search"
+assert_contains "$(cat "$QFF_LOG_DIR/factory.log")" "skip: martinciu/ccpulse#547 $EM comment by bob" "next: --issue skip is logged"
+
+set_comments 547 martinciu
+out=$(qff_next_issue --issue martinciu/ccpulse#547); rc=$?
+assert_eq "$rc:$out" "0:martinciu/ccpulse${TAB}547${TAB}$CO_CCP" \
+  "next: --issue eligible -> printed (no quick-fix label / open-state requirement)"
+jq -c '.state = "CLOSED"' "$SHIM/issue-view.json" >"$SHIM/issue-view.tmp" && mv "$SHIM/issue-view.tmp" "$SHIM/issue-view.json"
+out=$(qff_next_issue --issue martinciu/ccpulse#547); rc=$?
+assert_eq "$rc:$out" "0:martinciu/ccpulse${TAB}547${TAB}$CO_CCP" "next: --issue accepts a closed issue (no state check)"
+assert_not_contains "$(cat "$SHIM/gh.log")" "createdAt,state" "next: --issue makes no second read"
+
+touch "$SHIM/issue-view.fail"
+out=$(qff_next_issue --issue martinciu/ccpulse#547 2>/dev/null); rc=$?
+assert_eq "$rc:$out" "2:" "next: --issue, gh issue view fails -> rc 2"
+rm -f "$SHIM/issue-view.fail"
+out=$(qff_next_issue --issue nonsense 2>&1); rc=$?
+assert_eq "$rc" "2" "next: --issue with a malformed argument -> rc 2"
+assert_contains "$out" "--issue" "next: ... and says what it wanted"
+out=$(qff_next_issue --issue 2>&1); rc=$?
+assert_eq "$rc" "2" "next: --issue without a value -> rc 2"
+out=$(qff_next_issue --bogus 2>&1); rc=$?
+assert_eq "$rc" "2" "next: unknown option -> rc 2"
+
+issue_obj martinciu/stranger 3 martinciu 2026-11-01T00:00:00Z >"$SHIM/issue-view.json"
+rm -rf "$QFF_LOG_DIR"
+out=$(qff_next_issue --issue martinciu/stranger#3); rc=$?
+assert_eq "$rc:$out" "0:" "next: --issue in a repo without a checkout -> nothing"
+assert_contains "$(cat "$QFF_LOG_DIR/factory.log")" "skip: martinciu/stranger#3 $EM no checkout" "next: --issue 'no checkout' is logged"
+
+# ─── section: strict mode + call shapes ─────
+# The functions run inside `x=$(…) || …` and under the caller's
+# `set -euo pipefail`, where errexit is off or fatal respectively — so each
+# failing check must be handled explicitly. The child script exercises both.
+echo
+echo "strict mode / call shapes"
+
+cat >"$T/strict.sh" <<'CHILD'
+set -euo pipefail
+source "$1"
+checkout=$2 json=$3
+r=$(qff_classify "FACTORY: merge-ready PR #3")
+echo "classify=$r"
+r=$(qff_classify "")
+echo "classify-none=$r"
+if qff_may_merge gruppo; then echo "may=yes"; else echo "may=no"; fi
+qff_may_merge ccpulse
+echo "may-ccpulse=ok"
+reason=$(qff_skip_reason martinciu/ccpulse 547 "$checkout" "$json") && rc=0 || rc=$?
+echo "skip=$rc:$reason"
+if c=$(qff_comment_reason martinciu/ccpulse 547); then echo "comment=clean"; else echo "comment=$c"; fi
+if e=$(qff_edit_reason martinciu/ccpulse 547); then echo "edit=clean"; else echo "edit=$e"; fi
+rc=0; line=$(qff_next_issue 2>/dev/null) || rc=$?
+echo "next=$rc:$line"
+CHILD
+
+new_world
+CO=$(mk_repo "$T/strict" martinciu/ccpulse)
+set_sesh ccpulse "$CO"
+set_search "$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T00:00:00Z quick-fix)"
+run_strict() { PATH="$SHIM:$ORIG_PATH" "$BASH" "$T/strict.sh" "$LIB" "$CO" "$1" 2>&1; }
+
+out=$(run_strict "$J_OK")
+assert_contains "$out" "classify=merge-ready 3" "strict: classify under set -euo pipefail"
+assert_contains "$out" "classify-none=none" "strict: classify 'none' does not trip errexit"
+assert_contains "$out" "may=no" "strict: may_merge rc 1 is catchable"
+assert_contains "$out" "may-ccpulse=ok" "strict: may_merge rc 0 leaves the script alive"
+assert_contains "$out" "skip=0:" "strict: skip_reason eligible via \$(…) && … || …"
+assert_contains "$out" "comment=clean" "strict: comment_reason clean under 'if c=\$(…)'"
+assert_contains "$out" "edit=clean" "strict: edit_reason clean under 'if e=\$(…)'"
+assert_contains "$out" "next=0:martinciu/ccpulse${TAB}547${TAB}$CO" "strict: next_issue prints the eligible issue"
+
+out=$(run_strict "$(issue_obj martinciu/ccpulse 547 someone 2026-11-01T00:00:00Z quick-fix)")
+assert_contains "$out" "skip=1:author someone" "strict: skip_reason rc 1 + reason via \$(…) || …"
+
+touch "$SHIM/comments.fail"
+out=$(run_strict "$J_OK")
+assert_contains "$out" "comment=comments unavailable" "strict: comment_reason failing gh -> reason, script survives"
+assert_contains "$out" "skip=1:comments unavailable" "strict: a failing gh inside \$(…) || … still fails closed"
+assert_contains "$out" "next=0:" "strict: next_issue with a failing check -> rc 0, nothing"
+assert_not_contains "$out" "next=0:martinciu" "strict: ... and claims nothing"
+rm -f "$SHIM/comments.fail"
+
+touch "$SHIM/prs.fail"
+out=$(run_strict "$J_OK")
+assert_contains "$out" "skip=1:PR check failed" "strict: a failing gh pr list fails closed"
+rm -f "$SHIM/prs.fail"
+
+touch "$SHIM/graphql.fail"
+out=$(run_strict "$J_OK")
+assert_contains "$out" "skip=1:edit check failed" "strict: a failing gh api graphql fails closed"
+assert_not_contains "$out" "next=0:martinciu" "strict: ... and next_issue claims nothing"
+rm -f "$SHIM/graphql.fail"
+set_graphql ".editor = $(actor mallory)"
+out=$(run_strict "$J_OK")
+assert_contains "$out" "skip=1:edited by mallory" "strict: an edit by someone else is a skip via \$(…) && … || …"
+rm -f "$SHIM/graphql.json"
+
+touch "$SHIM/search.fail"
+out=$(run_strict "$J_OK")
+assert_contains "$out" "next=2:" "strict: next_issue search failure -> rc 2, script survives"
+rm -f "$SHIM/search.fail"
+
+# ─── section: carried-over fixes ────────────
+echo
+echo "qff_may_merge / qff_comment_reason (case, empty login)"
+
+new_world
+qff_may_merge Martinciu/Dotfiles; assert_eq "$?" "1" "may_merge: repo names are case-insensitive (Martinciu/Dotfiles -> rc 1)"
+qff_may_merge GRUPPO; assert_eq "$?" "1" "may_merge: GRUPPO -> rc 1"
+( QFF_NO_MERGE="Gruppo"; qff_may_merge gruppo ); assert_eq "$?" "1" "may_merge: list words are compared case-insensitively too"
+qff_may_merge CCPulse; assert_eq "$?" "0" "may_merge: a mergeable repo stays mergeable in any case"
+printf '%s' '[{"user":{"login":"martinciu"}},{"user":{"login":""}}]' >"$SHIM/comments.json"
+out=$(qff_comment_reason martinciu/ccpulse 547); rc=$?
+assert_eq "$rc:$out" "1:comment by unknown" "comments: an empty login is foreign ('comment by unknown'), never skipped"
+printf '%s' '[{"user":{}}]' >"$SHIM/comments.json"
+out=$(qff_comment_reason martinciu/ccpulse 547); rc=$?
+assert_eq "$rc:$out" "1:comment by unknown" "comments: a user without a login -> 'comment by unknown'"
+rm -f "$SHIM/comments.json"
+
+# ─── helpers for the outcome sections ───────
+SID=0b7c3f0e-8a1d-4f2e-9c3b-5d6e7f8a9b0c   # a session id as uuidgen | tr A-Z a-z prints it
+NOTE_TITLE="quick-fix factory"
+
+# assert_order <desc> <needle …> — each needle's first line in calls.log comes
+# after the previous needle's.
+assert_order() {
+  local desc="$1" prev=0 needle ln
+  shift
+  for needle in "$@"; do
+    ln=$(grep -n -F -- "$needle" "$SHIM/calls.log" 2>/dev/null | head -n1 | cut -d: -f1)
+    if [ -z "$ln" ] || [ "$ln" -le "$prev" ]; then
+      fail=$((fail+1))
+      fail_msgs+=("FAIL  $desc"$'\n'"        '$needle' missing or out of order in:"$'\n'"$(cat "$SHIM/calls.log" 2>/dev/null)")
+      echo "  FAIL  $desc"
+      return
+    fi
+    prev=$ln
+  done
+  pass=$((pass+1)); echo "  PASS  $desc"
+}
+assert_true() {   # assert_true <desc> <command …>
+  local desc="$1"; shift
+  if "$@"; then pass=$((pass+1)); echo "  PASS  $desc"
+  else fail=$((fail+1)); fail_msgs+=("FAIL  $desc"); echo "  FAIL  $desc"; fi
+}
+logf() { cat "$SHIM/$1" 2>/dev/null; }
+flog() { cat "$QFF_LOG_DIR/factory.log" 2>/dev/null; }
+clear_fixtures() {
+  rm -f "${SHIM:?}"/*.fail "${SHIM:?}/bd-closed" "${SHIM:?}/bd-prefix" "${SHIM:?}"/issue-state-*.json \
+    "${SHIM:?}/prs-merged.json" "${SHIM:?}"/pr-view*.json "${SHIM:?}/mergeable.queue" \
+    "${SHIM:?}"/tmux-clients-* "${SHIM:?}/working.json" "${SHIM:?}"/comments*.json "${SHIM:?}/graphql.json" \
+    "${SHIM:?}/pr-head" "${SHIM:?}/default-branch" "${SHIM:?}/workflows-count" \
+    "${SHIM:?}"/merged-* "${SHIM:?}/pr-state.json" "${SHIM:?}/tmux-server" \
+    "${SHIM:?}/pr-files.json" "${SHIM:?}/pr-changed-files" "${SHIM:?}/tmux-list-clients.queue" \
+    "${SHIM:?}"/issue-live-*.json "${SHIM:?}/repo-name" "${SHIM:?}/gh.hook" \
+    "${SHIM:?}/repo-name.rc" "${SHIM:?}/issue-state.rc"
+}
+# claimed_issue → the world's default live issue: open, a claimed quick-fix
+# (what the gate re-reads); per-issue issue-state-<n>.json still wins.
+claimed_issue() {
+  printf '%s' '{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:working"}]}' >"$SHIM/issue-state.json"
+}
+
+# ─── section: run records ───────────────────
+echo
+echo "qff_record_write / qff_record_get / qff_record_delete"
+
+new_world
+REC="$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json"
+rget() { qff_record_get martinciu/ccpulse 547 "$1"; }
+qff_record_write martinciu/ccpulse 547 checkout=/x/co project=ccpulse branch=547-fix worktree=/x/wt \
+  session_id="$SID" pr= started=1764800000 outcome=running bead=ccpulse-547; rc=$?
+assert_eq "$rc" "0" "record: write -> rc 0"
+assert_eq "$(ls -A "$QFF_STATE_DIR/runs")" "martinciu__ccpulse__547.json" \
+  "record: one file runs/<owner>__<repo>__<n>.json, no temp file left behind"
+got=""
+for k in repo n checkout project branch worktree session_id pr started outcome bead; do got+="$k=$(rget "$k");"; done
+assert_eq "$got" "repo=martinciu/ccpulse;n=547;checkout=/x/co;project=ccpulse;branch=547-fix;worktree=/x/wt;session_id=$SID;pr=;started=1764800000;outcome=running;bead=ccpulse-547;" \
+  "record: every field round-trips (repo and n come from the arguments)"
+out=$(rget pr); rc=$?
+assert_eq "$rc:$out" "0:" "record: an empty field -> rc 0, nothing printed"
+out=$(rget nosuchkey); rc=$?
+assert_eq "$rc:$out" "0:" "record: a field never written -> rc 0, nothing printed"
+ino1=$(stat -f %i "$REC")
+qff_record_write martinciu/ccpulse 547 pr=12 outcome=needs-you; rc=$?
+assert_eq "$rc:$(rget pr):$(rget outcome):$(rget branch):$(rget bead)" "0:12:needs-you:547-fix:ccpulse-547" \
+  "record: an update changes only the named fields"
+ino2=$(stat -f %i "$REC")
+assert_true "record: an update replaces the file (temp file + mv), never rewrites it in place" [ "$ino1" != "$ino2" ]
+assert_eq "$(ls -A "$QFF_STATE_DIR/runs")" "martinciu__ccpulse__547.json" "record: ... and leaves no temp file"
+weird='a "quoted" $(touch '"$T"'/pwned) `id` back\slash'
+qff_record_write martinciu/ccpulse 547 worktree="$weird"
+assert_eq "$(rget worktree)" "$weird" "record: values are stored literally (quotes, \$(…), backslashes)"
+assert_true "record: ... and nothing in them runs" [ ! -e "$T/pwned" ]
+assert_eq "$(jq -r '[.[] | type] | unique | join(",")' "$REC")" "string" "record: every value is a JSON string"
+out=$(qff_record_get martinciu/ccpulse 999 branch); rc=$?
+assert_eq "$rc:$out" "1:" "record: no record -> rc 1, nothing printed"
+before=$(cat "$REC")
+for bad in bogus=1 outcome=done repo=x/y n=1 noequals; do
+  qff_record_write martinciu/ccpulse 547 pr=13 "$bad" 2>/dev/null; rc=$?
+  assert_eq "$rc:$(cat "$REC")" "1:$before" "record: field '$bad' is refused and the record is untouched"
+done
+for id in "../etc 547" "martinciu/../x 547" "martinciu/ccpulse/x 547" "martinciu/ccpulse 5x" "martinciu/ccpulse -1"; do
+  # shellcheck disable=SC2086
+  qff_record_write $id outcome=running 2>/dev/null; rc=$?
+  assert_eq "$rc" "1" "record: bad id '$id' -> rc 1"
+done
+assert_eq "$(ls -A "$QFF_STATE_DIR/runs")" "martinciu__ccpulse__547.json" "record: ... and bad ids write nothing"
+printf 'not json' >"$QFF_STATE_DIR/runs/martinciu__ccpulse__548.json"
+qff_record_write martinciu/ccpulse 548 outcome=running 2>/dev/null; rc=$?
+assert_eq "$rc:$(cat "$QFF_STATE_DIR/runs/martinciu__ccpulse__548.json")" "1:not json" \
+  "record: an unreadable record is never overwritten"
+out=$(qff_record_get martinciu/ccpulse 548 outcome); rc=$?
+assert_eq "$rc:$out" "1:" "record: an unreadable record reads as missing (rc 1)"
+: >"$QFF_STATE_DIR/runs/martinciu__ccpulse__548.json"
+qff_record_write martinciu/ccpulse 548 outcome=running 2>/dev/null; rc=$?
+assert_eq "$rc:$(wc -c <"$QFF_STATE_DIR/runs/martinciu__ccpulse__548.json" | tr -d ' ')" "1:0" \
+  "record: an empty record file is unreadable too (never overwritten)"
+out=$(qff_record_get martinciu/ccpulse 548 outcome); rc=$?
+assert_eq "$rc:$out" "1:" "record: ... and reads as missing"
+qff_record_delete martinciu/ccpulse 547; rc=$?
+assert_true "record: delete -> rc 0, the file is gone" test "$rc" = 0 -a ! -e "$REC"
+out=$(rget branch); rc=$?
+assert_eq "$rc:$out" "1:" "record: ... and reads as missing"
+qff_record_delete martinciu/ccpulse 547; assert_eq "$?" "0" "record: deleting a missing record is fine"
+qff_record_delete ../etc 547; assert_eq "$?" "1" "record: delete with a bad id -> rc 1"
+
+# ─── section: qff_notify ────────────────────
+echo
+echo "qff_notify"
+
+new_world
+EVIL='x" & (do shell script "touch '"$T"'/pwned") & "'
+out=$(qff_notify "$NOTE_TITLE" "$EVIL"); rc=$?
+assert_eq "$rc:$out" "0:" "notify: rc 0, silent"
+assert_eq "$(logf osascript.e)" $'on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv) sound name "Glass"\nend run' \
+  "notify: the AppleScript program is constant — title and text are never inside it"
+assert_eq "$(logf osascript.args)" "$NOTE_TITLE"$'\n'"$EVIL" "notify: title and text reach osascript only as argv items"
+touch "$SHIM/osascript.fail"
+out=$(qff_notify t x 2>&1); rc=$?
+assert_eq "$rc:$out" "0:" "notify: osascript failing -> still rc 0, silent"
+assert_contains "$(flog)" "notify failed" "notify: ... and the failure is logged"
+
+# ─── section: qff_needs_you ─────────────────
+echo
+echo "qff_needs_you"
+
+new_world
+NCO=$(mk_repo "$T/ny" martinciu/ccpulse)
+set_sesh ccpulse "$NCO"
+ny() { qff_needs_you martinciu/ccpulse 547 "$@"; }
+comment_line() { grep '^issue comment' "$SHIM/gh.log" 2>/dev/null; }
+
+reset_logs
+out=$(ny factory:needs-you "Smoke test not run: tui" "$NCO" 547-fix "$SID" 12); rc=$?
+assert_eq "$rc:$out" "0:" "needs-you: rc 0, nothing on stdout"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --add-label factory:needs-you" \
+  "needs-you: adds the factory:needs-you label"
+assert_eq "$(grep -c '^issue comment' "$SHIM/gh.log")" "1" "needs-you: exactly one issue comment"
+assert_eq "$(comment_line)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: Smoke test not run: tui $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "needs-you: comment '🏭 quickfix-factory: <reason> — <PR link>'"
+assert_contains "$(logf s.log)" "argv: [ccpulse] [547-fix]" "needs-you: s <project> <branch> (project = the checkout's sesh name)"
+assert_contains "$(logf s.log)" "S_NO_ATTACH=1" "needs-you: s runs with S_NO_ATTACH=1"
+assert_contains "$(logf s.log)" "S_CLAUDE_CMD=claude --resume $SID" "needs-you: S_CLAUDE_CMD resumes the stopped session"
+assert_eq "$(logf osascript.args)" "$NOTE_TITLE"$'\n'"martinciu/ccpulse#547: Smoke test not run: tui $EM tmux ccpulse/547-fix" \
+  "needs-you: notification '<repo>#<n>: <reason> — tmux <project>/<branch>'"
+assert_order "needs-you: label, then comment, then tmux, then notification" \
+  "gh issue edit 547" "gh issue comment 547" "s ccpulse 547-fix" "osascript"
+
+reset_logs
+out=$(ny factory:ready "ready to merge" "$NCO" 547-fix "$SID" 12); rc=$?
+assert_eq "$rc:$out" "0:" "ready: rc 0"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --add-label factory:ready" "ready: adds factory:ready"
+assert_not_contains "$(logf gh.log)" "issue comment" "ready: no comment"
+assert_contains "$(logf s.log)" "argv: [ccpulse] [547-fix]" "ready: still opens the tmux resume"
+assert_eq "$(logf osascript.args)" "$NOTE_TITLE"$'\n'"martinciu/ccpulse#547: ready to merge $EM tmux ccpulse/547-fix" "ready: notifies"
+
+for p in - "" 12abc "12 3" "../12"; do
+  reset_logs
+  ny factory:needs-you "CI is red" "$NCO" 547-fix "$SID" "$p" >/dev/null
+  assert_eq "$(comment_line)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: CI is red" \
+    "needs-you: PR '$p' -> comment without a link"
+done
+
+reset_logs
+ny factory:needs-you $'line one\nline two' "$NCO" 547-fix "$SID" - >/dev/null
+assert_eq "$(comment_line)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: line one line two" \
+  "needs-you: a multi-line reason becomes one line"
+
+# The run's text can't flood the issue or notify anyone: 300 characters at
+# most (… marks a cut), and every @ is followed by a zero-width space.
+ZW=$(printf '\xe2\x80\x8b')
+x300=$(printf 'x%.0s' {1..300})
+reset_logs
+ny factory:needs-you "${x300}yyyy" "$NCO" 547-fix "$SID" 12 >/dev/null
+assert_eq "$(comment_line)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: ${x300}… $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "needs-you: a reason over 300 characters is cut to 300 + '…' (the PR link stays)"
+reset_logs
+ny factory:needs-you "$x300" "$NCO" 547-fix "$SID" - >/dev/null
+assert_eq "$(comment_line)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: $x300" \
+  "needs-you: exactly 300 characters -> kept whole, no '…'"
+e300=$(printf 'é%.0s' {1..300})
+reset_logs
+ny factory:needs-you "${e300}é" "$NCO" 547-fix "$SID" - >/dev/null
+assert_eq "$(comment_line)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: ${e300}…" \
+  "needs-you: the cap counts characters, not bytes (301 × é -> 300 + '…')"
+reset_logs
+ny factory:needs-you "ping @martinciu and @acme/team, mail a@b.c" "$NCO" 547-fix "$SID" - >/dev/null
+assert_eq "$(comment_line)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: ping @${ZW}martinciu and @${ZW}acme/team, mail a@${ZW}b.c" \
+  "needs-you: every @ in the reason is defused with a zero-width space"
+assert_not_contains "$(comment_line)" "@martinciu" "needs-you: ... so no @mention survives"
+x299=$(printf 'x%.0s' {1..299})
+reset_logs
+ny factory:needs-you "${x299}@abc" "$NCO" 547-fix "$SID" - >/dev/null
+assert_eq "$(comment_line)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: ${x299}@${ZW}…" \
+  "needs-you: cut first, then defused (the zero-width space doesn't count)"
+
+# Untrusted text never becomes code.
+reset_logs
+ny factory:needs-you "$EVIL" "$NCO" 547-fix "$SID" 12 >/dev/null
+assert_not_contains "$(logf osascript.e)" "do shell script" "needs-you: the reason never reaches the AppleScript source (-e)"
+assert_eq "$(sed -n 2p "$SHIM/osascript.args")" "martinciu/ccpulse#547: $EVIL $EM tmux ccpulse/547-fix" \
+  "needs-you: ... it is passed as an argv item"
+assert_true "needs-you: ... and nothing ran" [ ! -e "$T/pwned" ]
+
+for bad in abc '$(touch x)' "$(printf '%s' "$SID" | tr a-f A-F)" "$SID; touch x" "${SID}0" "" -; do
+  reset_logs
+  ny factory:needs-you "r" "$NCO" 547-fix "$bad" 12 >/dev/null
+  assert_eq "$(logf s.log)" "" "needs-you: session id '$bad' is not a UUID -> no tmux resume"
+done
+assert_eq "$(sed -n 2p "$SHIM/osascript.args")" "martinciu/ccpulse#547: r" "needs-you: no tmux -> the notification drops the tmux part"
+assert_contains "$(flog)" "no tmux" "needs-you: ... and the log says why"
+
+for b in - "" 999-other main --help "547-fix; x" "547-../x"; do
+  reset_logs
+  ny factory:needs-you "r" "$NCO" "$b" "$SID" 12 >/dev/null
+  assert_eq "$(logf s.log)" "" "needs-you: branch '$b' -> no tmux resume"
+done
+
+reset_logs
+ny factory:needs-you "r" "$T/elsewhere" 547-fix "$SID" 12 >/dev/null
+assert_eq "$(logf s.log)" "" "needs-you: a checkout without a sesh entry -> no tmux resume"
+assert_eq "$(sed -n 2p "$SHIM/osascript.args")" "martinciu/ccpulse#547: r" "needs-you: ... notification without the tmux part"
+
+touch "$SHIM/s.fail"; reset_logs
+out=$(ny factory:needs-you "r" "$NCO" 547-fix "$SID" 12 2>&1); rc=$?
+assert_eq "$rc:$out" "0:" "needs-you: s failing -> still rc 0, silent"
+assert_eq "$(sed -n 2p "$SHIM/osascript.args")" "martinciu/ccpulse#547: r" "needs-you: ... notification without the tmux part"
+assert_contains "$(flog)" "tmux resume failed" "needs-you: ... and the failure is logged"
+rm -f "$SHIM/s.fail"
+
+touch "$SHIM/add-label.fail"; reset_logs
+out=$(ny factory:needs-you "r" "$NCO" 547-fix "$SID" 12 2>&1); rc=$?
+assert_eq "$rc:$out" "1:" "needs-you: the label can't be added -> rc 1"
+assert_contains "$(logf gh.log)" "issue comment" "needs-you: ... the comment is still posted"
+assert_contains "$(logf s.log)" "--resume $SID" "needs-you: ... the tmux resume still opens"
+assert_contains "$(logf calls.log)" "osascript" "needs-you: ... and the owner is still notified"
+rm -f "$SHIM/add-label.fail"
+
+touch "$SHIM/comment.fail" "$SHIM/osascript.fail"; reset_logs
+out=$(ny factory:needs-you "r" "$NCO" 547-fix "$SID" 12 2>&1); rc=$?
+assert_eq "$rc:$out" "0:" "needs-you: comment and notification failing -> still rc 0"
+rm -f "$SHIM/comment.fail" "$SHIM/osascript.fail"
+
+for lbl in factory:working "" quick-fix; do
+  reset_logs
+  ny "$lbl" "r" "$NCO" 547-fix "$SID" 12 >/dev/null 2>&1; rc=$?
+  assert_eq "$rc:$(logf gh.log)" "1:" "needs-you: label '$lbl' is refused before any gh call"
+done
+reset_logs
+qff_needs_you martinciu 547 factory:needs-you "r" "$NCO" 547-fix "$SID" 12 >/dev/null 2>&1; rc=$?
+assert_eq "$rc:$(logf gh.log)" "1:" "needs-you: a repo without an owner is refused"
+qff_needs_you martinciu/ccpulse 5x factory:needs-you "r" "$NCO" 547-fix "$SID" 12 >/dev/null 2>&1; rc=$?
+assert_eq "$rc:$(logf gh.log)" "1:" "needs-you: a non-numeric issue is refused"
+
+# ─── section: qff_recover_orphans ───────────
+echo
+echo "qff_recover_orphans"
+
+new_world
+OCO=$(mk_repo "$T/orph" martinciu/ccpulse)
+set_sesh ccpulse "$OCO"
+orphan_547() {
+  printf '%s' '[{"repository":{"nameWithOwner":"martinciu/ccpulse"},"number":547}]' >"$SHIM/working.json"
+  printf '%s' '{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:working"}]}' >"$SHIM/issue-state-547.json"
+}
+orphan_547
+qff_record_write martinciu/ccpulse 547 checkout="$OCO" project=ccpulse branch=547-fix \
+  session_id="$SID" pr=12 started=1764800000 outcome=running
+reset_logs
+out=$(qff_recover_orphans); rc=$?
+assert_eq "$rc:$out" "0:" "orphans: rc 0, nothing on stdout"
+log=$(logf gh.log)
+assert_contains "$log" "search issues --owner martinciu --label factory:working" "orphans: searches the owner's factory:working issues"
+assert_contains "$log" "issue view 547 -R martinciu/ccpulse --json state,labels" "orphans: confirms the label on the issue itself (the search index lags)"
+assert_contains "$log" "issue edit 547 -R martinciu/ccpulse --add-label factory:needs-you" "orphans: labels the issue factory:needs-you"
+assert_eq "$(comment_line)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: previous run interrupted $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "orphans: needs-you with reason 'previous run interrupted' (+ the record's PR)"
+assert_contains "$(logf s.log)" "argv: [ccpulse] [547-fix]" "orphans: tmux resume on the record's branch"
+assert_contains "$(logf s.log)" "S_CLAUDE_CMD=claude --resume $SID" "orphans: ... with the record's session id"
+assert_contains "$log" "issue edit 547 -R martinciu/ccpulse --remove-label factory:working" "orphans: factory:working is removed"
+assert_order "orphans: needs-you comes before factory:working is removed" \
+  "--add-label factory:needs-you" "--remove-label factory:working"
+assert_eq "$(qff_record_get martinciu/ccpulse 547 outcome)" "needs-you" \
+  "orphans: the record's outcome becomes needs-you (the janitor can clean it up later)"
+
+# Already reported (outcome needs-you / ready): only retry the label removal.
+for oc in needs-you ready; do
+  qff_record_write martinciu/ccpulse 547 outcome="$oc"
+  reset_logs
+  qff_recover_orphans >/dev/null
+  log=$(logf gh.log)
+  assert_contains "$log" "--add-label factory:$oc" "orphans: record already '$oc' -> its label is (re-)added"
+  assert_not_contains "$log" "issue comment" "orphans: record already '$oc' -> no second comment"
+  assert_eq "$(logf s.log)" "" "orphans: record already '$oc' -> no second tmux resume"
+  assert_contains "$log" "--remove-label factory:working" "orphans: record already '$oc' -> factory:working removal retried"
+done
+
+qff_record_delete martinciu/ccpulse 547
+reset_logs
+qff_recover_orphans >/dev/null
+assert_eq "$(qff_record_get martinciu/ccpulse 547 outcome):$(qff_record_get martinciu/ccpulse 547 checkout)" "needs-you:$OCO" \
+  "orphans: no record -> one is written (checkout from sesh, outcome needs-you)"
+assert_eq "$(comment_line)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: previous run interrupted" \
+  "orphans: no record -> comment without a PR link"
+assert_eq "$(logf s.log)" "" "orphans: no record -> no branch, no session -> no tmux resume"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "orphans: no record -> factory:working still removed"
+
+qff_record_write martinciu/ccpulse 547 checkout="$OCO" branch=547-fix session_id="$SID" outcome=running
+printf '%s' '{"state":"OPEN","labels":[{"name":"quick-fix"}]}' >"$SHIM/issue-state-547.json"
+reset_logs
+qff_recover_orphans >/dev/null; rc=$?
+assert_eq "$rc" "0" "orphans: the issue no longer has factory:working (stale search) -> rc 0"
+assert_not_contains "$(logf gh.log)" "issue edit" "orphans: ... and nothing is done to it"
+assert_eq "$(qff_record_get martinciu/ccpulse 547 outcome)" "running" "orphans: ... record untouched"
+printf '%s' '{"state":"CLOSED","labels":[{"name":"factory:working"}]}' >"$SHIM/issue-state-547.json"
+reset_logs
+qff_recover_orphans >/dev/null
+assert_not_contains "$(logf gh.log)" "issue edit" "orphans: a closed issue -> left alone"
+orphan_547
+touch "$SHIM/issue-state.fail"; reset_logs
+qff_recover_orphans >/dev/null; rc=$?
+assert_eq "$rc" "0" "orphans: issue unreadable -> rc 0 (retried next pass)"
+assert_not_contains "$(logf gh.log)" "issue edit" "orphans: ... and nothing is done to it"
+assert_contains "$(flog)" "orphan martinciu/ccpulse#547" "orphans: ... and it is logged"
+rm -f "$SHIM/issue-state.fail"
+
+touch "$SHIM/add-label.fail"; reset_logs
+qff_recover_orphans >/dev/null
+assert_not_contains "$(logf gh.log)" "--remove-label" "orphans: needs-you label failed -> factory:working kept (retried next pass)"
+assert_eq "$(grep -c '^issue comment' "$SHIM/gh.log")" "1" "orphans: ... the owner is still told, once"
+assert_eq "$(qff_record_get martinciu/ccpulse 547 outcome)" "needs-you" "orphans: ... and the record is marked told (needs-you)"
+reset_logs
+qff_recover_orphans >/dev/null
+assert_eq "$(grep -c '^issue comment' "$SHIM/gh.log")" "0" "orphans: label still failing next pass -> no second comment"
+assert_not_contains "$(logf gh.log)" "--remove-label" "orphans: ... and factory:working still kept"
+rm -f "$SHIM/add-label.fail"; reset_logs
+qff_recover_orphans >/dev/null
+assert_order "orphans: once the label works -> needs-you added, then factory:working removed" \
+  "--add-label factory:needs-you" "--remove-label factory:working"
+assert_eq "$(grep -c '^issue comment' "$SHIM/gh.log")" "0" "orphans: ... still without a second comment"
+
+orphan_547
+qff_record_write martinciu/ccpulse 547 outcome=running
+touch "$SHIM/remove-label.fail"; reset_logs
+qff_recover_orphans >/dev/null; rc=$?
+assert_eq "$rc:$(qff_record_get martinciu/ccpulse 547 outcome)" "0:needs-you" "orphans: removal failing -> rc 0, record already needs-you"
+assert_contains "$(flog)" "factory:working" "orphans: ... and the failed removal is logged"
+rm -f "$SHIM/remove-label.fail"; reset_logs
+qff_recover_orphans >/dev/null
+assert_eq "$(grep -c '^issue comment' "$SHIM/gh.log")" "0" "orphans: the next pass retries only the removal (no second comment)"
+
+# Already merged by the factory (the pass died after the merge, or couldn't
+# remove factory:working): only factory:working comes off, no hand-off.
+orphan_547
+printf '%s' '{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:working"},{"name":"factory:merged"}]}' >"$SHIM/issue-state-547.json"
+qff_record_write martinciu/ccpulse 547 checkout="$OCO" branch=547-fix session_id="$SID" pr=12 outcome=running
+touch "$SHIM/remove-label.fail"; reset_logs
+qff_recover_orphans >/dev/null; rc=$?
+assert_eq "$rc:$(qff_record_get martinciu/ccpulse 547 outcome)" "0:running" "orphans: already factory:merged, removal failing -> rc 0, record kept"
+assert_contains "$(flog)" "orphan martinciu/ccpulse#547: already merged $EM removing factory:working failed" "orphans: ... logged"
+rm -f "$SHIM/remove-label.fail"; reset_logs
+qff_recover_orphans >/dev/null; rc=$?
+log=$(logf gh.log)
+assert_eq "$rc" "0" "orphans: already factory:merged -> rc 0"
+assert_contains "$log" "issue edit 547 -R martinciu/ccpulse --remove-label factory:working" "orphans: already factory:merged -> factory:working removed"
+assert_not_contains "$log" "--add-label" "orphans: already factory:merged -> no hand-off label"
+assert_not_contains "$log" "issue comment" "orphans: already factory:merged -> no comment"
+assert_eq "$(logf s.log)" "" "orphans: already factory:merged -> no tmux resume"
+qff_record_get martinciu/ccpulse 547 outcome >/dev/null 2>&1; assert_eq "$?" "1" "orphans: already factory:merged -> its run record is deleted"
+assert_contains "$(flog)" "orphan martinciu/ccpulse#547: already merged $EM factory:working removed" "orphans: ... logged"
+
+touch "$SHIM/working.fail"; reset_logs
+out=$(qff_recover_orphans); rc=$?
+assert_eq "$rc:$out" "2:" "orphans: gh search fails -> rc 2"
+assert_eq "$(grep -vc '^search issues' "$SHIM/gh.log")" "0" "orphans: ... and no other gh call"
+rm -f "$SHIM/working.fail"
+for bad in 'garbage' '{"message":"Bad credentials"}' ''; do
+  printf '%s' "$bad" >"$SHIM/working.json"
+  out=$(qff_recover_orphans); rc=$?
+  assert_eq "$rc:$out" "2:" "orphans: search answer '${bad:-<empty>}' -> rc 2"
+done
+printf '[]' >"$SHIM/working.json"; reset_logs
+out=$(qff_recover_orphans); rc=$?
+assert_eq "$rc:$(grep -vc '^search issues' "$SHIM/gh.log")" "0:0" "orphans: none -> rc 0, nothing else asked"
+
+# ─── section: qff_merge_gate ────────────────
+echo
+echo "qff_merge_gate"
+
+new_world
+claimed_issue
+QFF_MERGEABLE_WAIT=0
+GW=$(mk_repo "$T/gate" martinciu/ccpulse)     # stands in for the run's worktree
+git -C "$GW" switch -q -c 547-fix
+git -C "$GW" -c user.name=t -c user.email=t@t commit -q --allow-empty -m fix
+GSHA=$(git -C "$GW" rev-parse HEAD)
+NOW=$(date +%s)
+STARTED=$((NOW - 60))
+iso() { jq -nr --argjson e "$1" '$e | todate'; }
+# set_pr [jq-filter] → the PR as `gh pr view` shows it: open, same-repo, by the
+# owner, into main (the repo's default), created now, mergeable, head = the
+# worktree's HEAD. The filter says what differs.
+set_pr() {
+  jq -nc --arg sha "$GSHA" --arg c "$(iso "$NOW")" \
+    '{state:"OPEN", isDraft:false, headRefOid:$sha, headRefName:"547-fix", baseRefName:"main", isCrossRepository:false,
+      author:{login:"martinciu", is_bot:false}, createdAt:$c, mergeable:"MERGEABLE"} | '"${1:-.}" \
+    >"$SHIM/pr-view.json"
+}
+# set_checks <rc> <stdout> [stderr] → what `gh pr checks` answers; no_checks →
+# the real tool's answer when no check is registered.
+set_checks() { printf '%s' "$1" >"$SHIM/checks.rc"; printf '%s' "$2" >"$SHIM/checks.out"; printf '%s' "${3-}" >"$SHIM/checks.err"; }
+no_checks() { rm -f "$SHIM/checks.rc" "$SHIM/checks.out" "$SHIM/checks.err"; }
+GREEN='[{"bucket":"pass"},{"bucket":"skipping"},{"bucket":"pass"}]'
+gate() { qff_merge_gate "${GREPO:-martinciu/ccpulse}" 547 12 "${GWT:-$GW}" 547-fix "$STARTED" "${1-}"; }
+# The CLI's call shape: a merge only ever follows a passing gate, and merges
+# exactly the head the gate verified (its stdout).
+gate_then_merge() {
+  local r
+  if ! r=$(gate "${1-}"); then echo "blocked: $r"; return 1; fi
+  qff_merge "${GREPO:-martinciu/ccpulse}" 547 12 "$GW" 547-fix ccpulse-547 "$r" >/dev/null
+  echo merged
+}
+# gate_case <jq-filter> <reason> <desc> — through the call shape: blocked with
+# <reason>, no merge, and nothing asked of gh after the PR read.
+gate_case() {
+  set_pr "$1"; reset_logs
+  out=$(gate_then_merge "no CI configured"); rc=$?
+  assert_eq "$rc:$out" "1:blocked: $2" "gate: $3 -> '$2'"
+  assert_not_contains "$(logf gh.log)" "pr merge" "gate: $3 -> no pr merge"
+  assert_not_contains "$(logf gh.log)" "pr checks" "gate: $3 -> decided before the checks are read"
+}
+
+set_pr; set_checks 0 "$GREEN"; reset_logs
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: all green -> pass (rc 0 + the verified head oid)"
+log=$(logf gh.log)
+assert_contains "$log" "pr view 12 -R martinciu/ccpulse --json state,isDraft,headRefOid,headRefName,baseRefName,isCrossRepository,author,createdAt,mergeable" \
+  "gate: one 'gh pr view' with every field the PR checks need"
+assert_contains "$log" "api repos/martinciu/ccpulse/pulls/12/files --paginate" "gate: the PR's files from REST, every page"
+assert_contains "$log" "api repos/martinciu/ccpulse/pulls/12 --jq .changed_files" "gate: ... checked against the PR's changed_files"
+assert_contains "$log" "repo view martinciu/ccpulse --json defaultBranchRef --jq .defaultBranchRef.name" \
+  "gate: the repo's default branch from 'gh repo view'"
+assert_eq "$(grep -c '^pr view' "$SHIM/gh.log")" "1" "gate: ... and only one PR read while mergeable is known"
+assert_contains "$log" "pr checks 12 -R martinciu/ccpulse --json bucket" "gate: checks via 'gh pr checks <pr> -R <repo> --json bucket'"
+assert_contains "$log" "api repos/martinciu/ccpulse/issues/547/comments --paginate" "gate: re-reads the issue's comments"
+assert_contains "$log" "api graphql" "gate: re-reads the issue's edit history"
+assert_not_contains "$log" "pr merge" "gate: never merges by itself"
+
+reset_logs
+out=$(GREPO=martinciu/gruppo gate_then_merge); rc=$?
+assert_eq "$rc:$out" "1:blocked: no-merge repo" "gate: no-merge repo (martinciu/gruppo) -> 'no-merge repo'"
+assert_eq "$(logf gh.log)" "" "gate: no-merge repo -> decided before any gh call (no pr merge)"
+out=$(GREPO=Martinciu/Dotfiles gate); rc=$?
+assert_eq "$rc:$out" "1:no-merge repo" "gate: the no-merge list ignores case"
+
+# The gate re-reads the issue itself, first: still open, still a claimed
+# quick-fix, not handed to the owner in the meantime.
+set_pr; set_checks 0 "$GREEN"; reset_logs
+gate >/dev/null
+assert_order "gate: reads the issue ('gh issue view <n> -R <repo> --json state,labels') before the PR" \
+  "gh issue view 547 -R martinciu/ccpulse --json state,labels" "gh pr view 12"
+L_QW='{"name":"quick-fix"},{"name":"factory:working"}'
+issue_case() {   # issue_case <issue-view answer> <reason> <desc>
+  printf '%s' "$1" >"$SHIM/issue-state-547.json"
+  set_pr; set_checks 0 "$GREEN"; reset_logs
+  out=$(gate_then_merge "no CI configured"); rc=$?
+  assert_eq "$rc:$out" "1:blocked: $2" "gate: $3 -> '$2'"
+  assert_not_contains "$(logf gh.log)" "pr merge" "gate: $3 -> no pr merge"
+  assert_not_contains "$(logf gh.log)" "pr view" "gate: $3 -> decided before the PR is read"
+  rm -f "$SHIM/issue-state-547.json"
+}
+issue_case "{\"state\":\"CLOSED\",\"labels\":[$L_QW]}" "issue CLOSED" "the issue was closed meanwhile"
+issue_case '{"state":"OPEN","labels":[{"name":"factory:working"}]}' "issue not quick-fix" "quick-fix removed"
+issue_case '{"state":"OPEN","labels":[{"name":"quick-fix"}]}' "issue not claimed" "factory:working removed"
+issue_case "{\"state\":\"OPEN\",\"labels\":[$L_QW,{\"name\":\"factory:needs-you\"}]}" \
+  "issue labelled factory:needs-you" "the issue was handed to the owner"
+issue_case "{\"state\":\"OPEN\",\"labels\":[$L_QW,{\"name\":\"factory:ready\"}]}" \
+  "issue labelled factory:ready" "the issue was marked ready"
+issue_case "{\"state\":\"OPEN\",\"labels\":[$L_QW,{\"name\":\"factory:merged\"}]}" \
+  "issue labelled factory:merged" "the issue was already merged by the factory"
+issue_case '{"state":"OPEN"}' "issue unavailable" "an answer without labels"
+issue_case "{\"labels\":[$L_QW]}" "issue unavailable" "an answer without a state"
+issue_case 'not json' "issue unavailable" "a garbage answer"
+touch "$SHIM/issue-state.fail"
+issue_case "{}" "issue unavailable" "gh issue view failing"
+rm -f "$SHIM/issue-state.fail"
+echo 1 >"$SHIM/issue-state.rc"
+issue_case "{\"state\":\"OPEN\",\"labels\":[$L_QW]}" "issue unavailable" "gh issue view answering, then exiting 1"
+rm -f "$SHIM/issue-state.rc"
+
+# The PR must belong to this run (the model's PR number is untrusted).
+gate_case '.headRefName = "999-other"' "PR head 999-other" "a green PR whose head is another branch (an unrelated PR)"
+gate_case '.headRefName = "547-fix-2"' "PR head 547-fix-2" "head must equal the run's branch exactly"
+gate_case '.isCrossRepository = true' "PR from fork" "a PR from a fork"
+gate_case '.isCrossRepository = null' "PR from fork" "unknown cross-repo state"
+gate_case '.author.login = "mallory"' "PR author mallory" "a PR by someone else"
+gate_case ".createdAt = \"$(iso $((STARTED - 301)))\"" "PR predates run" "a PR created before the run (beyond the 300 s slack)"
+gate_case '.createdAt = "2020-01-01T00:00:00Z"' "PR predates run" "an old PR"
+gate_case '.headRefName = "x" | .isCrossRepository = true | .author.login = "m" | .createdAt = "2020-01-01T00:00:00Z" | .state = "CLOSED"' \
+  "PR head x" "every identity failure at once (head is checked first)"
+gate_case '.isCrossRepository = true | .author.login = "m" | .createdAt = "2020-01-01T00:00:00Z"' "PR from fork" "fork before author"
+gate_case '.author.login = "m" | .createdAt = "2020-01-01T00:00:00Z" | .state = "CLOSED"' "PR author m" "author before age"
+gate_case '.createdAt = "2020-01-01T00:00:00Z" | .state = "CLOSED"' "PR predates run" "identity before state"
+
+# The PR must merge into the repo's default branch.
+gate_case '.baseRefName = "release"' "base release" "a PR into another branch than the default"
+gate_case '.baseRefName = null' "base unknown" "a PR without a base"
+gate_case '.createdAt = "2020-01-01T00:00:00Z" | .baseRefName = "release"' "PR predates run" "identity before base"
+gate_case '.baseRefName = "release" | .state = "CLOSED"' "base release" "base before state"
+printf 'trunk\n' >"$SHIM/default-branch"
+gate_case '.' "base main" "the repo's default is trunk, the PR goes into main"
+set_pr '.baseRefName = "trunk"'; reset_logs
+out=$(gate "no CI configured"); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: a PR into the default (trunk) -> pass"
+# The run writes the code CI runs; it must not touch CI config: no path under
+# .github/ (or .github itself), by new name or old — renames and deletions count.
+rm -f "$SHIM/default-branch"
+pf() {   # pf <filename> [<previous_filename>] [<status>] → one REST file entry
+  jq -nc --arg f "$1" --arg p "${2-}" --arg s "${3:-modified}" \
+    '{filename:$f, previous_filename:(if $p == "" then null else $p end), status:$s}'
+}
+# files_case <pages> <reason> <desc> [set_pr filter] — through the call shape.
+files_case() {
+  set_pr "${4:-.}"; printf '%s' "$1" >"$SHIM/pr-files.json"; reset_logs
+  out=$(gate_then_merge "no CI configured"); rc=$?
+  assert_eq "$rc:$out" "1:blocked: $2" "gate: $3 -> '$2'"
+  assert_not_contains "$(logf gh.log)" "pr merge" "gate: $3 -> no pr merge"
+  assert_not_contains "$(logf gh.log)" "pr checks" "gate: $3 -> decided before the checks are read"
+}
+files_case "[$(pf src/ci.yml .github/workflows/ci.yml renamed)]" "ci config changed: .github/workflows/ci.yml" \
+  "a rename whose OLD path is .github/workflows/ci.yml"
+files_case "[$(pf .github/workflows/ci.yml "" removed)]" "ci config changed: .github/workflows/ci.yml" "a deleted workflow"
+files_case "[$(pf .github/workflows/new.yaml "" added)]" "ci config changed: .github/workflows/new.yaml" "an added workflow"
+files_case "[$(pf cmd/main.go),$(pf .github/actions/x/action.yml)]" "ci config changed: .github/actions/x/action.yml" \
+  "a modified composite action"
+files_case "[$(pf .github/CODEOWNERS "" added)]" "ci config changed: .github/CODEOWNERS" "CODEOWNERS"
+files_case "[$(pf .github "" added)]" "ci config changed: .github" "a file named .github"
+files_case "[$(pf .github/x.yml .github/y.yml copied)]" "ci config changed: .github/x.yml" "a copy inside .github"
+files_case "[$(pf a.go)][$(pf b.go),$(pf .github/dependabot.yml)]" "ci config changed: .github/dependabot.yml" \
+  "on the second page"
+files_case "[$(pf $'.github/a\nb')]" "ci config changed: .github/a?b" "a path with a line break (shown defused)"
+files_case "[$(pf .github/workflows/ci.yml)]" "base release" "base before ci config" '.baseRefName = "release"'
+files_case "[$(pf .github/workflows/ci.yml)]" "ci config changed: .github/workflows/ci.yml" "ci config before state" '.state = "CLOSED"'
+printf '2' >"$SHIM/pr-changed-files"
+files_case "[$(pf a.go)]" "ci config check failed" "changed_files 2 but one entry read (an incomplete list)"
+printf '0' >"$SHIM/pr-changed-files"
+files_case "[$(pf a.go)]" "ci config check failed" "changed_files 0 but one entry read"
+printf 'abc' >"$SHIM/pr-changed-files"
+files_case "[$(pf a.go)]" "ci config check failed" "changed_files not a number"
+rm -f "$SHIM/pr-changed-files"
+touch "$SHIM/pr-changed.fail"
+files_case "[$(pf a.go)]" "ci config check failed" "changed_files unreadable"
+rm -f "$SHIM/pr-changed.fail"
+touch "$SHIM/pr-files.fail"
+files_case "[$(pf a.go)]" "ci config check failed" "the files API fails"
+rm -f "$SHIM/pr-files.fail"
+for bad in '' 'garbage' '{"message":"Not Found"}' "[$(pf a.go)]{}" '[1]' '[{"previous_filename":null}]' \
+           '[{"filename":"a.go","previous_filename":7}]'; do
+  printf '1' >"$SHIM/pr-changed-files"
+  files_case "$bad" "ci config check failed" "files answer '${bad:-<empty>}'"
+done
+rm -f "$SHIM/pr-changed-files"
+printf '%s' "[$(pf docs/.github-notes.md),$(pf .githubx/a.yml),$(pf src/.github/workflows/x.yml),$(pf .github-ci.yml),$(pf b.go .github-old.go renamed)]" \
+  >"$SHIM/pr-files.json"
+set_pr; reset_logs
+out=$(gate "no CI configured"); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: .github look-alikes (docs/.github-notes.md, .githubx/, src/.github/, .github-ci.yml) -> pass"
+printf '%s' "[$(pf a.go)][$(pf b.go)][]" >"$SHIM/pr-files.json"
+out=$(gate "no CI configured"); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: several pages, changed_files = every entry -> pass"
+rm -f "$SHIM/pr-files.json"
+set_pr
+
+for bad in '' 'null' $'main\nx' 'ma in'; do
+  printf '%s' "$bad" >"$SHIM/default-branch"
+  set_pr; reset_logs
+  out=$(gate_then_merge "no CI configured"); rc=$?
+  assert_eq "$rc:$out" "1:blocked: base unavailable" "gate: default branch answer '${bad:-<empty>}' -> 'base unavailable'"
+  assert_not_contains "$(logf gh.log)" "pr merge" "gate: ... ('${bad:-<empty>}') -> no pr merge"
+done
+rm -f "$SHIM/default-branch"
+touch "$SHIM/repo-view.fail"; set_pr; reset_logs
+out=$(gate_then_merge "no CI configured"); rc=$?
+assert_eq "$rc:$out" "1:blocked: base unavailable" "gate: gh repo view fails -> 'base unavailable'"
+assert_not_contains "$(logf gh.log)" "pr merge" "gate: gh repo view fails -> no pr merge"
+assert_not_contains "$(logf gh.log)" "pr checks" "gate: ... decided before the checks are read"
+rm -f "$SHIM/repo-view.fail"
+set_pr ".createdAt = \"$(iso $((STARTED - 299)))\""; reset_logs
+out=$(gate "no CI configured"); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: created within the 300 s clock-skew slack -> pass"
+
+gate_case '.state = "MERGED"' "PR not open" "a merged PR"
+gate_case '.state = "CLOSED"' "PR not open" "a closed PR"
+gate_case '.isDraft = true' "draft" "a draft"
+gate_case '.isDraft = null' "draft" "unknown draft state"
+gate_case '.state = "CLOSED" | .isDraft = true' "PR not open" "not-open before draft"
+gate_case '.headRefOid = "0000000000000000000000000000000000000000"' "head moved" "the PR head is not the worktree's HEAD"
+gate_case '.isDraft = true | .headRefOid = "0000000000000000000000000000000000000000"' "draft" "draft before head"
+set_pr; reset_logs
+out=$(GWT="$T/notarepo" gate "no CI configured"); rc=$?
+assert_eq "$rc:$out" "1:head moved" "gate: the worktree's HEAD can't be read -> 'head moved'"
+for shape in '.headRefOid = null' '.headRefOid = "'"${GSHA^^}"'"' '.headRefOid = "'"${GSHA:0:39}"'"' '.headRefOid = "'"$GSHA$GSHA"'"'; do
+  set_pr "$shape"
+  out=$(gate "no CI configured"); rc=$?
+  assert_eq "$rc:$out" "1:PR unavailable" "gate: a head oid that isn't 40 lowercase hex ($shape) -> 'PR unavailable'"
+done
+set_pr
+
+set_pr
+for c in \
+  "1|[{\"bucket\":\"pass\"},{\"bucket\":\"fail\"}]||checks fail|a failing check (rc 1 + JSON, like gh)" \
+  "0|[{\"bucket\":\"pass\"},{\"bucket\":\"cancel\"}]||checks cancel|a cancelled check" \
+  "8|[{\"bucket\":\"pass\"},{\"bucket\":\"pending\"}]||checks pending|pending (rc 8 + JSON)" \
+  "0|[{\"bucket\":\"pending\"}]||checks pending|pending (rc 0 + JSON)" \
+  "8|||checks pending|pending (rc 8, nothing on stdout)" \
+  "1||HTTP 502: Bad Gateway|checks unavailable|gh pr checks errors" \
+  "0|not json||checks unavailable|unparseable answer" \
+  "0|{\"bucket\":\"pass\"}||checks unavailable|an answer that is not a list" \
+  "0|[1]||checks unavailable|a list of non-objects" \
+  "4|$GREEN||checks unavailable|all green but an odd exit code" \
+  "0|[{\"name\":\"ci\"}]||checks unknown|a check without a bucket"; do
+  IFS='|' read -r crc cout cerr want desc <<<"$c"
+  set_checks "$crc" "$cout" "$cerr"; reset_logs
+  out=$(gate_then_merge "no CI configured"); rc=$?
+  assert_eq "$rc:$out" "1:blocked: $want" "gate: $desc -> '$want'"
+  assert_not_contains "$(logf gh.log)" "pr merge" "gate: $desc -> no pr merge"
+done
+
+set_checks 0 '[]'
+out=$(gate ""); rc=$?
+assert_eq "$rc:$out" "1:checks none" "gate: an empty check list and a silent result -> 'checks none'"
+out=$(gate "no CI configured"); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: an empty check list + 'no CI configured' -> pass"
+no_checks
+out=$(gate $'## Autopilot finished\n- CI: no CI configured\nFACTORY: merge-ready PR #12'); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: no checks + 'no CI configured' in the result -> pass"
+out=$(gate "CI: no CI for this PR"); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: no checks + 'no CI for this PR' -> pass"
+out=$(gate ""); rc=$?
+assert_eq "$rc:$out" "1:checks none" "gate: no checks, result silent -> 'checks none'"
+out=$(gate "all good, CI green"); rc=$?
+assert_eq "$rc:$out" "1:checks none" "gate: no checks, result claims green -> 'checks none'"
+mkdir -p "$GW/.github/workflows"
+printf 'on: pull_request\n' >"$GW/.github/workflows/ci.yml"
+out=$(gate "no CI configured"); rc=$?
+assert_eq "$rc:$out" "1:checks none" "gate: no checks + 'no CI configured' but .github/workflows/ci.yml exists -> 'checks none'"
+mv "$GW/.github/workflows/ci.yml" "$GW/.github/workflows/ci.yaml"
+out=$(gate "no CI configured"); rc=$?
+assert_eq "$rc:$out" "1:checks none" "gate: ... also for a .yaml workflow"
+mv "$GW/.github/workflows/ci.yaml" "$GW/.github/workflows/notes.txt"
+out=$(gate "no CI configured"); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: a non-workflow file under .github/workflows doesn't count"
+rm -rf "${GW:?}/.github"
+assert_contains "$(logf gh.log)" "api repos/martinciu/ccpulse/actions/workflows --jq .total_count" \
+  "gate: no checks -> asks the API how many workflows the repo has"
+# The run's text can only refuse: the repo must have no workflow on GitHub.
+for c in "9|checks none|the repo has 9 workflows" "1|checks none|the repo has 1 workflow" \
+         "00|checks none|a count that isn't exactly 0" \
+         "|checks unavailable|an empty count" "null|checks unavailable|a null count" \
+         "abc|checks unavailable|a non-numeric count" "-1|checks unavailable|a negative count" \
+         "0 0|checks unavailable|two counts"; do
+  IFS='|' read -r cnt want desc <<<"$c"
+  printf '%s' "$cnt" >"$SHIM/workflows-count"; reset_logs
+  out=$(gate_then_merge "no CI configured"); rc=$?
+  assert_eq "$rc:$out" "1:blocked: $want" "gate: no checks + 'no CI configured', $desc -> '$want'"
+  assert_not_contains "$(logf gh.log)" "pr merge" "gate: ... ($desc) -> no pr merge"
+done
+printf '9' >"$SHIM/workflows-count"
+set_checks 0 '[]'
+out=$(gate "no CI configured"); rc=$?
+assert_eq "$rc:$out" "1:checks none" "gate: an empty check list + 'no CI configured', 9 workflows -> 'checks none'"
+no_checks
+rm -f "$SHIM/workflows-count"
+touch "$SHIM/workflows.fail"; reset_logs
+out=$(gate_then_merge "no CI configured"); rc=$?
+assert_eq "$rc:$out" "1:blocked: checks unavailable" "gate: no checks, the workflows API fails -> 'checks unavailable'"
+assert_not_contains "$(logf gh.log)" "pr merge" "gate: ... -> no pr merge"
+rm -f "$SHIM/workflows.fail"
+printf '0' >"$SHIM/workflows-count"
+out=$(gate "no CI configured"); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: no checks, 0 workflows, no workflow file, 'no CI configured' -> pass"
+out=$(gate "CI passed"); rc=$?
+assert_eq "$rc:$out" "1:checks none" "gate: no checks, 0 workflows, but the run doesn't say 'no CI configured' -> 'checks none'"
+rm -f "$SHIM/workflows-count"
+# A workflow committed at the PR's head but missing from the working tree still counts.
+GWW=$(mk_repo "$T/gatewf" martinciu/ccpulse)
+git -C "$GWW" switch -q -c 547-fix
+mkdir -p "$GWW/.github/workflows"; printf 'on: pull_request\n' >"$GWW/.github/workflows/ci.yml"
+git -C "$GWW" add .github
+git -C "$GWW" -c user.name=t -c user.email=t@t commit -q -m ci
+rm -rf "${GWW:?}/.github"
+GSHA_SAVE=$GSHA; GSHA=$(git -C "$GWW" rev-parse HEAD); set_pr
+out=$(GWT="$GWW" gate "no CI configured"); rc=$?
+assert_eq "$rc:$out" "1:checks none" "gate: a workflow committed at the PR head (deleted from the working tree) -> 'checks none'"
+GSHA=$GSHA_SAVE; set_pr
+
+set_checks 0 "$GREEN"
+gate_mergeable() { set_pr ".mergeable = \"$1\""; reset_logs; out=$(gate_then_merge); rc=$?; }
+gate_mergeable CONFLICTING
+assert_eq "$rc:$out" "1:blocked: mergeable CONFLICTING" "gate: not mergeable -> 'mergeable CONFLICTING'"
+assert_not_contains "$(logf gh.log)" "pr merge" "gate: not mergeable -> no pr merge"
+set_pr '.mergeable = null'; out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:mergeable unknown" "gate: mergeable missing -> fails"
+set_pr '.mergeable = "UNKNOWN"'; printf 'UNKNOWN\nMERGEABLE\n' >"$SHIM/mergeable.queue"; reset_logs
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: mergeable UNKNOWN, then MERGEABLE on a re-query -> pass"
+assert_eq "$(grep -c -- '--json mergeable$' "$SHIM/gh.log")" "2" "gate: ... re-queried until known"
+printf 'UNKNOWN\nUNKNOWN\nUNKNOWN\nUNKNOWN\nUNKNOWN\n' >"$SHIM/mergeable.queue"; reset_logs
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:mergeable UNKNOWN" "gate: mergeable stays UNKNOWN -> 'mergeable UNKNOWN'"
+assert_eq "$(grep -c -- '--json mergeable$' "$SHIM/gh.log")" "3" "gate: ... after exactly 3 re-queries"
+printf 'CONFLICTING\n' >"$SHIM/mergeable.queue"
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:mergeable CONFLICTING" "gate: UNKNOWN that resolves to CONFLICTING -> fails"
+rm -f "$SHIM/mergeable.queue"
+set_pr '.mergeable = "CONFLICTING"'; set_checks 1 '[{"bucket":"fail"}]'
+out=$(gate); assert_eq "$out" "checks fail" "gate: checks before mergeable"
+set_pr; set_checks 0 "$GREEN"
+
+set_comments 547 martinciu "claude[bot]"
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: claude[bot] comment -> not a failure"
+set_comments 547 martinciu bob; reset_logs
+out=$(gate_then_merge); rc=$?
+assert_eq "$rc:$out" "1:blocked: comment by bob" "gate: bob comment -> 'comment by bob'"
+assert_not_contains "$(logf gh.log)" "pr merge" "gate: bob comment -> no pr merge"
+set_comments 547 martinciu ""
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:comment by unknown" "gate: a comment with an empty login -> 'comment by unknown'"
+set_pr '.mergeable = "CONFLICTING"'; set_comments 547 bob
+out=$(gate); assert_eq "$out" "mergeable CONFLICTING" "gate: mergeable before comments"
+set_pr
+touch "$SHIM/comments.fail"
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:comments unavailable" "gate: comments unreadable -> 'comments unavailable'"
+rm -f "$SHIM/comments.fail" "$SHIM/comments-547.json"
+set_graphql ".editor = $(actor mallory)"; reset_logs
+out=$(gate_then_merge); rc=$?
+assert_eq "$rc:$out" "1:blocked: edited by mallory" "gate: issue edited by mallory since the claim -> 'edited by mallory'"
+assert_not_contains "$(logf gh.log)" "pr merge" "gate: edited by mallory -> no pr merge"
+set_graphql ".comments.nodes[0].editor = $(actor mallory)"
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:comment edited by mallory" "gate: a comment edited by mallory -> 'comment edited by mallory'"
+set_comments 547 bob
+out=$(gate); assert_eq "$out" "comment by bob" "gate: comments before edits"
+rm -f "$SHIM/comments-547.json" "$SHIM/graphql.json"
+touch "$SHIM/graphql.fail"
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "gate: edit history unreadable -> 'edit check failed'"
+rm -f "$SHIM/graphql.fail"
+
+touch "$SHIM/pr-view.fail"
+out=$(gate 2>&1); rc=$?
+assert_eq "$rc:$out" "1:PR unavailable" "gate: gh pr view fails -> 'PR unavailable'"
+rm -f "$SHIM/pr-view.fail"
+for shape in 'del(.createdAt)' '.createdAt = "yesterday"' '.author = "martinciu"' '. = [.]' '.state = "OPEN\nX"'; do
+  set_pr "$shape"
+  out=$(gate); rc=$?
+  assert_eq "$rc:$out" "1:PR unavailable" "gate: PR answer ($shape) -> 'PR unavailable'"
+done
+printf 'garbage' >"$SHIM/pr-view.json"
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:PR unavailable" "gate: unparseable PR answer -> 'PR unavailable'"
+: >"$SHIM/pr-view.json"
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:PR unavailable" "gate: empty PR answer -> 'PR unavailable'"
+set_pr
+
+reset_logs
+for args in "547 12x $GW 547-fix $STARTED" "5x 12 $GW 547-fix $STARTED" "547 12 $GW - $STARTED" \
+            "547 12 $GW 999-other $STARTED" "547 12 $GW 547-fix abc" "547 12 $T/nonexistent 547-fix $STARTED" \
+            "547 12 $GW 547-fix 0" "547 12 $GW 547-fix 0$STARTED" "547 12 $GW 547-fix 09999" \
+            "547 12 $GW 547-fix 99999999999999999999"; do
+  # shellcheck disable=SC2086
+  out=$(qff_merge_gate martinciu/ccpulse $args "no CI configured"); rc=$?
+  assert_eq "$rc:$out" "1:bad gate arguments" "gate: arguments '$args' -> 'bad gate arguments'"
+done
+assert_eq "$(logf gh.log)" "" "gate: bad arguments -> no gh call"
+unset GSHA_SAVE
+
+# ─── section: qff_merge ─────────────────────
+echo
+echo "qff_merge"
+
+new_world
+MR=0
+# fresh_primary → a new primary checkout $PCO on main, tracking origin/main,
+# origin/HEAD → main, with the issue branch 547-fix locally and on origin.
+fresh_primary() {
+  MR=$((MR+1))
+  clear_fixtures
+  PCO=$(mk_repo "$T/m$MR" martinciu/ccpulse)
+  PORIGIN="$T/m$MR/github.com/martinciu/ccpulse.git"
+  git -C "$PCO" branch -q --set-upstream-to=origin/main main
+  git -C "$PCO" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+  git -C "$PCO" branch -q 547-fix
+  git -C "$PCO" push -q origin 547-fix
+  MOID=$(git -C "$PCO" rev-parse 547-fix)   # the head the gate verified
+}
+# advance_origin → origin/main gains a commit the primary doesn't have yet.
+advance_origin() {
+  local other="$T/m$MR/other"
+  git clone -q "$PORIGIN" "$other"
+  git -C "$other" -c user.name=t -c user.email=t@t commit -q --allow-empty -m upstream
+  git -C "$other" push -q origin main
+  ORIGIN_MAIN=$(git -C "$other" rev-parse HEAD)
+}
+remote_branch() { git --git-dir="$PORIGIN" for-each-ref --format='%(refname:short)' refs/heads/547-fix; }
+merge() { qff_merge martinciu/ccpulse 547 12 "$PCO" "${1-547-fix}" "${2-ccpulse-547}" "${3-$MOID}"; }
+note_text() { sed -n 2p "$SHIM/osascript.args" 2>/dev/null; }
+
+fresh_primary; advance_origin; reset_logs
+out=$(merge); rc=$?
+assert_eq "$rc:$out" "0:" "merge: success -> rc 0, nothing on stdout"
+assert_order "merge: order — pr merge --squash --match-head-commit, pull --ff-only, bd close, wt remove, push --delete, issue close" \
+  "gh pr merge 12 -R martinciu/ccpulse --squash --match-head-commit $MOID" "gh pr view 12 -R martinciu/ccpulse --json state" "git -C $PCO pull --ff-only" "bd -C $PCO close ccpulse-547" \
+  "wt -C $PCO remove --yes --foreground --force-delete 547-fix" "git -C $PCO push origin --delete 547-fix" \
+  "gh issue close 547 -R martinciu/ccpulse"
+assert_eq "$(git -C "$PCO" rev-parse HEAD)" "$ORIGIN_MAIN" "merge: the primary checkout is fast-forwarded to origin/main"
+assert_eq "$(remote_branch)" "" "merge: the remote branch is deleted"
+assert_eq "$(logf bd-closed)" "ccpulse-547" "merge: the bead is closed"
+assert_eq "$(logf wt.log)" "-C $PCO remove --yes --foreground --force-delete 547-fix" "merge: wt remove uses --yes --foreground --force-delete (a squash merge is no ancestor; rc 0 = the worktree is gone)"
+assert_contains "$(logf gh.log)" "issue view 547 -R martinciu/ccpulse --json state" "merge: closes the issue only after checking it is still open"
+assert_eq "$(logf osascript.argv)" "" "merge: a clean merge sends no notification"
+assert_order "merge: factory:merged right after the MERGED read-back, before any cleanup" \
+  "gh pr view 12 -R martinciu/ccpulse --json state" "gh issue edit 547 -R martinciu/ccpulse --add-label factory:merged" \
+  "git -C $PCO pull --ff-only"
+assert_not_contains "$(logf gh.log)" "--remove-label" "merge: factory:working is left to the caller"
+
+# factory:merged can't be added: logged and notified, never undoes or blocks
+# the merge and its cleanup.
+fresh_primary; advance_origin; touch "$SHIM/add-label.factory:merged.fail"; reset_logs
+out=$(merge); rc=$?
+assert_eq "$rc:$out" "0:" "merge: factory:merged can't be added -> still rc 0 (the merge happened)"
+assert_contains "$(flog)" "cleanup: label factory:merged not added (martinciu/ccpulse#547)" "merge: ... logged"
+assert_eq "$(logf bd-closed)" "ccpulse-547" "merge: ... the bead is still closed"
+assert_contains "$(logf wt.log)" "remove --yes --foreground --force-delete 547-fix" "merge: ... the worktree is still removed"
+assert_eq "$(remote_branch)" "" "merge: ... the remote branch is still deleted"
+assert_contains "$(logf gh.log)" "issue close 547 -R martinciu/ccpulse" "merge: ... the issue is still closed"
+assert_eq "$(note_text)" "martinciu/ccpulse#547: merged #12, cleanup incomplete: factory:merged label" \
+  "merge: ... and named in the cleanup-incomplete notification"
+rm -f "$SHIM/add-label.factory:merged.fail"
+
+fresh_primary; advance_origin; printf 'x\n' >"$PCO/dirty.txt"; reset_logs
+out=$(merge); rc=$?
+assert_eq "$rc:$out" "0:" "merge: dirty primary -> rc 0"
+assert_not_contains "$(logf calls.log)" " pull" "merge: dirty primary -> no pull"
+assert_contains "$(flog)" "primary not fast-forwarded: dirty" "merge: ... logged"
+assert_contains "$(logf wt.log)" "remove --yes --foreground --force-delete 547-fix" "merge: ... the rest of the cleanup still runs"
+assert_eq "$(logf osascript.argv)" "" "merge: a skipped fast-forward is not a cleanup failure"
+
+fresh_primary; advance_origin; git -C "$PCO" switch -q -c side; reset_logs
+merge >/dev/null
+assert_not_contains "$(logf calls.log)" " pull" "merge: primary on another branch -> no pull"
+assert_contains "$(flog)" "primary not fast-forwarded: on side, not main" "merge: ... logged"
+
+fresh_primary; git -C "$PCO" push -q origin main:trunk
+git -C "$PCO" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/trunk; reset_logs
+merge >/dev/null
+assert_not_contains "$(logf calls.log)" " pull" "merge: origin/HEAD names the default branch (trunk), primary on main -> no pull"
+
+fresh_primary; advance_origin; git -C "$PCO" symbolic-ref --delete refs/remotes/origin/HEAD; reset_logs
+merge >/dev/null
+assert_eq "$(git -C "$PCO" rev-parse HEAD)" "$ORIGIN_MAIN" "merge: no origin/HEAD -> the default falls back to main"
+
+fresh_primary; git -C "$PCO" symbolic-ref --delete refs/remotes/origin/HEAD; git -C "$PCO" branch -q -m main trunk; reset_logs
+merge >/dev/null
+assert_not_contains "$(logf calls.log)" " pull" "merge: no origin/HEAD and no main -> no pull"
+assert_contains "$(flog)" "primary not fast-forwarded: no default branch" "merge: ... logged"
+
+fresh_primary; advance_origin
+git -C "$PCO" -c user.name=t -c user.email=t@t commit -q --allow-empty -m local; reset_logs
+out=$(merge); rc=$?
+assert_eq "$rc:$out" "0:" "merge: the pull fails (diverged) -> still rc 0"
+assert_contains "$(flog)" "cleanup: pull failed" "merge: ... 'cleanup: pull failed' logged"
+assert_eq "$(note_text)" "martinciu/ccpulse#547: merged #12, cleanup incomplete: pull" "merge: ... one notification 'merged #<pr>, cleanup incomplete: <steps>'"
+assert_eq "$(logf osascript.args | head -n1)" "$NOTE_TITLE" "merge: ... titled '$NOTE_TITLE'"
+
+fresh_primary; advance_origin; touch "$SHIM/pr-merge.fail"; head_before=$(git -C "$PCO" rev-parse HEAD); reset_logs
+out=$(merge); rc=$?
+assert_eq "$rc:$out" "1:merge failed: X Pull request martinciu/ccpulse#12 is not mergeable: the merge commit cannot be cleanly created." \
+  "merge: gh pr merge fails -> rc 1, 'merge failed: <first stderr line>'"
+assert_eq "$(logf bd.log)" "" "merge: gh pr merge fails -> no bd call"
+assert_eq "$(logf wt.log)" "" "merge: gh pr merge fails -> no wt call"
+assert_not_contains "$(logf calls.log)" "push origin --delete" "merge: gh pr merge fails -> no remote branch delete"
+assert_not_contains "$(logf calls.log)" " pull" "merge: gh pr merge fails -> no pull"
+assert_not_contains "$(logf gh.log)" "issue close" "merge: gh pr merge fails -> no issue close"
+assert_not_contains "$(logf gh.log)" "factory:merged" "merge: gh pr merge fails -> no factory:merged"
+assert_eq "$(grep -vc '^pr merge' "$SHIM/gh.log")" "0" "merge: gh pr merge fails -> no gh call after it"
+assert_eq "$(remote_branch):$(git -C "$PCO" rev-parse HEAD)" "547-fix:$head_before" "merge: ... remote branch and primary untouched"
+assert_eq "$(logf osascript.argv)" "" "merge: ... and no notification (the caller turns it into needs-you)"
+
+# The merge must have landed before anything is cleaned up (a merge queue or
+# auto-merge leaves the PR open with gh exiting 0).
+for c in 'OPEN|{"state":"OPEN"}' 'CLOSED|{"state":"CLOSED"}' 'unknown|{}' 'unavailable|garbage' 'unavailable|'; do
+  want=${c%%|*}; ans=${c#*|}
+  fresh_primary; advance_origin; printf '%s' "$ans" >"$SHIM/pr-state.json"
+  head_before=$(git -C "$PCO" rev-parse HEAD); reset_logs
+  out=$(merge); rc=$?
+  assert_eq "$rc:$out" "1:merge failed: not merged after merge call ($want)" \
+    "merge: gh pr merge exits 0 but the PR reads '${ans:-<empty>}' -> rc 1, nothing cleaned up"
+  assert_eq "$(logf bd.log):$(logf wt.log):$(logf osascript.argv)" "::" "merge: ... ('${ans:-<empty>}') no bd / wt / notification"
+  assert_eq "$(grep -vc -e '^pr merge' -e '^pr view 12 -R martinciu/ccpulse --json state$' "$SHIM/gh.log")" "0" \
+    "merge: ... ('${ans:-<empty>}') no gh call after the read-back"
+  assert_eq "$(remote_branch):$(git -C "$PCO" rev-parse HEAD)" "547-fix:$head_before" "merge: ... ('${ans:-<empty>}') remote branch and primary untouched"
+done
+touch "$SHIM/pr-view.fail"; reset_logs
+out=$(merge); rc=$?
+assert_eq "$rc:$out:$(logf wt.log)" "1:merge failed: not merged after merge call (unavailable):" "merge: the read-back fails -> rc 1, nothing cleaned up"
+rm -f "$SHIM/pr-view.fail"
+
+# Only the gate-verified head is merged: GitHub refuses once the head moved.
+fresh_primary; advance_origin; printf '%s\n' "$MOID" >"$SHIM/pr-head"; reset_logs
+out=$(merge); rc=$?
+assert_eq "$rc:$out" "0:" "merge: the PR head is still the verified one -> merged"
+fresh_primary; advance_origin; printf '%s\n' 0123456789abcdef0123456789abcdef01234567 >"$SHIM/pr-head"
+head_before=$(git -C "$PCO" rev-parse HEAD); reset_logs
+out=$(merge); rc=$?
+assert_eq "$rc:$out" "1:merge failed: GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)" \
+  "merge: the PR head moved after the gate -> GitHub refuses, rc 1 'merge failed: …'"
+assert_eq "$(logf bd.log):$(logf wt.log)" ":" "merge: ... no bd / wt call"
+assert_not_contains "$(logf calls.log)" " pull" "merge: ... no pull"
+assert_not_contains "$(logf calls.log)" "push origin --delete" "merge: ... no remote branch delete"
+assert_eq "$(grep -vc '^pr merge' "$SHIM/gh.log")" "0" "merge: ... no gh call after it"
+assert_eq "$(remote_branch):$(git -C "$PCO" rev-parse HEAD):$(logf osascript.argv)" "547-fix:$head_before:" \
+  "merge: ... remote branch and primary untouched, no notification"
+rm -f "$SHIM/pr-head"
+for oid in "" - "${MOID^^}" "${MOID:0:39}" "${MOID}0" "$MOID$MOID" "$MOID"$'\n' "g${MOID:1}" " $MOID"; do
+  fresh_primary; reset_logs
+  out=$(merge 547-fix ccpulse-547 "$oid"); rc=$?
+  assert_eq "$rc:$out:$(logf gh.log)" "1:merge failed: no verified head:" "merge: head oid '${oid:-<empty>}' -> refused before any gh call"
+done
+assert_eq "$(logf calls.log)" "" "merge: ... and nothing else runs"
+
+for b in - "" 999-other main; do
+  fresh_primary; reset_logs
+  out=$(merge "$b"); rc=$?
+  assert_eq "$rc:$out" "0:" "merge: branch '$b' -> rc 0"
+  assert_eq "$(logf wt.log)" "" "merge: branch '$b' -> no wt remove"
+  assert_not_contains "$(logf calls.log)" "push origin --delete" "merge: branch '$b' -> no remote branch delete"
+  assert_eq "$(remote_branch)" "547-fix" "merge: branch '$b' -> the remote branch survives"
+done
+assert_eq "$(logf bd-closed)" "ccpulse-547" "merge: no branch -> the bead is still closed"
+assert_contains "$(flog)" "no branch" "merge: no branch -> logged"
+
+fresh_primary; printf '%s' '{"state":"CLOSED"}' >"$SHIM/issue-state-547.json"; reset_logs
+merge >/dev/null
+assert_not_contains "$(logf gh.log)" "issue close" "merge: issue already closed (by the PR) -> no issue close"
+assert_eq "$(logf osascript.argv)" "" "merge: ... and that is not a failure"
+for bad in '' 'garbage'; do
+  fresh_primary; printf '%s' "$bad" >"$SHIM/issue-state-547.json"; reset_logs
+  merge >/dev/null
+  assert_eq "$(note_text)" "martinciu/ccpulse#547: merged #12, cleanup incomplete: issue close" \
+    "merge: issue state answer '${bad:-<empty>}' -> reported as an incomplete cleanup (never assumed closed)"
+done
+
+fresh_primary; touch "$SHIM/wt.fail"; reset_logs
+out=$(merge); rc=$?
+assert_eq "$rc:$out" "0:" "merge: wt remove fails -> rc 0 (the merge happened)"
+assert_contains "$(flog)" "cleanup: wt remove failed" "merge: ... 'cleanup: wt remove failed' logged"
+assert_eq "$(note_text)" "martinciu/ccpulse#547: merged #12, cleanup incomplete: wt remove" "merge: ... notification names the step"
+assert_contains "$(logf gh.log)" "issue close" "merge: ... later steps still run"
+
+fresh_primary; touch "$SHIM/wt.fail" "$SHIM/bd-close.fail" "$SHIM/issue-close.fail"; reset_logs
+merge >/dev/null
+assert_eq "$(grep -c -- '--- call' "$SHIM/osascript.argv")" "1" "merge: several cleanup failures -> one notification"
+assert_eq "$(note_text)" "martinciu/ccpulse#547: merged #12, cleanup incomplete: bd close, wt remove, issue close" \
+  "merge: ... listing every failed step"
+
+fresh_primary; git -C "$PCO" push -q origin --delete 547-fix; reset_logs
+out=$(merge); rc=$?
+assert_eq "$rc:$(logf osascript.argv)" "0:" "merge: remote branch already gone (GitHub deleted it) -> tolerated, no notification"
+
+fresh_primary; reset_logs
+merge 547-fix "" >/dev/null
+assert_contains "$(logf bd.log)" "-C $PCO config get issue_prefix" "merge: no bead id -> read the checkout's issue_prefix"
+assert_eq "$(logf bd-closed)" "ccpulse-547" "merge: ... and close <prefix>-<n>"
+fresh_primary; : >"$SHIM/bd-prefix"; reset_logs
+merge 547-fix "" >/dev/null
+assert_not_contains "$(logf bd.log)" " close" "merge: no bead id and no issue_prefix -> bd close is never run without an id"
+assert_contains "$(flog)" "no bead id" "merge: ... logged"
+assert_eq "$(note_text)" "martinciu/ccpulse#547: merged #12, cleanup incomplete: bd close" "merge: ... and reported"
+fresh_primary; reset_logs
+merge 547-fix ccpulse-999 >/dev/null
+assert_not_contains "$(logf bd.log)" " close" "merge: a bead id for another issue -> not closed"
+fresh_primary; printf 'ccpulse-547\n' >"$SHIM/bd-closed"; reset_logs
+merge >/dev/null
+assert_not_contains "$(logf bd.log)" " close" "merge: bead already closed -> left alone"
+assert_eq "$(logf osascript.argv)" "" "merge: ... and that is not a failure"
+
+fresh_primary; reset_logs
+out=$(qff_merge martinciu/dotfiles 547 12 "$PCO" 547-fix ccpulse-547 "$MOID"); rc=$?
+assert_eq "$rc:$out:$(logf gh.log)" "1:merge failed: no-merge repo:" "merge: a no-merge repo is refused before any gh call"
+out=$(qff_merge martinciu/ccpulse 547 12x "$PCO" 547-fix ccpulse-547 "$MOID"); rc=$?
+assert_eq "$rc:$out:$(logf gh.log)" "1:merge failed: bad arguments:" "merge: a non-numeric PR is refused before any gh call"
+out=$(qff_merge martinciu/ccpulse 547 12 "$T/nonexistent" 547-fix ccpulse-547 "$MOID"); rc=$?
+assert_eq "$rc:$out:$(logf gh.log)" "1:merge failed: bad arguments:" "merge: a missing checkout is refused before any gh call"
+
+# ─── section: qff_janitor ───────────────────
+echo
+echo "qff_janitor"
+
+new_world
+JR=0
+JREC="$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json"
+# fresh_jan → checkout $JCO (branch 547-fix), a needs-you record whose PR #12
+# is merged with head 547-fix, tmux sessions ccpulse/547-fix + ccpulse/other.
+fresh_jan() {
+  JR=$((JR+1))
+  rm -rf "${QFF_STATE_DIR:?}"
+  clear_fixtures
+  JCO=$(mk_repo "$T/j$JR" martinciu/ccpulse)
+  git -C "$JCO" branch -q --set-upstream-to=origin/main main
+  git -C "$JCO" branch -q 547-fix
+  set_sesh ccpulse "$JCO"
+  qff_record_write martinciu/ccpulse 547 checkout="$JCO" project=ccpulse branch=547-fix worktree="$JCO.547-fix" \
+    session_id="$SID" pr=12 started=1764800000 outcome=needs-you bead=ccpulse-547
+  JTIP=$(git -C "$JCO" rev-parse 547-fix)
+  merged_pr 12 547-fix "$JTIP"
+  printf 'ccpulse/547-fix\nccpulse/other\n' >"$SHIM/tmux-sessions"
+  reset_logs
+}
+# merged_pr <pr> <head> <oid> [isCrossRepository] → pr-view-<pr>.json: merged
+merged_pr() {
+  jq -nc --arg h "$2" --arg o "$3" --argjson x "${4:-false}" \
+    '{state:"MERGED", headRefName:$h, headRefOid:$o, isCrossRepository:$x}' >"$SHIM/pr-view-$1.json"
+}
+# merged_list <number> <head> <oid> <isCrossRepository> … → prs-merged.json
+merged_list() {
+  jq -nc '[$ARGS.positional as $p | range(0; $p|length; 4)
+           | {number:($p[.]|tonumber), headRefName:$p[.+1], headRefOid:$p[.+2], isCrossRepository:($p[.+3] == "true")}]' \
+    --args "$@" >"$SHIM/prs-merged.json"
+}
+attach() { echo "/dev/ttys003: $1 [200x50 xterm-256color] (utf8)" >"$SHIM/tmux-clients-${1//\//_}"; }
+untouched() {   # untouched <desc>
+  assert_not_contains "$(logf tmux.log)" "kill-session" "janitor: $1 -> no kill-session"
+  assert_eq "$(logf wt.log)" "" "janitor: $1 -> no wt remove"
+  assert_not_contains "$(logf bd.log)" " close" "janitor: $1 -> no bd close"
+  assert_true "janitor: $1 -> the record stays" [ -f "$JREC" ]
+}
+
+fresh_jan; attach ccpulse/547-fix
+out=$(qff_janitor); rc=$?
+assert_eq "$rc:$out" "0:" "janitor: rc 0, silent"
+assert_contains "$(logf tmux.log)" "list-clients -t =ccpulse/547-fix:" "janitor: asks tmux for the session's clients (exact target =<session>:)"
+untouched "client attached"
+assert_contains "$(logf tmux-sessions)" "ccpulse/547-fix" "janitor: client attached -> the session lives on"
+
+fresh_jan
+out=$(qff_janitor); rc=$?
+assert_eq "$rc:$out" "0:" "janitor: no client -> rc 0, silent"
+assert_contains "$(logf tmux.log)" "kill-session -t =ccpulse/547-fix:" "janitor: no client -> kill-session"
+assert_eq "$(logf tmux-sessions)" "ccpulse/other" "janitor: ... only that session is gone"
+assert_eq "$(logf wt.log)" "-C $JCO remove --yes --foreground --force-delete 547-fix" "janitor: no client -> wt remove --yes --foreground --force-delete <branch>"
+assert_eq "$(logf bd-closed)" "ccpulse-547" "janitor: no client -> bd close <the record's bead>"
+assert_true "janitor: ... and the record is deleted" [ ! -e "$JREC" ]
+assert_eq "$(grep -c '^list-clients -t =ccpulse/547-fix:$' "$SHIM/tmux.log")" "2" \
+  "janitor: no client -> asked twice (again right before the kill)"
+assert_eq "$(awk '/^tmux list-clients/ {print "L"} /^git -C .* show-ref/ {print "G"} /^tmux kill-session/ {print "K"}' \
+  "$SHIM/calls.log" | uniq | tr -d '\n' | cut -c1-4)" "LGLK" \
+  "janitor: list-clients, the branch checks, list-clients again, then kill-session"
+assert_order "janitor: kill-session, wt remove, bd close, pull" \
+  "tmux kill-session" "wt -C $JCO remove" "bd -C $JCO close" "git -C $JCO pull --ff-only"
+assert_eq "$(grep -- '-t ' "$SHIM/tmux.log" | grep -Evc -- '-t =[^ ]+:$')" "0" "janitor: every tmux target is exact (-t =<session>:)"
+
+# Exact targets matter: branch 547's session must not resolve to ccpulse/5470-other.
+fresh_jan
+git -C "$JCO" branch -q 547
+qff_record_write martinciu/ccpulse 547 branch=547 pr=
+merged_list 12 547 "$JTIP" false
+printf 'ccpulse/5470-other\n' >"$SHIM/tmux-sessions"; attach ccpulse/5470-other
+qff_janitor >/dev/null
+assert_eq "$(logf tmux-sessions)" "ccpulse/5470-other" "janitor: session ccpulse/547 is matched exactly — ccpulse/5470-other survives"
+assert_contains "$(logf wt.log)" "remove --yes --foreground --force-delete 547" "janitor: ... and a client on a look-alike session doesn't hold the cleanup back"
+
+# A "." in the session name (sesh project ciunelis.pl): "=<name>" alone would
+# read it as a window and every tmux call would fail. A failing tmux call must
+# never pass for "no client attached".
+fresh_jan_dot() {
+  fresh_jan
+  set_sesh ciunelis.pl "$JCO"
+  qff_record_write martinciu/ccpulse 547 project=ciunelis.pl
+  printf 'ciunelis.pl/547-fix\nciunelis.pl/547-fix-b\n' >"$SHIM/tmux-sessions"
+  reset_logs
+}
+fresh_jan_dot; attach ciunelis.pl/547-fix
+qff_janitor >/dev/null
+untouched "dotted project, client attached"
+assert_contains "$(logf tmux.log)" "list-clients -t =ciunelis.pl/547-fix:" "janitor: dotted project -> list-clients on =<session>:"
+assert_contains "$(logf tmux-sessions)" "ciunelis.pl/547-fix" "janitor: ... and the session lives on"
+fresh_jan_dot
+qff_janitor >/dev/null
+assert_contains "$(logf tmux.log)" "kill-session -t =ciunelis.pl/547-fix:" "janitor: dotted project, no client -> kill-session =<session>:"
+assert_eq "$(logf tmux-sessions)" "ciunelis.pl/547-fix-b" "janitor: ... only that session is gone (not the look-alike)"
+assert_contains "$(logf wt.log)" "remove --yes --foreground --force-delete 547-fix" "janitor: ... then wt remove"
+assert_true "janitor: ... and the record is deleted" [ ! -e "$JREC" ]
+fresh_jan_dot; touch "$SHIM/tmux-list-clients.fail"
+qff_janitor >/dev/null
+untouched "dotted project, list-clients fails"
+assert_contains "$(flog)" "list-clients failed" "janitor: ... logged"
+fresh_jan_dot; printf 'ciunelis.pl/547-fix-b\n' >"$SHIM/tmux-sessions"
+qff_janitor >/dev/null
+assert_not_contains "$(logf tmux.log)" "kill-session" "janitor: dotted project, no session -> nothing to kill"
+assert_eq "$(logf tmux-sessions)" "ciunelis.pl/547-fix-b" "janitor: ... the look-alike survives"
+assert_contains "$(logf wt.log)" "remove --yes --foreground --force-delete 547-fix" "janitor: ... and the cleanup proceeds"
+for c in "down|proceeds|no tmux server (stale socket)" "nosocket|proceeds|no tmux server (no socket)" \
+         "broken|untouched|tmux can't be reached (permission denied)"; do
+  IFS='|' read -r mode want desc <<<"$c"
+  fresh_jan; printf '%s\n' "$mode" >"$SHIM/tmux-server"
+  qff_janitor >/dev/null
+  if [ "$want" = proceeds ]; then
+    assert_contains "$(logf wt.log)" "remove --yes --foreground --force-delete 547-fix" "janitor: $desc -> no session can be live: cleanup proceeds"
+  else
+    untouched "$desc"
+    assert_contains "$(flog)" "tmux unavailable" "janitor: ... ($desc) logged"
+  fi
+done
+# A client that attaches after the first check is seen by the second one.
+fresh_jan; printf -- '-\n/dev/ttys004: ccpulse/547-fix [80x24 xterm-256color] (utf8)\n' >"$SHIM/tmux-list-clients.queue"
+qff_janitor >/dev/null
+untouched "no client at the first check, one attached before the kill"
+assert_eq "$(grep -c '^list-clients' "$SHIM/tmux.log")" "2" "janitor: ... seen by the second list-clients"
+assert_contains "$(logf tmux-sessions)" "ccpulse/547-fix" "janitor: ... and the session lives on"
+assert_contains "$(flog)" "ccpulse/547-fix has a client attached" "janitor: ... logged"
+fresh_jan; touch "$SHIM/tmux-kill.fail"
+qff_janitor >/dev/null
+assert_eq "$(logf wt.log):$(logf bd-closed)" ":" "janitor: kill-session fails -> no wt remove, no bd close (the session may still run there)"
+assert_true "janitor: ... the record stays" [ -f "$JREC" ]
+assert_contains "$(flog)" "kill-session ccpulse/547-fix failed" "janitor: ... logged"
+fresh_jan; qff_record_write martinciu/ccpulse 547 project=a:b
+qff_janitor >/dev/null
+untouched "a ':' in the session name (no exact tmux target exists)"
+
+# The record's PR number is only trusted once its head matches the branch.
+fresh_jan
+merged_pr 12 999-other "$JTIP"
+qff_janitor >/dev/null
+untouched "record pr -> a merged PR with another head"
+assert_contains "$(flog)" "pr #12 ignored: head 999-other" "janitor: ... logged"
+assert_contains "$(logf gh.log)" "pr list -R martinciu/ccpulse --head 547-fix --state merged --json number,headRefName,isCrossRepository,headRefOid" \
+  "janitor: ... falls back to the branch's merged PRs"
+fresh_jan
+merged_pr 12 547-fix "$JTIP" true
+qff_janitor >/dev/null
+untouched "record pr -> a merged PR from a fork"
+
+fresh_jan; qff_record_write martinciu/ccpulse 547 pr=
+merged_list 13 547-fix "$JTIP" false
+qff_janitor >/dev/null
+assert_eq "$(logf wt.log)" "-C $JCO remove --yes --foreground --force-delete 547-fix" "janitor: no record pr -> a merged same-repo PR with the exact head counts"
+assert_true "janitor: ... record deleted" [ ! -e "$JREC" ]
+fresh_jan; qff_record_write martinciu/ccpulse 547 pr=
+merged_list 14 547-fix-x "$JTIP" false 15 547-fix "$JTIP" true
+qff_janitor >/dev/null
+untouched "only look-alike heads / fork PRs merged"
+
+for b in - ""; do
+  fresh_jan; qff_record_write martinciu/ccpulse 547 branch="$b" pr=
+  qff_janitor >/dev/null
+  assert_eq "$(logf gh.log)" "" "janitor: branch '$b' and no PR -> no gh call (no 'pr list --head')"
+  untouched "branch '$b'"
+  assert_contains "$(flog)" "no branch" "janitor: branch '$b' -> logged"
+done
+fresh_jan; qff_record_write martinciu/ccpulse 547 branch=-
+qff_janitor >/dev/null
+untouched "branch '-' with a record pr (unverifiable)"
+
+for oc in running merged; do
+  fresh_jan; qff_record_write martinciu/ccpulse 547 outcome="$oc"
+  qff_janitor >/dev/null
+  assert_eq "$(logf gh.log)" "" "janitor: outcome '$oc' -> not the janitor's (no gh call)"
+done
+
+fresh_jan
+printf '%s\n' '{"state":"OPEN","headRefName":"547-fix","isCrossRepository":false}' >"$SHIM/pr-view-12.json"
+qff_janitor >/dev/null
+untouched "the record's PR is still open"
+assert_not_contains "$(logf gh.log)" "pr list" "janitor: a verified open PR -> no fallback lookup"
+
+fresh_jan; touch "$SHIM/pr-view.fail"
+qff_janitor >/dev/null
+untouched "gh pr view fails"
+fresh_jan; : >"$SHIM/pr-view-12.json"
+qff_janitor >/dev/null
+untouched "gh pr view answers nothing"
+fresh_jan; qff_record_write martinciu/ccpulse 547 pr=; touch "$SHIM/prs-merged.fail"
+qff_janitor >/dev/null
+untouched "gh pr list fails"
+
+fresh_jan; qff_record_write martinciu/ccpulse 547 project=; set_sesh
+qff_janitor >/dev/null
+untouched "no sesh project for the checkout"
+fresh_jan; qff_record_write martinciu/ccpulse 547 project=
+qff_janitor >/dev/null
+assert_contains "$(logf tmux.log)" "kill-session -t =ccpulse/547-fix" "janitor: no project in the record -> from the checkout's sesh entry"
+
+fresh_jan; qff_record_write martinciu/ccpulse 547 bead=
+qff_janitor >/dev/null
+assert_eq "$(logf bd-closed)" "ccpulse-547" "janitor: no bead in the record -> <issue_prefix>-<n>"
+fresh_jan; qff_record_write martinciu/ccpulse 547 bead=; : >"$SHIM/bd-prefix"
+qff_janitor >/dev/null
+assert_not_contains "$(logf bd.log)" " close" "janitor: no bead and no issue_prefix -> bd close never runs without an id"
+
+fresh_jan; git -C "$JCO" branch -q -D 547-fix
+qff_janitor >/dev/null
+assert_eq "$(logf wt.log)" "" "janitor: branch already gone (the owner removed it) -> no wt remove"
+assert_true "janitor: ... record deleted" [ ! -e "$JREC" ]
+
+fresh_jan; touch "$SHIM/wt.fail"
+qff_janitor >/dev/null
+assert_true "janitor: wt remove fails -> the record stays for the next pass" [ -f "$JREC" ]
+assert_contains "$(flog)" "wt remove failed" "janitor: ... logged"
+
+# The local branch must hold nothing the merge didn't take.
+fresh_jan
+git -C "$JCO" -c user.name=t -c user.email=t@t commit -q --allow-empty -m wip
+git -C "$JCO" branch -q -f 547-fix HEAD; git -C "$JCO" reset -q --hard "$JTIP"
+qff_janitor >/dev/null
+untouched "the local branch has a commit the merged PR doesn't"
+assert_contains "$(logf tmux-sessions)" "ccpulse/547-fix" "janitor: ... and the session lives on"
+assert_contains "$(flog)" "547-fix has commits PR #12 didn't merge" "janitor: ... logged"
+fresh_jan
+git -C "$JCO" switch -q 547-fix
+git -C "$JCO" -c user.name=t -c user.email=t@t commit -q --allow-empty -m pushed-later
+merged_pr 12 547-fix "$(git -C "$JCO" rev-parse HEAD)"
+git -C "$JCO" reset -q --hard "$JTIP"; git -C "$JCO" switch -q main
+qff_janitor >/dev/null
+assert_eq "$(logf wt.log)" "-C $JCO remove --yes --foreground --force-delete 547-fix" "janitor: a local branch behind the merged head -> cleaned up"
+fresh_jan; merged_pr 12 547-fix ""
+qff_janitor >/dev/null
+untouched "the merged PR's head commit is unknown"
+fresh_jan; merged_pr 12 547-fix 0123456789abcdef0123456789abcdef01234567
+qff_janitor >/dev/null
+untouched "the merged head isn't in the checkout (can't prove the branch is behind it)"
+
+# A worktree with uncommitted work: wt would refuse it, so nothing starts.
+fresh_jan
+JWT="$T/j$JR.547-fix"
+git -C "$JCO" worktree add -q "$JWT" 547-fix
+printf 'wip\n' >"$JWT/wip.txt"
+qff_janitor >/dev/null
+untouched "the branch's worktree has uncommitted changes"
+assert_contains "$(logf tmux-sessions)" "ccpulse/547-fix" "janitor: ... and the session lives on"
+assert_contains "$(flog)" "uncommitted changes" "janitor: ... logged"
+rm -f "$JWT/wip.txt"; reset_logs
+qff_janitor >/dev/null
+assert_eq "$(logf wt.log)" "-C $JCO remove --yes --foreground --force-delete 547-fix" "janitor: a clean worktree -> cleaned up"
+
+fresh_jan
+qff_record_write martinciu/fitcat 9 checkout="$JCO" project=ccpulse branch=9-x pr= outcome=ready
+printf 'not json' >"$QFF_STATE_DIR/runs/martinciu__broken__1.json"
+qff_janitor >/dev/null; rc=$?
+assert_eq "$rc" "0" "janitor: several records, one unreadable -> rc 0"
+assert_true "janitor: ... the merged one is cleaned up" [ ! -e "$JREC" ]
+assert_contains "$(flog)" "unreadable record" "janitor: ... the unreadable one is logged"
+
+# ─── section: strict mode for the outcome functions ──
+echo
+echo "strict mode / call shapes (gate, merge, outcomes, janitor)"
+
+cat >"$T/strict-ops.sh" <<'CHILD'
+set -euo pipefail
+source "$1"
+gw=$2 co=$3 sid=$4 started=$5 mode=$6 oid=${7-}
+case $mode in
+  gate)
+    # `gh pr checks` exits 1 inside (no check registered): a plain call survives and passes.
+    qff_merge_gate martinciu/ccpulse 547 12 "$gw" 547-fix "$started" "no CI configured" >/dev/null
+    echo "gate-plain=pass"
+    r=$(qff_merge_gate martinciu/ccpulse 547 12 "$gw" 547-fix "$started" "no CI configured") && echo "gate-oid=$r"
+    if r=$(qff_merge_gate martinciu/ccpulse 547 12 "$gw" 547-fix "$started" ""); then echo "gate=pass"; else echo "gate=$r"; fi
+    r=$(qff_merge_gate martinciu/gruppo 547 12 "$gw" 547-fix "$started" "") || echo "gate-or=$r"
+    ;;
+  outcomes)
+    qff_record_write martinciu/ccpulse 547 checkout="$co" branch=547-fix outcome=running
+    v=$(qff_record_get martinciu/ccpulse 547 branch); echo "get=$v"
+    v=$(qff_record_get martinciu/ccpulse 547 pr); echo "get-empty=[$v]"
+    v=$(qff_record_get martinciu/ccpulse 999 branch) || echo "get-missing=rc$?"
+    qff_notify t x; echo "notify=ok"
+    qff_needs_you martinciu/ccpulse 547 factory:needs-you r "$co" 547-fix "$sid" 12; echo "ny-plain=ok"
+    r=0; qff_needs_you martinciu/ccpulse 547 factory:bogus r "$co" 547-fix "$sid" 12 2>/dev/null || r=$?; echo "ny-bad=rc$r"
+    m=$(qff_merge martinciu/ccpulse 547 12 "$co" 547-fix ccpulse-547 "$oid") && echo "merge=ok" || echo "merge=rc$?:$m"
+    m=$(qff_merge martinciu/ccpulse 547 12 "$co" 547-fix ccpulse-547 "") && echo "merge-nooid=ok" || echo "merge-nooid=rc$?:$m"
+    qff_recover_orphans && echo "orphans=ok" || echo "orphans=rc$?"
+    ;;
+  cleanup)
+    qff_merge martinciu/ccpulse 547 12 "$co" 547-fix ccpulse-547 "$oid"; echo "merge-plain=ok"
+    qff_janitor; echo "janitor-plain=ok"
+    ;;
+esac
+echo end
+CHILD
+
+new_world
+claimed_issue
+QFF_MERGEABLE_WAIT=0
+SW=$(mk_repo "$T/strictops" martinciu/ccpulse)
+git -C "$SW" switch -q -c 547-fix
+GSHA=$(git -C "$SW" rev-parse HEAD)
+SCO=$(mk_repo "$T/strictops-co" martinciu/ccpulse)
+git -C "$SCO" branch -q 547-fix
+set_sesh ccpulse "$SCO"
+set_pr
+run_strict_ops() {
+  PATH="$SHIM:$ORIG_PATH" QFF_BIN_DIR="$SHIM/bin" QFF_MERGEABLE_WAIT=0 \
+    "$BASH" "$T/strict-ops.sh" "$LIB" "$SW" "$SCO" "$SID" "$STARTED" "$1" "$GSHA" 2>&1
+}
+
+out=$(run_strict_ops gate)
+assert_contains "$out" "gate-plain=pass" "strict: gate passes in a plain call although gh pr checks exits 1 inside"
+assert_contains "$out" "gate-oid=$GSHA" "strict: a passing gate prints the verified head oid via \$(…) && …"
+assert_contains "$out" "gate=checks none" "strict: gate failure under 'if r=\$(…)' -> reason"
+assert_contains "$out" "gate-or=no-merge repo" "strict: gate failure under '\$(…) || …' -> reason"
+assert_contains "$out" "end" "strict: gate — the script survives"
+
+touch "$SHIM/s.fail" "$SHIM/comment.fail" "$SHIM/osascript.fail" "$SHIM/pr-merge.fail" "$SHIM/working.fail"
+out=$(run_strict_ops outcomes)
+assert_contains "$out" "get=547-fix" "strict: record write + get"
+assert_contains "$out" "get-empty=[]" "strict: record get of an empty field doesn't trip errexit"
+assert_contains "$out" "get-missing=rc1" "strict: record get of a missing record -> rc 1, catchable"
+assert_contains "$out" "notify=ok" "strict: notify survives osascript failing"
+assert_contains "$out" "ny-plain=ok" "strict: needs-you survives s / comment / osascript failing in a plain call"
+assert_contains "$out" "ny-bad=rc1" "strict: needs-you with a bad label -> rc 1, catchable"
+assert_contains "$out" "merge=rc1:merge failed: X Pull request" "strict: a failed merge -> rc 1 + message via \$(…) && … || …"
+assert_contains "$out" "merge-nooid=rc1:merge failed: no verified head" "strict: a merge without a verified head -> rc 1, catchable"
+assert_contains "$out" "orphans=rc2" "strict: orphan search failing -> rc 2, catchable"
+assert_contains "$out" "end" "strict: outcomes — the script survives"
+clear_fixtures
+
+touch "$SHIM/wt.fail" "$SHIM/bd-close.fail" "$SHIM/issue-close.fail"
+rm -rf "${QFF_STATE_DIR:?}"
+qff_record_write martinciu/ccpulse 547 checkout="$SCO" project=ccpulse branch=547-fix pr=12 outcome=needs-you bead=ccpulse-547
+printf '%s\n' "{\"state\":\"MERGED\",\"headRefName\":\"547-fix\",\"headRefOid\":\"$(git -C "$SCO" rev-parse 547-fix)\",\"isCrossRepository\":false}" >"$SHIM/pr-view-12.json"
+out=$(run_strict_ops cleanup)
+assert_contains "$out" "merge-plain=ok" "strict: merge survives failing cleanup steps in a plain call (rc 0)"
+assert_contains "$out" "janitor-plain=ok" "strict: janitor survives failing steps in a plain call"
+assert_contains "$(logf wt.log)" "remove --yes --foreground --force-delete 547-fix" "strict: ... having reached wt remove"
+assert_contains "$out" "end" "strict: cleanup — the script survives"
+clear_fixtures
+
+# ─── section: the CLI (bin/quickfix-factory) ──
+# The real CLI runs as a child process against the same shims, plus claude /
+# scutil / launchctl shims written below. The child gets QFF_BIN_DIR (the `s`
+# shim) and QFF_MERGEABLE_WAIT explicitly — the harness doesn't export them —
+# and XDG_CONFIG_HOME under the temp HOME, so issue_prepare's slug step finds
+# no slm and the branch is the bare issue number.
+echo
+echo "quickfix-factory (CLI)"
+
+CLI="$REPO/bin/quickfix-factory"
+new_world
+QFF_MERGEABLE_WAIT=0
+
+#   claude: records its argv (one [item] each) in claude.log and `pwd -P` in
+#           claude-cwd.log; runs claude.hook when it exists (something that
+#           happens on GitHub during the run); prints claude.out, exits with
+#           claude.rc (else 0); with claude.sleep it execs `sleep <n>` instead
+#           (the alarm test).
+#   scutil: `--get LocalHostName` → $SHIM/hostname.
+#   launchctl: logs to launchctl.log; `print` succeeds while launchctl.loaded
+#           exists; bootout removes it, bootstrap creates it.
+write_cli_shims() {
+  cat >"$SHIM/claude" <<'SHIM'
+#!/opt/homebrew/bin/bash
+d=$(cd "$(dirname "$0")" && pwd)
+{ printf 'argv:'; printf ' [%s]' "$@"; printf '\n'; } >>"$d/claude.log"
+pwd -P >>"$d/claude-cwd.log"
+echo "claude $*" >>"$d/calls.log"
+[ -x "$d/claude.hook" ] && "$d/claude.hook"
+[ -f "$d/claude.sleep" ] && exec sleep "$(cat "$d/claude.sleep")"
+[ -f "$d/claude.out" ] && cat "$d/claude.out"
+[ -f "$d/claude.rc" ] && exit "$(cat "$d/claude.rc")"
+exit 0
+SHIM
+  cat >"$SHIM/scutil" <<'SHIM'
+#!/opt/homebrew/bin/bash
+d=$(cd "$(dirname "$0")" && pwd)
+[ "$*" = "--get LocalHostName" ] || { echo "scutil shim: unsupported args: $*" >&2; exit 99; }
+cat "$d/hostname"
+SHIM
+  cat >"$SHIM/launchctl" <<'SHIM'
+#!/opt/homebrew/bin/bash
+d=$(cd "$(dirname "$0")" && pwd)
+echo "$*" >>"$d/launchctl.log"
+echo "launchctl $*" >>"$d/calls.log"
+case $1 in
+  print)     [ -e "$d/launchctl.loaded" ] && { echo "service = …"; exit 0; }
+             echo "Could not find service" >&2; exit 113 ;;
+  bootout)   rm -f "$d/launchctl.loaded" ;;
+  bootstrap) [ -e "$d/launchctl-bootstrap.fail" ] && { echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; }
+             touch "$d/launchctl.loaded" ;;
+  *)         echo "launchctl shim: unsupported args: $*" >&2; exit 99 ;;
+esac
+SHIM
+  chmod +x "$SHIM/claude" "$SHIM/scutil" "$SHIM/launchctl"
+}
+write_cli_shims
+
+CR="$T/cli"
+CCO=$(mk_repo "$CR" martinciu/ccpulse)          # the primary checkouts
+GCO=$(mk_repo "$CR" martinciu/gruppo)
+set_sesh ccpulse "$CCO" gruppo "$GCO"
+# The run's worktree: a separate repo whose HEAD is known up front (the wt
+# shim hands its path out), so the checkout never gains branch 547.
+CWT=$(mk_repo "$T/cliwt" martinciu/ccpulse)
+git -C "$CWT" switch -q -c 547
+git -C "$CWT" -c user.name=t -c user.email=t@t commit -q --allow-empty -m fix
+CSHA=$(git -C "$CWT" rev-parse HEAD)
+CWT_P=$(cd "$CWT" && pwd -P)
+CLI_CWD="$T/cli-cwd"
+mkdir -p "$CLI_CWD"
+CLI_CWD_P=$(cd "$CLI_CWD" && pwd -P)
+TODAY=$(date +%F)
+YESTERDAY=$(date -r $(($(date +%s) - 86400)) +%F)
+RUNJSON="$QFF_LOG_DIR/runs/$TODAY-martinciu__ccpulse-547.json"
+CLI_ENV=()
+
+# claude_says <result text> [jq-filter] → what the headless run prints.
+claude_says() {
+  jq -nc --arg r "$1" '{type:"result", subtype:"success", is_error:false, result:$r,
+    session_id:"x"} | '"${2:-.}" >"$SHIM/claude.out"
+}
+# cli_pr [jq-filter] → PR #12 as `gh pr view` shows it: this run's PR (head
+# 547, same repo, by the owner, created now, open, mergeable, head = the
+# worktree's HEAD). The filter says what differs.
+cli_pr() {
+  jq -nc --arg sha "$CSHA" --arg c "$(iso "$(date +%s)")" \
+    '{state:"OPEN", isDraft:false, headRefOid:$sha, headRefName:"547", baseRefName:"main",
+      isCrossRepository:false, author:{login:"martinciu", is_bot:false}, createdAt:$c,
+      mergeable:"MERGEABLE"} | '"${1:-.}" >"$SHIM/pr-view-12.json"
+}
+# cli_reset → a fresh pass world: ccpulse#547 is the one eligible issue, its
+# run says merge-ready PR #12, and the gate would pass.
+cli_reset() {
+  clear_fixtures; reset_logs
+  rm -f "${SHIM:?}"/claude.* "${SHIM:?}/labels.json" "${SHIM:?}/issue-meta.json" \
+    "${SHIM:?}/hostname" "${SHIM:?}/launchctl.loaded" "${SHIM:?}/search.json" "${SHIM:?}/issue-view.json" \
+    "${SHIM:?}/comments.after" "${SHIM:?}/graphql.after"
+  rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
+  echo Studio >"$SHIM/hostname"
+  claimed_issue
+  set_search "$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T00:00:00Z quick-fix)"
+  printf '%s\n' "$CWT" >"$SHIM/wt-switch.path"
+  claude_says $'did the work\nFACTORY: merge-ready PR #12'
+  cli_pr
+  set_checks 0 "$GREEN"
+  printf '%s' "$CSHA" >"$SHIM/pr-head"
+  CLI_ENV=()
+}
+# run_cli [args…] → out (stdout), rc, and the child's stderr in $SHIM/cli.err.
+run_cli() {
+  out=$(cd "$CLI_CWD" && env PATH="$SHIM:$ORIG_PATH" QFF_BIN_DIR="$SHIM/bin" QFF_MERGEABLE_WAIT=0 \
+    XDG_CONFIG_HOME="$HOME/.config" ${CLI_ENV[@]+"${CLI_ENV[@]}"} "$CLI" "$@" 2>"$SHIM/cli.err")
+  rc=$?
+}
+rec() { qff_record_get martinciu/ccpulse 547 "$1"; }   # the run record's field
+comments() { grep '^issue comment' "$SHIM/gh.log" 2>/dev/null; }
+summary() { grep 'pass: martinciu/' "$QFF_LOG_DIR/factory.log" 2>/dev/null | tail -n1 | cut -d' ' -f3-; }
+# during_run <shell code> → runs inside the claude shim, i.e. after the claim.
+during_run() { printf '#!/opt/homebrew/bin/bash\n%s\n' "$1" >"$SHIM/claude.hook"; chmod +x "$SHIM/claude.hook"; }
+# stranger_comments_during_run → bob comments on #547 while the run is going.
+stranger_comments_during_run() {
+  set_comments 547 bob; mv "$SHIM/comments-547.json" "$SHIM/comments.after"
+  during_run "cp '$SHIM/comments.after' '$SHIM/comments-547.json'"
+}
+# stranger_edits_during_run → mallory edits #547's body while the run is going.
+stranger_edits_during_run() {
+  set_graphql ".userContentEdits.nodes = [{editor: $(actor mallory)}]"; mv "$SHIM/graphql.json" "$SHIM/graphql.after"
+  during_run "cp '$SHIM/graphql.after' '$SHIM/graphql.json'"
+}
+
+# ── files ──
+assert_true "cli: bin/quickfix-factory exists and is executable" test -x "$CLI"
+assert_true "cli: bin/_quickfix-factory stays non-executable (sourced)" test ! -x "$LIB"
+PLT="$REPO/launchd/com.martinciu.quickfix-factory.plist"
+assert_eq "$(plutil -lint "$PLT" 2>&1 | sed 's/.*: //')" "OK" "plist: the tracked template passes plutil -lint"
+px() { plutil -extract "$1" raw -o - "$2" 2>/dev/null; }
+assert_eq "$(px Label "$PLT")" "com.martinciu.quickfix-factory" "plist: Label"
+assert_eq "$(px StartInterval "$PLT")" "600" "plist: StartInterval 600"
+assert_eq "$(px AbandonProcessGroup "$PLT")" "true" "plist: AbandonProcessGroup true (the tmux server outlives the job)"
+assert_eq "$(px RunAtLoad "$PLT")" "false" "plist: RunAtLoad false"
+assert_eq "$(px ProgramArguments.0 "$PLT") $(px ProgramArguments.1 "$PLT")" "/bin/sh -c" "plist: runs through /bin/sh -c"
+assert_eq "$(px ProgramArguments.2 "$PLT")" \
+  'PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/bin:/bin" exec /usr/bin/perl -e '"'"'alarm shift; exec @ARGV'"'"' 6300 "$HOME/.local/bin/quickfix-factory"' \
+  "plist: explicit PATH incl. the mise shims, execs the linked CLI under a 6300 s pass watchdog"
+assert_eq "$(px StandardOutPath "$PLT")|$(px StandardErrorPath "$PLT")" \
+  "__HOME__/Library/Logs/quickfix-factory/launchd.out.log|__HOME__/Library/Logs/quickfix-factory/launchd.err.log" \
+  "plist: stdout / stderr into the log dir (__HOME__ rendered by install)"
+
+# ── usage ──
+cli_reset
+run_cli --bogus
+assert_eq "$rc" "2" "cli: unknown argument -> exit 2"
+run_cli --issue
+assert_eq "$rc" "2" "cli: --issue without a value -> exit 2"
+run_cli --issue ccpulse547
+assert_eq "$rc" "2" "cli: --issue not <owner/repo>#<n> -> exit 2"
+run_cli --issue ''
+assert_eq "$rc" "2" "cli: --issue '' -> exit 2 (never a whole-queue pass)"
+assert_eq "$(logf gh.log)" "" "cli: usage errors call no gh"
+assert_true "cli: usage errors take no lock" test ! -e "$QFF_STATE_DIR/lock"
+
+# ── brakes ──
+cli_reset
+mkdir -p "$QFF_STATE_DIR"; touch "$QFF_STATE_DIR/pause"
+run_cli
+assert_eq "$rc" "0" "pass: pause file -> exit 0"
+assert_eq "$(logf gh.log)" "" "pass: pause file -> no gh calls"
+assert_contains "$(flog)" "pass: paused" "pass: pause file -> logged"
+
+cli_reset
+mkdir -p "$QFF_LOG_DIR"
+for i in 1 2 3 4 5; do echo "$TODAY 0$i:00:00 start martinciu/ccpulse#$i"; done >"$QFF_LOG_DIR/runs.log"
+run_cli
+assert_eq "$rc" "0" "pass: cap reached -> exit 0"
+assert_eq "$(logf gh.log)" "" "pass: cap reached -> no gh calls"
+assert_contains "$(flog)" "pass: daily cap reached" "pass: cap reached -> logged"
+
+cli_reset
+set_search
+mkdir -p "$QFF_LOG_DIR"
+{ for i in 1 2 3 4 5 6; do echo "$YESTERDAY 0$i:00:00 start martinciu/ccpulse#$i"; done
+  for i in 1 2 3 4; do echo "$TODAY 0$i:00:00 start martinciu/ccpulse#$i"; done
+  echo "$TODAY 05:00:00 note martinciu/ccpulse#9"; } >"$QFF_LOG_DIR/runs.log"
+run_cli
+assert_eq "$rc" "0" "pass: cap counts only today's start lines -> 4 today (+ yesterday's 6) -> not capped"
+assert_contains "$(logf gh.log)" "search issues --owner martinciu --label quick-fix" \
+  "pass: ... and the pass goes on to the queue"
+
+cli_reset
+CLI_ENV=(QFF_DAILY_CAP=abc)
+run_cli
+assert_eq "$rc" "1" "pass: a non-numeric QFF_DAILY_CAP -> exit 1 (factory failure)"
+assert_eq "$(logf gh.log)" "" "pass: ... before any gh call"
+CLI_ENV=(QFF_TIMEOUT=0)
+run_cli
+assert_eq "$rc" "1" "pass: QFF_TIMEOUT 0 (no alarm at all) -> exit 1"
+assert_eq "$(logf gh.log)" "" "pass: ... before any gh call"
+
+cli_reset
+CLI_ENV=(QFF_DAILY_CAP=0)
+run_cli
+assert_eq "$rc" "0" "pass: QFF_DAILY_CAP=0 with no runs.log yet -> exit 0 (capped)"
+assert_eq "$(logf gh.log)" "" "pass: ... no gh calls"
+assert_contains "$(flog)" "pass: daily cap reached" "pass: ... logged"
+
+cli_reset
+echo Laptop >"$SHIM/hostname"
+run_cli
+assert_eq "$rc" "1" "pass: not the Studio -> exit 1"
+assert_eq "$(logf gh.log)" "" "pass: not the Studio -> no gh calls"
+assert_contains "$(flog)" "not the Studio: Laptop" "pass: not the Studio -> logged"
+assert_true "pass: not the Studio -> no lock taken" test ! -e "$QFF_STATE_DIR/lock"
+
+# A tool missing from PATH is the factory failing, never an issue failing.
+# The PATH is the shims plus a farm of links to named system tools, never a
+# system directory: a real claude installed there must not be reachable.
+cli_reset
+NOCLAUDE="$T/no-claude-bin"
+rm -rf "$NOCLAUDE"; mkdir -p "$NOCLAUDE"
+for tool in jq git perl uuidgen readlink dirname mkdir rm date awk cat mktemp stat tr head tail grep sed sleep id; do
+  if p=$(PATH="$ORIG_PATH" command -v "$tool"); then ln -s "$p" "$NOCLAUDE/$tool"; fi
+done
+mv "$SHIM/claude" "$SHIM/claude.off"
+if PATH="$SHIM:$NOCLAUDE" command -v claude >/dev/null 2>&1; then
+  rc=refused; echo "  (a claude is reachable without the shim; the CLI was not run)"
+else
+  CLI_ENV=(PATH="$SHIM:$NOCLAUDE")
+  run_cli
+fi
+mv "$SHIM/claude.off" "$SHIM/claude"
+assert_eq "$rc" "1" "pass: claude missing from PATH -> exit 1"
+assert_eq "$(logf gh.log)" "" "pass: claude missing -> no gh call, no claim"
+assert_contains "$(flog)" "missing tool: claude" "pass: claude missing -> logged 'missing tool: <names>'"
+assert_eq "$(flog | grep -c 'missing tool:')" "1" "pass: claude missing -> one missing-tool line"
+assert_not_contains "$(flog)" "missing tool: claude " "pass: claude missing -> claude is the only tool missing"
+assert_true "pass: claude missing -> the lock is released" test ! -e "$QFF_STATE_DIR/lock"
+
+cli_reset
+mkdir -p "$QFF_STATE_DIR/lock"
+sleep 30 &
+LPID=$!
+echo "$LPID" >"$QFF_STATE_DIR/lock/pid"
+run_cli
+assert_eq "$rc" "0" "pass: lock held by a live pid -> exit 0"
+assert_eq "$(logf gh.log)" "" "pass: lock held by a live pid -> no gh calls"
+assert_eq "$(cat "$QFF_STATE_DIR/lock/pid" 2>/dev/null)" "$LPID" "pass: lock held -> the other pass's lock is left in place"
+# A live pid written before the last boot belongs to some other process now.
+touch -t 200001010000 "$QFF_STATE_DIR/lock/pid"
+set_search
+run_cli
+assert_eq "$rc" "0" "pass: a lock from before the last boot is stale (live but recycled pid) -> exit 0"
+assert_contains "$(logf gh.log)" "search issues --owner martinciu --label quick-fix" \
+  "pass: ... the pass took the lock and went on"
+kill "$LPID" 2>/dev/null; wait "$LPID" 2>/dev/null
+
+cli_reset
+set_search
+sleep 0 &
+DPID=$!
+wait "$DPID"
+mkdir -p "$QFF_STATE_DIR/lock"; echo "$DPID" >"$QFF_STATE_DIR/lock/pid"
+run_cli
+assert_eq "$rc" "0" "pass: stale lock -> exit 0"
+assert_contains "$(logf gh.log)" "search issues --owner martinciu --label quick-fix" \
+  "pass: stale lock -> removed, pass continues (gh search called)"
+assert_contains "$(flog)" "stale lock" "pass: stale lock -> logged"
+assert_true "pass: the pass releases its lock on exit" test ! -e "$QFF_STATE_DIR/lock"
+
+cli_reset
+mkdir -p "$QFF_STATE_DIR/lock"
+set_search
+run_cli
+assert_eq "$rc" "0" "pass: a lock dir without a pid file is stale -> exit 0"
+assert_contains "$(logf gh.log)" "search issues --owner martinciu --label quick-fix" "pass: ... and the pass goes on"
+
+# ── queue ──
+cli_reset
+set_search
+run_cli
+assert_eq "$rc" "0" "pass: nothing eligible -> exit 0"
+assert_not_contains "$(logf gh.log)" "--add-label" "pass: nothing eligible -> no claim"
+assert_contains "$(flog)" "pass: nothing eligible" "pass: nothing eligible -> logged"
+assert_true "pass: nothing eligible -> no runs.log start line" test ! -s "$QFF_LOG_DIR/runs.log"
+
+# The janitor runs every pass, between orphan recovery and the queue: a
+# handed-off record makes it ask for that branch's merged PR.
+cli_reset
+set_search
+qff_record_write martinciu/ccpulse 500 checkout="$CCO" project=ccpulse branch=500-fix outcome=ready
+run_cli
+assert_order "pass: orphan recovery, then the janitor, then the queue" \
+  "gh search issues --owner martinciu --label factory:working" \
+  "gh pr list -R martinciu/ccpulse --head 500-fix --state merged" \
+  "gh search issues --owner martinciu --label quick-fix"
+
+cli_reset
+touch "$SHIM/search.fail"
+run_cli
+assert_eq "$rc" "1" "pass: the queue search failing -> exit 1 (factory failure)"
+assert_not_contains "$(logf gh.log)" "--add-label" "pass: search failing -> no claim"
+
+cli_reset
+touch "$SHIM/working.fail"
+qff_record_write martinciu/ccpulse 500 checkout="$CCO" project=ccpulse branch=500-fix outcome=ready
+run_cli
+assert_eq "$rc" "1" "pass: the orphan search failing -> exit 1 (factory failure: gh outage / expired auth)"
+assert_contains "$(flog)" "pass: orphan search failed" "pass: orphan search failing -> logged"
+assert_contains "$(logf gh.log)" "pr list -R martinciu/ccpulse --head 500-fix --state merged" \
+  "pass: orphan search failing -> the janitor still runs"
+assert_not_contains "$(logf gh.log)" "--label quick-fix" "pass: orphan search failing -> no new issue this pass"
+assert_not_contains "$(logf gh.log)" "--add-label" "pass: orphan search failing -> no claim"
+
+# ── merge-ready, may merge ──
+cli_reset
+run_cli
+assert_eq "$rc" "0" "pass: merge-ready in ccpulse -> exit 0"
+assert_order "pass: merge-ready in ccpulse -> claim, then pr merge, then factory:working removed" \
+  "gh issue edit 547 -R martinciu/ccpulse --add-label factory:working" \
+  "gh pr merge 12" \
+  "gh issue edit 547 -R martinciu/ccpulse --remove-label factory:working"
+assert_order "pass: ... with the claude run between the claim and the merge" \
+  "gh issue edit 547 -R martinciu/ccpulse --add-label factory:working" "claude -p" "gh pr merge 12"
+assert_contains "$(logf gh.log)" "pr merge 12 -R martinciu/ccpulse --squash --match-head-commit $CSHA" \
+  "pass: the merge pins the head the gate verified (--match-head-commit <oid>)"
+cl=$(logf claude.log)
+CSID=$(printf '%s' "$cl" | sed -nE 's/.*\[--session-id\] \[([^]]*)\].*/\1/p')
+assert_true "pass: the session id is a lowercase UUID" \
+  bash -c '[[ $1 =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]' _ "$CSID"
+assert_eq "$cl" "argv: [-p] [/mc:factory 547] [--session-id] [$CSID] [--permission-mode] [auto] [--output-format] [json]" \
+  "pass: claude got -p '/mc:factory 547' --session-id <uuid> --permission-mode auto --output-format json"
+assert_eq "$(logf claude-cwd.log)" "$CWT_P" "pass: claude runs in the worktree"
+assert_eq "$(grep -sF 'pr merge' "$SHIM/gh-cwd.log" | cut -f1)" "$CLI_CWD_P" \
+  "pass: the pass itself never leaves its cwd (pr merge from the launch dir)"
+assert_eq "$(grep -sF ' remove ' "$SHIM/wt-cwd.log" | cut -f1)" "$CLI_CWD_P" \
+  "pass: ... nor does wt remove run from inside the worktree"
+assert_eq "$(grep -sF -- '--remove-label factory:working' "$SHIM/gh-cwd.log" | cut -f1)" "$CLI_CWD_P" \
+  "pass: ... nor the label removal"
+assert_eq "$(grep -c " start " "$QFF_LOG_DIR/runs.log" 2>/dev/null)" "1" "pass: runs.log gained one start line"
+assert_true "pass: ... '<date> <time> start <owner/repo>#<n>' dated today" \
+  grep -sEq "^$TODAY [0-9]{2}:[0-9]{2}:[0-9]{2} start martinciu/ccpulse#547\$" "$QFF_LOG_DIR/runs.log"
+assert_contains "$(logf wt.log)" "-C $CCO switch --create --no-cd --format=json 547" \
+  "pass: the worktree via wt switch --create --no-cd --format=json <branch>"
+assert_contains "$(logf gh.log)" "label list -R martinciu/ccpulse --json name --limit 200" "pass: labels listed in the claimed repo"
+assert_eq "$(grep -sc '^label create' "$SHIM/gh.log")" "4" "pass: the four missing labels created"
+assert_contains "$(logf gh.log)" "label create factory:merged -R martinciu/ccpulse --color 6f42c1 --description quickfix-factory merged the PR itself" \
+  "pass: factory:merged created (purple, like GitHub's merged)"
+assert_not_contains "$(logf gh.log)" "label edit" "pass: never edits a label"
+assert_true "pass: the run's JSON saved under runs/<date>-<owner>__<repo>-<n>.json" cmp -s "$RUNJSON" "$SHIM/claude.out"
+assert_true "pass: ... and its stderr beside it (.err)" test -f "${RUNJSON%.json}.err"
+rec outcome >/dev/null 2>&1; assert_eq "$?" "1" "pass: merged -> the run record is deleted"
+assert_contains "$(logf bd-closed)" "ccpulse-547" "pass: merged -> the bead is closed (qff_merge ran its cleanup)"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=merged rc=0 reason=merged PR #12" \
+  "pass: one summary line in factory.log"
+assert_order "pass: merged -> factory:merged added, then factory:working removed" \
+  "gh pr merge 12" "gh issue edit 547 -R martinciu/ccpulse --add-label factory:merged" \
+  "gh issue edit 547 -R martinciu/ccpulse --remove-label factory:working"
+assert_not_contains "$(logf gh.log)" "--add-label factory:ready" "pass: merged -> no factory:ready"
+assert_not_contains "$(logf gh.log)" "--add-label factory:needs-you" "pass: merged -> no factory:needs-you"
+assert_true "pass: the lock is released" test ! -e "$QFF_STATE_DIR/lock"
+assert_eq "$(logf s.log)" "" "pass: merged -> no tmux session"
+assert_eq "$(cat "$SHIM/cli.err")" "" "pass: merged -> nothing on stderr"
+
+# factory:merged can't be added: the merge and its cleanup stand, the issue
+# is closed, factory:working still comes off.
+cli_reset
+touch "$SHIM/add-label.factory:merged.fail"
+run_cli
+assert_eq "$rc" "0" "pass: factory:merged failing -> still exit 0"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=merged rc=0 reason=merged PR #12" \
+  "pass: factory:merged failing -> still outcome=merged"
+assert_contains "$(flog)" "cleanup: label factory:merged not added" "pass: factory:merged failing -> logged"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --remove-label factory:working" \
+  "pass: factory:merged failing -> factory:working still removed (the issue is closed)"
+assert_contains "$(logf bd-closed)" "ccpulse-547" "pass: factory:merged failing -> the cleanup still ran"
+rec outcome >/dev/null 2>&1; assert_eq "$?" "1" "pass: factory:merged failing -> the run record is still deleted"
+
+# Labels: only the missing ones are created.
+cli_reset
+echo '[{"name":"factory:working"},{"name":"bug"},{"name":"factory:ready"}]' >"$SHIM/labels.json"
+run_cli
+assert_eq "$(grep -s '^label create' "$SHIM/gh.log" | cut -d' ' -f3 | tr '\n' ' ')" "factory:needs-you factory:merged " \
+  "pass: labels -> only the missing ones are created"
+cli_reset
+touch "$SHIM/label-list.fail"
+run_cli
+assert_eq "$rc" "1" "pass: labels unreadable -> exit 1"
+assert_not_contains "$(logf gh.log)" "--add-label" "pass: labels unreadable -> nothing claimed"
+cli_reset
+touch "$SHIM/label-create.fail"
+run_cli
+assert_eq "$rc" "1" "pass: a label can't be created -> exit 1"
+assert_not_contains "$(logf gh.log)" "--add-label" "pass: label create failing -> nothing claimed"
+
+# The claim failing ends the pass with nothing else done.
+cli_reset
+touch "$SHIM/add-label.factory:working.fail"
+run_cli
+assert_eq "$rc" "1" "pass: the claim failing -> exit 1"
+assert_true "pass: claim failing -> no runs.log start line" test ! -s "$QFF_LOG_DIR/runs.log"
+rec outcome >/dev/null 2>&1; assert_eq "$?" "1" "pass: claim failing -> no run record"
+assert_eq "$(logf claude.log)" "" "pass: claim failing -> no run"
+assert_not_contains "$(logf gh.log)" "--remove-label" "pass: claim failing -> no label removal"
+
+# The claim-time run record can't be written (a file where the runs dir should
+# be): the headless run never starts, the issue goes to the owner as it is.
+cli_reset
+mkdir -p "$QFF_STATE_DIR"; : >"$QFF_STATE_DIR/runs"
+run_cli
+assert_eq "$rc" "1" "pass: the claim-time run record can't be written -> exit 1 (factory failure)"
+assert_eq "$(logf claude.log)" "" "pass: run record unavailable -> no claude run"
+assert_not_contains "$(logf wt.log)" "switch" "pass: run record unavailable -> no worktree"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --add-label factory:working" "pass: run record unavailable -> the issue was claimed"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --add-label factory:needs-you" "pass: run record unavailable -> factory:needs-you"
+assert_contains "$(comments)" "quickfix-factory: run record unavailable" "pass: run record unavailable -> one comment with that reason"
+assert_not_contains "$(comments)" "/pull/" "pass: run record unavailable -> the comment links no PR"
+assert_eq "$(logf s.log)" "" "pass: run record unavailable -> no tmux (no session to resume)"
+assert_order "pass: run record unavailable -> claim, then needs-you, then factory:working removed" \
+  "gh issue edit 547 -R martinciu/ccpulse --add-label factory:working" \
+  "gh issue edit 547 -R martinciu/ccpulse --add-label factory:needs-you" \
+  "gh issue edit 547 -R martinciu/ccpulse --remove-label factory:working"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=- reason=run record unavailable" \
+  "pass: run record unavailable -> summary line (no run: rc=-)"
+assert_true "pass: run record unavailable -> the lock is released" test ! -e "$QFF_STATE_DIR/lock"
+
+# ── merge-ready, not merged ──
+cli_reset
+run_cli --no-merge
+assert_eq "$rc" "0" "pass: --no-merge -> exit 0"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --add-label factory:ready" "pass: --no-merge -> factory:ready"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: --no-merge -> no pr merge"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --remove-label factory:working" "pass: --no-merge -> factory:working removed"
+CSID=$(sed -nE 's/.*\[--session-id\] \[([^]]*)\].*/\1/p' "$SHIM/claude.log" 2>/dev/null)
+assert_eq "$(rec outcome)|$(rec pr)|$(rec branch)|$(rec worktree)|$(rec session_id)|$(rec bead)|$(rec project)|$(rec checkout)" \
+  "ready|12|547|$CWT|$CSID|ccpulse-547|ccpulse|$CCO" "pass: --no-merge -> the record holds outcome ready and everything known"
+assert_true "pass: ... and its start epoch" bash -c '[[ $1 =~ ^[1-9][0-9]+$ ]]' _ "$(rec started)"
+assert_contains "$(logf s.log)" "S_CLAUDE_CMD=claude --resume $CSID" "pass: ready -> tmux resumes the run's session"
+assert_eq "$(comments)" "" "pass: ready -> no issue comment"
+assert_contains "$(logf osascript.args)" "martinciu/ccpulse#547: ready to merge $EM tmux ccpulse/547" "pass: ready -> notified 'ready to merge'"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=ready rc=0 reason=ready to merge" "pass: --no-merge -> summary line"
+
+cli_reset
+set_search "$(issue_obj martinciu/gruppo 547 martinciu 2026-11-01T00:00:00Z quick-fix)"
+run_cli
+assert_eq "$rc" "0" "pass: merge-ready in gruppo -> exit 0"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/gruppo --add-label factory:ready" "pass: merge-ready in gruppo -> factory:ready"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: merge-ready in gruppo -> no pr merge"
+assert_not_contains "$(logf gh.log)" "pr checks" "pass: merge-ready in gruppo -> no gate either"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/gruppo --remove-label factory:working" "pass: gruppo -> factory:working removed"
+
+# The run's PR number is untrusted: a PR whose head isn't this run's branch
+# drives nothing.
+cli_reset
+cli_pr '.headRefName = "999-other"'
+run_cli
+assert_eq "$rc" "0" "pass: merge-ready naming someone else's PR -> exit 0"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: ... no pr merge"
+assert_not_contains "$(logf gh.log)" "pr checks" "pass: ... never reaches the gate"
+assert_contains "$(logf gh.log)" "--add-label factory:needs-you" "pass: ... needs-you"
+assert_contains "$(flog)" "pr #12 ignored: head 999-other" "pass: ... logged 'pr #<N> ignored: head <x>'"
+assert_eq "$(rec pr)" "" "pass: ... the record keeps no pr"
+assert_not_contains "$(comments)" "/pull/12" "pass: ... the comment links no PR"
+cli_reset
+cli_pr '.isCrossRepository = true'
+run_cli
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: merge-ready naming a fork PR -> no pr merge"
+assert_eq "$(rec pr)" "" "pass: fork PR -> the record keeps no pr"
+cli_reset
+cli_pr '.headRefName = "999-other"'
+run_cli --no-merge
+assert_contains "$(logf gh.log)" "--add-label factory:needs-you" "pass: --no-merge with someone else's PR -> needs-you, not ready"
+assert_not_contains "$(logf gh.log)" "--add-label factory:ready" "pass: ... never factory:ready"
+
+# Gate and merge failures become needs-you.
+cli_reset
+set_checks 0 '[{"bucket":"fail"}]'
+run_cli
+assert_eq "$rc" "0" "pass: gate fails -> exit 0"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: gate fails -> no pr merge"
+assert_contains "$(comments)" "quickfix-factory: gate: checks fail" "pass: gate fails -> needs-you naming the failed condition"
+assert_eq "$(rec outcome)" "needs-you" "pass: gate fails -> record outcome needs-you"
+cli_reset
+touch "$SHIM/pr-merge.fail"
+run_cli
+assert_eq "$rc" "0" "pass: the merge fails -> exit 0"
+assert_contains "$(comments)" "merge failed: X Pull request martinciu/ccpulse#12 is not mergeable" \
+  "pass: the merge fails -> needs-you with 'merge failed: <first stderr line>'"
+assert_eq "$(logf bd-closed)" "" "pass: the merge fails -> no cleanup (bead open)"
+assert_eq "$(rec outcome)" "needs-you" "pass: the merge fails -> record kept, outcome needs-you"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "pass: the merge fails -> factory:working removed"
+
+# Strangers' input since the claim: re-checked after every run, before any
+# outcome. It overrides merge-ready (no gate, no factory:ready).
+cli_reset
+set_search "$(issue_obj martinciu/gruppo 547 martinciu 2026-11-01T00:00:00Z quick-fix)"
+stranger_comments_during_run
+run_cli
+assert_eq "$rc" "0" "pass: a foreign comment during the run (no-merge repo, merge-ready) -> exit 0"
+assert_contains "$(comments)" "quickfix-factory: untrusted input since claim: comment by bob" \
+  "pass: ... needs-you 'untrusted input since claim: comment by bob'"
+assert_not_contains "$(logf gh.log)" "--add-label factory:ready" "pass: ... never factory:ready"
+assert_eq "$(qff_record_get martinciu/gruppo 547 outcome)" "needs-you" "pass: ... record outcome needs-you"
+cli_reset
+set_search "$(issue_obj martinciu/gruppo 547 martinciu 2026-11-01T00:00:00Z quick-fix)"
+stranger_edits_during_run
+run_cli
+assert_contains "$(comments)" "quickfix-factory: untrusted input since claim: edited by mallory" \
+  "pass: an edit by a stranger during the run -> needs-you 'untrusted input since claim: edited by mallory'"
+assert_not_contains "$(logf gh.log)" "--add-label factory:ready" "pass: ... never factory:ready"
+cli_reset
+stranger_comments_during_run
+run_cli --no-merge
+assert_contains "$(comments)" "untrusted input since claim: comment by bob" "pass: --no-merge + a foreign comment -> needs-you"
+assert_not_contains "$(logf gh.log)" "--add-label factory:ready" "pass: --no-merge + a foreign comment -> never factory:ready"
+cli_reset
+stranger_comments_during_run
+run_cli
+assert_contains "$(comments)" "untrusted input since claim: comment by bob" "pass: may-merge repo + a foreign comment -> needs-you"
+assert_not_contains "$(logf gh.log)" "pr checks" "pass: ... the gate is never reached"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: ... no pr merge"
+cli_reset
+claude_says "FACTORY: stopped $EM Step 1: x"
+stranger_comments_during_run
+run_cli
+assert_contains "$(comments)" "untrusted input since claim: comment by bob" "pass: a stopped run + a foreign comment -> the owner is told about the stranger"
+cli_reset
+during_run "touch '$SHIM/comments.fail'"
+run_cli
+assert_contains "$(comments)" "untrusted input since claim: comments unavailable" \
+  "pass: the re-check can't read the comments -> needs-you (fails closed)"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: ... no pr merge"
+
+# A pause that lands while the gate runs stops the merge.
+cli_reset
+printf '#!/opt/homebrew/bin/bash\ncase " $* " in *" defaultBranchRef "*) mkdir -p "%s"; touch "%s/pause" ;; esac\n' \
+  "$QFF_STATE_DIR" "$QFF_STATE_DIR" >"$SHIM/gh.hook"
+chmod +x "$SHIM/gh.hook"
+run_cli
+assert_eq "$rc" "0" "pass: paused while the gate ran -> exit 0"
+assert_contains "$(logf gh.log)" "repo view martinciu/ccpulse --json defaultBranchRef" "pass: ... (the gate did run)"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: paused before the merge -> no pr merge"
+assert_contains "$(logf gh.log)" "--add-label factory:ready" "pass: paused before the merge -> factory:ready"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=ready rc=0 reason=paused before merge" "pass: ... reason 'paused before merge'"
+rm -f "$SHIM/gh.hook"
+
+# ── the run stops ──
+cli_reset
+claude_says "FACTORY: stopped $EM Step 1: no usable sketch"
+run_cli
+assert_eq "$rc" "0" "pass: stopped -> exit 0"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --add-label factory:needs-you" "pass: stopped -> factory:needs-you"
+assert_contains "$(comments)" "quickfix-factory: stopped $EM Step 1: no usable sketch" "pass: stopped -> one comment with the reason"
+CSID=$(sed -nE 's/.*\[--session-id\] \[([^]]*)\].*/\1/p' "$SHIM/claude.log" 2>/dev/null)
+assert_contains "$(logf s.log)" "argv: [ccpulse] [547]" "pass: stopped -> tmux session <project>/<branch>"
+assert_contains "$(logf s.log)" "S_CLAUDE_CMD=claude --resume $CSID" "pass: stopped -> ... resuming the run's session"
+assert_contains "$(logf osascript.args)" "martinciu/ccpulse#547: stopped $EM Step 1: no usable sketch $EM tmux ccpulse/547" \
+  "pass: stopped -> notified"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "pass: stopped -> factory:working removed"
+assert_eq "$(rec outcome)" "needs-you" "pass: stopped -> record outcome needs-you"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=0 reason=stopped $EM Step 1: no usable sketch" \
+  "pass: stopped -> summary line"
+cli_reset
+claude_says "FACTORY: stopped $EM Step 1: no usable sketch"
+CLI_ENV=(LC_ALL=C LANG=)
+run_cli
+assert_contains "$(comments)" "quickfix-factory: stopped $EM Step 1: no usable sketch" \
+  "pass: stopped -> same reason in the C locale (launchd has no LANG)"
+
+cli_reset
+claude_says "FACTORY: needs-you PR #12 $EM smoke test not run"
+run_cli
+assert_contains "$(comments)" "quickfix-factory: needs-you $EM smoke test not run $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "pass: needs-you with this run's PR -> the comment links it"
+assert_eq "$(rec pr)" "12" "pass: needs-you with this run's PR -> recorded"
+
+cli_reset
+printf 30 >"$SHIM/claude.sleep"
+CLI_ENV=(QFF_TIMEOUT=1)
+t0=$(date +%s)
+run_cli
+t1=$(date +%s)
+assert_eq "$rc" "142" "pass: claude killed by alarm -> exit 142"
+assert_true "pass: ... after about QFF_TIMEOUT, not the 30 s sleep" test $((t1 - t0)) -lt 30
+assert_contains "$(comments)" "quickfix-factory: run timed out" "pass: alarm -> needs-you 'run timed out'"
+assert_contains "$(logf s.log)" "S_CLAUDE_CMD=claude --resume" "pass: alarm -> tmux resume"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "pass: alarm -> factory:working removed"
+assert_eq "$(summary | sed 's/ reason=.*//')" "pass: martinciu/ccpulse#547 outcome=needs-you rc=142" "pass: alarm -> summary rc=142"
+
+cli_reset
+: >"$SHIM/claude.out"
+run_cli
+assert_eq "$rc" "0" "pass: the run printed nothing -> exit 0"
+assert_contains "$(comments)" "quickfix-factory: run failed: no output" "pass: empty run output -> needs-you 'run failed: no output'"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: empty run output -> no merge"
+cli_reset
+printf 'this is not json\n' >"$SHIM/claude.out"
+run_cli
+assert_eq "$rc" "0" "pass: invalid JSON -> exit 0"
+assert_contains "$(comments)" "quickfix-factory: run failed: invalid JSON" "pass: invalid JSON -> needs-you"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: invalid JSON -> no merge"
+cli_reset
+printf '%s\n%s\n' "$(cat "$SHIM/claude.out")" "$(cat "$SHIM/claude.out")" >"$SHIM/claude.out.2"
+mv "$SHIM/claude.out.2" "$SHIM/claude.out"
+run_cli
+assert_contains "$(comments)" "run failed: invalid JSON" "pass: two JSON documents -> invalid JSON, no merge"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: two JSON documents -> no merge"
+cli_reset
+claude_says 'FACTORY: merge-ready PR #12' '.is_error = true'
+run_cli
+assert_contains "$(comments)" "run failed: error result" "pass: is_error true -> needs-you, even with a merge-ready line"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: is_error -> no merge"
+cli_reset
+printf 3 >"$SHIM/claude.rc"
+run_cli
+assert_contains "$(comments)" "run failed: rc 3" "pass: claude rc 3 -> needs-you 'run failed: rc 3'"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: rc 3 (merge-ready printed) -> no merge"
+cli_reset
+claude_says 'all done, no marker'
+run_cli
+assert_contains "$(comments)" "quickfix-factory: no FACTORY line" "pass: no FACTORY line -> needs-you"
+cli_reset
+claude_says ''
+run_cli
+assert_contains "$(comments)" "quickfix-factory: no FACTORY line" "pass: empty result -> needs-you"
+
+# ── preparation fails ──
+cli_reset
+echo ccpulse-547 >"$SHIM/bd-closed"
+run_cli
+assert_eq "$rc" "0" "pass: issue_prepare fails (closed bead) -> exit 0"
+assert_contains "$(comments)" "quickfix-factory: bead ccpulse-547 closed" "pass: closed bead -> needs-you 'bead <id> closed'"
+assert_eq "$(logf s.log)" "" "pass: closed bead -> no tmux"
+assert_eq "$(logf claude.log)" "" "pass: closed bead -> no run"
+assert_not_contains "$(logf wt.log)" "switch" "pass: closed bead -> no worktree"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "pass: closed bead -> factory:working removed"
+assert_eq "$(rec outcome)" "needs-you" "pass: closed bead -> record outcome needs-you"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=- reason=bead ccpulse-547 closed" \
+  "pass: closed bead -> summary line (no run: rc=-)"
+cli_reset
+echo ccpulse-547 >"$SHIM/bd-closed"
+CLI_ENV=(LC_ALL=C LANG=)
+run_cli
+assert_contains "$(comments)" "quickfix-factory: bead ccpulse-547 closed" \
+  "pass: closed bead -> same reason in the C locale"
+
+cli_reset
+echo "$CCO" >"$SHIM/bd.fail"
+# --issue skips only the search: the skip reasons (here: no beads) still apply.
+issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T00:00:00Z quick-fix >"$SHIM/issue-view.json"
+run_cli --issue martinciu/ccpulse#547
+assert_contains "$(flog)" "skip: martinciu/ccpulse#547 $EM no beads" "pass: --issue still applies the skip reasons"
+assert_not_contains "$(logf gh.log)" "--add-label" "pass: --issue skipped -> no claim"
+rm -f "$SHIM/bd.fail"
+
+cli_reset
+touch "$SHIM/wt-switch.fail"
+run_cli
+assert_eq "$rc" "0" "pass: the worktree can't be made -> exit 0"
+assert_contains "$(comments)" "quickfix-factory: worktree failed: wt: branch is checked out elsewhere" \
+  "pass: wt switch failing -> needs-you 'worktree failed: <first stderr line>'"
+assert_eq "$(logf claude.log)" "" "pass: wt switch failing -> no run"
+assert_eq "$(logf s.log)" "" "pass: wt switch failing -> no tmux"
+
+# ── the primary is refreshed before a new worktree ──
+# wt switch --create bases the branch on the primary's local default branch, so
+# the pass fast-forwards the primary first (a stale base = a fix against code
+# already changed on origin). The run stops at step 1 (claude_says) so the
+# merge cleanup's own pull never muddies the order. The CLI fixtures' checkout
+# has no upstream, so its pull fails unless a test sets one.
+cli_reset
+claude_says "FACTORY: stopped $EM Step 1: x"
+git -C "$CCO" branch -q --set-upstream-to=origin/main main
+CLI_OTHER="$T/cli-other"
+rm -rf "$CLI_OTHER"
+git clone -q "$CR/github.com/martinciu/ccpulse.git" "$CLI_OTHER"
+git -C "$CLI_OTHER" -c user.name=t -c user.email=t@t commit -q --allow-empty -m upstream
+git -C "$CLI_OTHER" push -q origin main
+CLI_ORIGIN_MAIN=$(git -C "$CLI_OTHER" rev-parse HEAD)
+run_cli
+git -C "$CCO" branch -q --unset-upstream
+assert_eq "$rc" "0" "pass: a fresh claim -> exit 0"
+assert_order "pass: a fresh claim -> the primary's pull --ff-only before wt switch --create"   "gh issue edit 547 -R martinciu/ccpulse --add-label factory:working"   "git -C $CCO pull --ff-only" "wt -C $CCO switch --create" "claude -p"
+assert_eq "$(git -C "$CCO" rev-parse HEAD)" "$CLI_ORIGIN_MAIN" "pass: ... and the primary is at origin/main (the new branch's base)"
+assert_not_contains "$(flog)" "primary pull failed" "pass: ... nothing logged when the pull works"
+
+cli_reset
+claude_says "FACTORY: stopped $EM Step 1: x"
+run_cli   # no upstream: the pull itself fails
+assert_eq "$rc" "0" "pass: the primary's pull fails -> exit 0 (never fails the pass)"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM primary pull failed" "pass: ... logged"
+assert_order "pass: ... the pull was tried, then the worktree is made anyway"   "git -C $CCO pull --ff-only" "wt -C $CCO switch --create"
+assert_contains "$(logf claude.log)" "[/mc:factory 547]" "pass: ... and the run goes ahead"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=0 reason=stopped $EM Step 1: x"   "pass: ... the issue ends as it would with a good pull"
+
+# The intake skips an issue whose branch already exists, so the branch can only
+# appear between the intake and the worktree step: a gh hook makes it at the
+# claim. (Passes on the old CLI too: it guards "--create case only".)
+cli_reset
+claude_says "FACTORY: stopped $EM Step 1: x"
+printf '#!/opt/homebrew/bin/bash\ncase "$*" in *"--add-label factory:working"*) git -C "%s" branch -q 547 ;; esac\n' "$CCO" >"$SHIM/gh.hook"
+chmod +x "$SHIM/gh.hook"
+run_cli
+git -C "$CCO" branch -q -D 547
+assert_eq "$rc" "0" "pass: the branch already exists -> exit 0"
+assert_not_contains "$(logf calls.log)" " pull" "pass: ... the worktree is reused, so the primary is left alone (no pull)"
+assert_contains "$(logf wt.log)" "-C $CCO switch --no-cd --format=json 547" "pass: ... wt switch without --create"
+assert_contains "$(logf claude.log)" "[/mc:factory 547]" "pass: ... and the run goes ahead"
+
+# ── needs-you label can't be added ──
+cli_reset
+claude_says "FACTORY: stopped $EM Step 2: tests red"
+touch "$SHIM/add-label.factory:needs-you.fail"
+run_cli
+assert_eq "$rc" "0" "pass: the needs-you label can't be added -> exit 0"
+assert_not_contains "$(logf gh.log)" "--remove-label factory:working" \
+  "pass: needs-you label failing -> factory:working kept (orphan recovery retries)"
+assert_eq "$(rec outcome)" "needs-you" "pass: needs-you label failing -> record outcome needs-you (no second comment later)"
+
+# ── --issue ──
+cli_reset
+issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T00:00:00Z quick-fix >"$SHIM/issue-view.json"
+claude_says "FACTORY: stopped $EM Step 1: x"
+run_cli --issue martinciu/ccpulse#547
+assert_eq "$rc" "0" "pass: --issue -> exit 0"
+assert_contains "$(logf gh.log)" "issue view 547 -R martinciu/ccpulse --json number,author,labels,createdAt" "pass: --issue reads that issue"
+assert_not_contains "$(logf gh.log)" "--label quick-fix" "pass: --issue skips the search"
+assert_contains "$(logf gh.log)" "--add-label factory:working" "pass: --issue claims it"
+
+# ── install ──
+cli_reset
+IH="$T/inst-home"
+mkdir -p "$IH"
+echo Laptop >"$SHIM/hostname"
+out=$(HOME="$IH" PATH="$SHIM:$ORIG_PATH" "$CLI" install 2>"$SHIM/cli.err"); rc=$?
+assert_eq "$rc" "1" "install: hostname not Studio -> exit 1"
+assert_eq "$(find "$IH" -mindepth 1 | head -n1)" "" "install: not Studio -> nothing written"
+assert_eq "$(logf launchctl.log)" "" "install: not Studio -> no launchctl"
+assert_contains "$(cat "$SHIM/cli.err")" "Studio" "install: not Studio -> says why"
+
+echo Studio >"$SHIM/hostname"
+out=$(HOME="$IH" PATH="$SHIM:$ORIG_PATH" "$CLI" install 2>"$SHIM/cli.err"); rc=$?
+assert_eq "$rc" "1" "install: ~/.local/bin/quickfix-factory not linked yet -> exit 1"
+assert_eq "$(find "$IH" -mindepth 1 | head -n1)" "" "install: not linked -> nothing written"
+assert_eq "$(logf launchctl.log)" "" "install: not linked -> no launchctl"
+assert_contains "$(cat "$SHIM/cli.err")" "bootstrap" "install: not linked -> says to run bootstrap first"
+mkdir -p "$IH/.local/bin"
+ln -s "$CLI" "$IH/.local/bin/quickfix-factory"
+IPL="$IH/Library/LaunchAgents/com.martinciu.quickfix-factory.plist"
+out=$(HOME="$IH" PATH="$SHIM:$ORIG_PATH" "$CLI" install 2>"$SHIM/cli.err"); rc=$?
+assert_eq "$rc" "0" "install: Studio -> exit 0"
+assert_true "install: the plist is rendered into ~/Library/LaunchAgents" test -f "$IPL"
+assert_not_contains "$(cat "$IPL" 2>/dev/null)" "__HOME__" "install: no __HOME__ left"
+assert_eq "$(px StandardOutPath "$IPL")|$(px StandardErrorPath "$IPL")" \
+  "$IH/Library/Logs/quickfix-factory/launchd.out.log|$IH/Library/Logs/quickfix-factory/launchd.err.log" \
+  "install: __HOME__ -> \$HOME in the log paths"
+assert_eq "$(px ProgramArguments.2 "$IPL")" "$(px ProgramArguments.2 "$PLT")" \
+  "install: the command keeps its literal \$HOME (sh expands it at run time)"
+assert_eq "$(plutil -lint "$IPL" 2>&1 | sed 's/.*: //')" "OK" "install: the rendered plist passes plutil -lint"
+assert_true "install: the log dir exists" test -d "$IH/Library/Logs/quickfix-factory"
+assert_contains "$(logf launchctl.log)" "bootstrap gui/$(id -u) $IPL" "install: launchctl bootstrap gui/<uid> <plist>"
+assert_not_contains "$(logf launchctl.log)" "bootout" "install: not loaded before -> no bootout"
+assert_eq "$(cat "$SHIM/cli.err")" "" "install: Studio -> nothing on stderr"
+
+reset_logs
+touch "$SHIM/launchctl.loaded"
+out=$(HOME="$IH" PATH="$SHIM:$ORIG_PATH" "$CLI" install 2>"$SHIM/cli.err"); rc=$?
+assert_eq "$rc" "0" "install: previously loaded -> exit 0"
+assert_order "install: previously loaded -> bootout first, then bootstrap" \
+  "launchctl print gui/$(id -u)/com.martinciu.quickfix-factory" \
+  "launchctl bootout gui/$(id -u)/com.martinciu.quickfix-factory" \
+  "launchctl bootstrap gui/$(id -u) $IPL"
+
+reset_logs
+touch "$SHIM/launchctl-bootstrap.fail"
+rm -f "$SHIM/launchctl.loaded"
+out=$(HOME="$IH" PATH="$SHIM:$ORIG_PATH" "$CLI" install 2>"$SHIM/cli.err"); rc=$?
+assert_eq "$rc" "1" "install: launchctl bootstrap failing -> exit 1"
+rm -f "$SHIM/launchctl-bootstrap.fail"
+
+# A pass holds the lock: booting the loaded agent out would orphan its
+# headless run, so install refuses before writing or calling anything.
+reset_logs
+rm -f "$IPL"
+touch "$SHIM/launchctl.loaded"
+rm -rf "$QFF_STATE_DIR"; mkdir -p "$QFF_STATE_DIR/lock"
+sleep 30 &
+LPID=$!
+echo "$LPID" >"$QFF_STATE_DIR/lock/pid"
+out=$(HOME="$IH" PATH="$SHIM:$ORIG_PATH" "$CLI" install 2>"$SHIM/cli.err"); rc=$?
+assert_eq "$rc" "1" "install: a pass holds the lock -> exit 1"
+assert_eq "$(logf launchctl.log)" "" "install: a pass holds the lock -> no launchctl call at all"
+assert_true "install: a pass holds the lock -> the plist is not (re)written" test ! -e "$IPL"
+assert_true "install: a pass holds the lock -> the agent stays loaded" test -e "$SHIM/launchctl.loaded"
+assert_contains "$(cat "$SHIM/cli.err")" "a pass is running — try again when it ends" "install: a pass holds the lock -> says why"
+assert_eq "$(cat "$QFF_STATE_DIR/lock/pid" 2>/dev/null)" "$LPID" "install: a pass holds the lock -> the pass's lock is left in place"
+kill "$LPID" 2>/dev/null; wait "$LPID" 2>/dev/null
+# The pass is gone but its lock dir stayed (it died): stale, so no obstacle.
+out=$(HOME="$IH" PATH="$SHIM:$ORIG_PATH" "$CLI" install 2>"$SHIM/cli.err"); rc=$?
+assert_eq "$rc" "0" "install: a stale lock (dead pid) -> exit 0"
+assert_true "install: a stale lock -> the plist is rendered" test -f "$IPL"
+assert_contains "$(logf launchctl.log)" "bootout gui/$(id -u)/com.martinciu.quickfix-factory" "install: a stale lock -> the loaded agent is booted out"
+rm -rf "$QFF_STATE_DIR"
+clear_fixtures
+
+# ─── sections end here — append new sections ABOVE this line ──
+
+# ─── Summary ────────────────────────────────
+echo
+echo "─────────────────"
+echo "test-quickfix-factory.sh passed: $pass"
+echo "test-quickfix-factory.sh failed: $fail"
+if [ "$fail" -gt 0 ]; then
+  echo
+  printf '%s\n' "${fail_msgs[@]}"
+  exit 1
+fi
+exit 0

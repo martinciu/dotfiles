@@ -1,0 +1,1427 @@
+#!/opt/homebrew/bin/bash
+# _quickfix-factory — shared library of the quickfix-factory daemon.
+#
+# SOURCED, not executed (mode 644; it is linked onto PATH like every bin/*
+# entry, harmlessly). The CLI `quickfix-factory` and
+# scripts/test-quickfix-factory.sh source the same file, so what ships is what
+# is tested. Running this file directly only defines things.
+#
+# The daemon takes one open, owner-authored `quick-fix` GitHub issue per pass
+# and runs it headless. This library holds its decisions; the CLI is glue.
+#
+#   qff_log <msg>                  append a timestamped line to factory.log
+#   qff_classify <result_text>     the run's last `FACTORY:` line, parsed:
+#                                  merge-ready <PR> | needs-you <PR> <reason>
+#                                  | stopped <reason> | none
+#   qff_may_merge <repo_name>      rc 0 unless the repo is on QFF_NO_MERGE (an
+#                                  empty name is never mergeable)
+#   qff_project_for <checkout>     sesh project Name for a checkout Path
+#   qff_checkout_for <owner/repo>  the sesh checkout whose origin is that repo
+#                                  (rc 1: none; rc 2: sesh itself failed)
+#   qff_comment_reason <owner/repo> <n>
+#                                  rc 0 silent when every comment is by the owner
+#                                  or a trusted commenter; else rc 1 + reason
+#                                  (fails closed)
+#   qff_edit_reason <owner/repo> <n>
+#                                  rc 0 silent when the issue and its comments
+#                                  were only ever edited by trusted people; else
+#                                  rc 1 + reason (fails closed)
+#   qff_skip_reason <owner/repo> <n> <checkout> <issue_json>
+#                                  rc 0, silent: eligible; else rc 1 + reason
+#   qff_next_issue [--issue <owner/repo>#<n>]
+#                                  the oldest eligible issue (re-read live and
+#                                  filtered again), or nothing
+#   qff_record_write <owner/repo> <n> <key=value>…
+#   qff_record_get <owner/repo> <n> <key>
+#   qff_record_delete <owner/repo> <n>
+#                                  the run record, $QFF_STATE_DIR/runs/
+#                                  <owner>__<repo>__<n>.json (get: rc 1 when
+#                                  there is no readable record)
+#   qff_notify <title> <text>      macOS notification; always rc 0
+#   qff_needs_you <owner/repo> <n> <label> <reason> <checkout> <branch|-> <session_id|-> <pr|->
+#                                  label (+ one comment for needs-you), tmux
+#                                  resume, notification; rc 1 when the label
+#                                  couldn't be added
+#   qff_recover_orphans            factory:working issues of a dead pass →
+#                                  needs-you (already factory:merged: only
+#                                  factory:working comes off); rc 2 when the
+#                                  search failed
+#   qff_merge_gate <owner/repo> <n> <pr> <worktree> <branch> <started> <result_text>
+#                                  rc 0 + the verified head oid on stdout (pass
+#                                  it to qff_merge); else rc 1 + the first failure
+#                                  (the issue itself is re-read first: still open,
+#                                  a claimed quick-fix, not handed off)
+#   qff_merge <owner/repo> <n> <pr> <checkout> <branch> <bead_id> <head_oid>
+#                                  squash-merge exactly <head_oid>, label the
+#                                  issue factory:merged, then best-effort
+#                                  cleanup; rc 1 + "merge failed: …"
+#                                  only when the merge itself failed (nothing
+#                                  else ran)
+#   qff_janitor                    clean up after issues the owner took over
+#                                  once their PR is merged; always rc 0
+#
+# Conventions:
+#   • Every QFF_* knob has its default HERE (`: "${QFF_X:=default}"`), so the
+#     CLI and the tests share them; the environment overrides any of them.
+#     An empty value falls back to the default, except QFF_TRUSTED_COMMENTERS:
+#     set-but-empty means "trust nobody but the owner" (only an unset variable
+#     gets the default, claude[bot]). Sourcing creates nothing on disk.
+#   • qff_comment_reason, qff_edit_reason and qff_skip_reason share one
+#     contract: rc 0 and silent when clean, else rc 1 and the reason on stdout.
+#     qff_merge_gate is the same on failure, but on success prints the head
+#     oid it verified. Call them as `if ! out=$(qff_…); then …` — never
+#     `if out=$(…)`.
+#   • The library never calls `set -e` / `exit` — it `return`s. Every function
+#     is correct under the caller's `set -euo pipefail` AND when called as
+#     `x=$(qff_fn …) || …` (errexit is off inside both), so each command whose
+#     failure matters is guarded explicitly.
+#   • The queue filter fails closed: an error in any check is a skip with a
+#     reason naming the check, never an eligible issue.
+#   • Sibling scripts are reached through QFF_BIN_DIR, never through PATH (the
+#     PATH copies point at the primary checkout).
+#   • Untrusted text (issue text, comments, everything the headless run
+#     prints — reasons, PR numbers) is data, never code: it reaches osascript,
+#     gh and s only as argv items, a session id is used only when it is a
+#     UUID, and a PR number drives no merge or cleanup until gh shows it is
+#     this run's PR (head = the issue's branch, same repo). Whether CI exists
+#     is GitHub's answer, never the run's: its text can only refuse a merge.
+#   • Destructive steps act only on validated targets: the issue's own branch
+#     (<n> / <n>-*) for wt remove --force-delete and the remote branch delete,
+#     exact tmux targets (=<session>:) for kill-session, a <prefix>-<n> bead id
+#     for bd close. Anything else is skipped and logged, never guessed.
+# Requires: bash 5, gh, git, jq, sesh, bd, wt, tmux, osascript.
+
+: "${QFF_OWNER:=martinciu}"
+: "${QFF_NO_MERGE:=gruppo dotfiles}"
+: "${QFF_DAILY_CAP:=5}"
+: "${QFF_TIMEOUT:=5400}"
+: "${QFF_STATE_DIR:=$HOME/.config/quickfix-factory}"
+: "${QFF_LOG_DIR:=$HOME/Library/Logs/quickfix-factory}"
+: "${QFF_TRUSTED_COMMENTERS=claude[bot]}"   # no colon: set-but-empty stays empty
+: "${QFF_BIN_DIR:=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")}"
+: "${QFF_MERGEABLE_WAIT:=5}"   # seconds between re-reads of a PR's UNKNOWN mergeable
+
+# Append "<date> <time> <msg>" to $QFF_LOG_DIR/factory.log. A diagnostic must
+# never break the caller: an unwritable log dir is silently ignored.
+qff_log() {
+  mkdir -p "$QFF_LOG_DIR" 2>/dev/null || return 0
+  printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$QFF_LOG_DIR/factory.log" 2>/dev/null || true
+  return 0
+}
+
+# git with no prompt and a bounded ssh, stdin closed. Under launchd there is no
+# terminal to answer a credential or host-key prompt, and a dead connection
+# must not hang the pass. A caller's own GIT_SSH_COMMAND is left alone.
+_qff_git_batch() {
+  local -a gitenv=(GIT_TERMINAL_PROMPT=0)
+  if [[ -z ${GIT_SSH_COMMAND-} ]]; then
+    gitenv+=("GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2")
+  fi
+  env "${gitenv[@]}" git "$@" </dev/null
+}
+
+# The headless run's verdict, from the LAST line of <result_text> that starts
+# with "FACTORY: ". Exactly three shapes are accepted (— is U+2014):
+#   FACTORY: merge-ready PR #<N>
+#   FACTORY: needs-you PR #<N> — <reason>
+#   FACTORY: stopped — <step>: <reason>
+# Anything else on that last line (even if an earlier line was valid), or no
+# such line at all, is `none`. A merge hangs on `merge-ready`, so it is only
+# ever the exact line; trailing whitespace / CR is the single tolerance.
+qff_classify() {
+  local text="${1-}" line last="" n reason
+  local re_ready='^FACTORY: merge-ready PR #([0-9]+)$'
+  local re_needs='^FACTORY: needs-you PR #([0-9]+) — (.+)$'
+  local re_stopped='^FACTORY: stopped — (.+)$'
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $line == 'FACTORY: '* ]]; then last=$line; fi
+  done <<<"$text"
+  if [[ -z $last ]]; then echo none; return 0; fi
+  last=${last%"${last##*[![:space:]]}"}   # trailing whitespace / CR
+  if [[ $last =~ $re_ready ]]; then
+    echo "merge-ready ${BASH_REMATCH[1]}"
+  elif [[ $last =~ $re_needs ]]; then
+    n=${BASH_REMATCH[1]} reason=${BASH_REMATCH[2]}
+    echo "needs-you $n $reason"
+  elif [[ $last =~ $re_stopped ]]; then
+    reason=${BASH_REMATCH[1]}
+    echo "stopped $reason"
+  else
+    echo none
+  fi
+  return 0
+}
+
+# rc 1 when <repo_name> is a word of $QFF_NO_MERGE (repos the factory may
+# open PRs for but never merge), else 0. "owner/repo" is accepted on either
+# side and reduced to the repo name, so a caller's (or a config's) slip fails
+# safe rather than open; an empty name is never mergeable. GitHub repo names
+# are case-insensitive, so the compare is too (Dotfiles is dotfiles).
+qff_may_merge() {
+  local repo="${1-}" w
+  local -a words
+  repo=${repo##*/}
+  repo=${repo,,}
+  if [[ -z $repo ]]; then return 1; fi
+  read -ra words <<<"$QFF_NO_MERGE" || true
+  for w in "${words[@]}"; do
+    w=${w##*/}
+    if [[ ${w,,} == "$repo" ]]; then return 1; fi
+  done
+  return 0
+}
+
+# The sesh project Name whose Path equals <checkout> — what `s` resolves.
+# Empty + rc 1 when there is none (or sesh fails).
+qff_project_for() {
+  local dir="${1-}" json name
+  if [[ -z $dir ]]; then return 1; fi
+  json=$(sesh list -c -j 2>/dev/null) || return 1
+  name=$(printf '%s' "$json" | jq -r --arg p "$dir" \
+    '[.[] | select(.Path == $p) | .Name][0] // empty' 2>/dev/null) || return 1
+  if [[ -z $name ]]; then return 1; fi
+  printf '%s\n' "$name"
+}
+
+# The sesh entry's Path whose `origin` is <owner/repo> on GitHub — ssh or
+# https, with or without .git, case-insensitive. The match is anchored on the
+# whole repo name (martinciu/ccpulse never matches martinciu/ccpulse-x) and
+# literal ('.' is not a wildcard). Entries that aren't git repos are ignored.
+# Empty + rc 1 when there is none; empty + rc 2 when sesh itself fails (so
+# callers can tell "no such project" from "can't look").
+qff_checkout_for() {
+  local slug="${1-}" json listed path url
+  local -a paths
+  if [[ -z $slug ]]; then return 1; fi
+  slug=${slug,,}
+  json=$(sesh list -c -j 2>/dev/null) || return 2
+  listed=$(printf '%s' "$json" | jq -r '.[] | .Path // empty' 2>/dev/null) || return 2
+  mapfile -t paths <<<"$listed"
+  for path in "${paths[@]}"; do
+    if [[ -z $path ]]; then continue; fi
+    url=$(git -C "$path" remote get-url origin 2>/dev/null) || continue
+    url=${url,,}
+    url=${url%/}
+    url=${url%.git}
+    if [[ $url == *"github.com:$slug" || $url == *"github.com/$slug" ]]; then
+      printf '%s\n' "$path"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# rc 0 when <login> may comment on a factory issue: the owner or one of the
+# words in $QFF_TRUSTED_COMMENTERS (literal compare, no globbing).
+_qff_trusted_login() {
+  local login="${1-}" t
+  local -a trusted
+  if [[ $login == "$QFF_OWNER" ]]; then return 0; fi
+  read -ra trusted <<<"$QFF_TRUSTED_COMMENTERS" || true
+  for t in "${trusted[@]}"; do
+    if [[ $login == "$t" ]]; then return 0; fi
+  done
+  return 1
+}
+
+# rc 0 and silent when every comment on <owner/repo>#<n> was written by the
+# owner or a trusted commenter. Else rc 1 + one reason: "comment by <login>"
+# (the first other author; a missing or empty login is "unknown") or
+# "comments unavailable" (API error or an odd answer: an unreadable thread is
+# never taken for an empty one).
+qff_comment_reason() {
+  local repo="${1-}" n="${2-}" raw logins login
+  if [[ $repo != */* || ! $n =~ ^[0-9]+$ ]]; then echo "comments unavailable"; return 1; fi
+  raw=$(gh api "repos/$repo/issues/$n/comments" --paginate 2>/dev/null </dev/null) \
+    || { echo "comments unavailable"; return 1; }
+  # The stream of pages must be non-empty and all arrays. An empty login maps
+  # to "unknown" here, inside jq: the loop below skips blank lines (zero
+  # comments still yield one), so a blank login must never reach it.
+  logins=$(printf '%s' "$raw" | jq -r -s \
+    'if length > 0 and all(.[]; type == "array")
+     then .[][] | (.user.login // "") | if type == "string" and . != "" then . else "unknown" end
+     else error("bad shape") end' \
+    2>/dev/null) || { echo "comments unavailable"; return 1; }
+  while IFS= read -r login; do
+    if [[ -z $login ]]; then continue; fi
+    if ! _qff_trusted_login "$login"; then echo "comment by $login"; return 1; fi
+  done <<<"$logins"
+  return 0
+}
+
+# One GraphQL query for everything that can change an issue's content after
+# it was written: who edited the body (editor + edit history), who renamed the
+# title, and, per comment, who edited it. `__typename` tells a Bot from a User.
+IFS= read -r -d '' _QFF_EDITS_QUERY <<'GQL' || true
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      author { __typename login }
+      editor { __typename login }
+      lastEditedAt
+      userContentEdits(first: 100) { pageInfo { hasNextPage } nodes { editor { __typename login } } }
+      timelineItems(itemTypes: [RENAMED_TITLE_EVENT], first: 100) {
+        pageInfo { hasNextPage }
+        nodes { ... on RenamedTitleEvent { actor { __typename login } } }
+      }
+      comments(first: 100) {
+        pageInfo { hasNextPage }
+        nodes {
+          author { __typename login }
+          editor { __typename login }
+          userContentEdits(first: 100) { pageInfo { hasNextPage } nodes { editor { __typename login } } }
+        }
+      }
+    }
+  }
+}
+GQL
+
+# Reads that query's answer on stdin (args: $o = owner, $t = trusted words) and
+# prints the reason, or nothing when clean. Any shape surprise is a jq error,
+# which the caller turns into "edit check failed".
+#   • GraphQL says a bot is {"__typename":"Bot","login":"claude"}, REST says
+#     claude[bot]: bots are mapped to <login>[bot] so QFF_TRUSTED_COMMENTERS
+#     keeps its REST naming; a null actor (deleted user) is "ghost".
+#   • A null top-level `editor` means "never edited" (skipped); a null editor
+#     inside an edit-history node is a real, deleted editor → ghost.
+#   • Issue body/title: every editor / renamer must be the owner. Comments: the
+#     owner or a trusted commenter (claude-code-action edits its own comment).
+IFS= read -r -d '' _QFF_EDITS_JQ <<'JQ' || true
+def who:
+  if . == null then "ghost"
+  elif .__typename == "Bot" then ((.login // "ghost") + "[bot]")
+  else (.login // "ghost") end;
+def arr: if type == "array" then .[] else error("not an array") end;
+def objs: arr | if type == "object" then . else error("not an object") end;
+def more: if type == "boolean" then . else error("no pageInfo") end;
+if .errors then error("graphql errors") else . end
+| .data.repository.issue as $i
+| if ($i | type) != "object" then error("no issue") else . end
+| ([$o] + [$t | match("\\S+"; "g").string]) as $okc
+| [ ($i.editor | select(. != null) | who),
+    ($i.userContentEdits.nodes | objs | .editor | who),
+    ($i.timelineItems.nodes | objs | select(has("actor")) | .actor | who)
+  ] as $issue_editors
+| [ ($i.comments.nodes | objs
+    | ((.editor | select(. != null) | who),
+       (.userContentEdits.nodes | objs | .editor | who))) ] as $comment_editors
+| [ ($i.userContentEdits.pageInfo.hasNextPage | more),
+    ($i.timelineItems.pageInfo.hasNextPage | more),
+    ($i.comments.pageInfo.hasNextPage | more),
+    ($i.comments.nodes | objs | .userContentEdits.pageInfo.hasNextPage | more)
+  ] | any as $truncated
+| ([$issue_editors[] | select(. != $o)][0]) as $bad_issue
+| ([$comment_editors[] | select(. as $w | any($okc[]; . == $w) | not)][0]) as $bad_comment
+| if $bad_issue != null then "edited by " + $bad_issue
+  elif $bad_comment != null then "comment edited by " + $bad_comment
+  elif $truncated then "too many edits"
+  else "" end
+JQ
+
+# rc 0 and silent when the issue's body / title were edited only by the owner
+# and every comment was edited only by the owner or a trusted commenter. Else
+# rc 1 + one reason: "edited by <login>" (body/title), "comment edited by
+# <login>", "too many edits" (a history page was truncated — can't prove it
+# clean), "edit check failed" (API error / unparseable answer). Fails closed.
+qff_edit_reason() {
+  local repo="${1-}" n="${2-}" raw reason
+  if [[ $repo != */* || ! $n =~ ^[0-9]+$ ]]; then echo "edit check failed"; return 1; fi
+  # -f (raw string) for owner/name so an odd repo name is never type-coerced.
+  raw=$(gh api graphql -f owner="${repo%%/*}" -f name="${repo#*/}" -F number="$n" \
+    -f query="$_QFF_EDITS_QUERY" 2>/dev/null </dev/null) \
+    || { echo "edit check failed"; return 1; }
+  # -e: an empty answer produces no output at all, which must fail (a clean
+  # answer prints an empty string, which -e accepts).
+  reason=$(printf '%s' "$raw" | jq -r -e --arg o "$QFF_OWNER" --arg t "$QFF_TRUSTED_COMMENTERS" \
+    "$_QFF_EDITS_JQ" 2>/dev/null) || { echo "edit check failed"; return 1; }
+  if [[ -n $reason ]]; then echo "$reason"; return 1; fi
+  return 0
+}
+
+# Why an issue must NOT be claimed, or nothing when it may be. rc 0 and
+# silent: eligible. rc 1 and one line on stdout: the first reason that applies,
+# checked cheapest-first in this order:
+#   author <login>            not written by the owner
+#   label <factory:x>         the factory already touched it
+#   no checkout               the checkout argument is empty / not a directory
+#   no beads                  the checkout has no beads database
+#   repo mismatch: <x>        gh, run inside the checkout, resolves another repo
+#                             (case-insensitive) — the one issue_prepare and the
+#                             headless run would act on
+#   comment by <login>        someone but the owner / a trusted bot commented
+#   edited by <login> | comment edited by <login> | too many edits |
+#   edit check failed         see qff_edit_reason
+#   local branch <b>          a local branch <n> / <n>-* — the owner is on it
+#   remote branch <b>         origin has refs/heads/<n> or <n>-* (e.g. the CI router)
+#   open PR #<m>              an open PR whose head is <n> / <n>-*
+# A failing check never means "eligible": it is a skip whose reason names the
+# check (issue unreadable, repo check failed, comments unavailable, edit check
+# failed, local branch check failed, remote check failed, PR check failed — the
+# last one also when the open-PR list fills its 200-entry page, which may hide
+# the issue's own PR).
+qff_skip_reason() {
+  local repo="${1-}" n="${2-}" checkout="${3-}" json="${4-}"
+  local login label out b m
+  if [[ ! $n =~ ^[0-9]+$ ]]; then echo "bad issue number"; return 1; fi
+
+  if ! printf '%s' "$json" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    echo "issue unreadable"; return 1
+  fi
+  login=$(printf '%s' "$json" | jq -r '.author.login // ""' 2>/dev/null) \
+    || { echo "issue unreadable"; return 1; }
+  if [[ $login != "$QFF_OWNER" ]]; then echo "author ${login:-unknown}"; return 1; fi
+
+  # A missing / non-list `labels` is unreadable, not "no labels".
+  label=$(printf '%s' "$json" | jq -r \
+    '[(.labels | if type == "array" then .[] else error("labels not a list") end)
+      | (.name // "") | select(startswith("factory:"))][0] // empty' 2>/dev/null) \
+    || { echo "issue unreadable"; return 1; }
+  if [[ -n $label ]]; then echo "label $label"; return 1; fi
+
+  if [[ -z $checkout || ! -d $checkout ]]; then echo "no checkout"; return 1; fi
+  if ! bd -C "$checkout" status >/dev/null 2>&1 </dev/null; then
+    echo "no beads"; return 1
+  fi
+
+  out=$(cd "$checkout" && gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null </dev/null) \
+    || { echo "repo check failed"; return 1; }
+  if [[ -z $out ]]; then echo "repo check failed"; return 1; fi
+  if [[ ${out,,} != "${repo,,}" ]]; then echo "repo mismatch: ${out//[$'\n\r']/ }"; return 1; fi
+
+  if ! out=$(qff_comment_reason "$repo" "$n"); then
+    echo "${out:-comments unavailable}"; return 1
+  fi
+
+  if ! out=$(qff_edit_reason "$repo" "$n"); then
+    echo "${out:-edit check failed}"; return 1
+  fi
+
+  out=$(git -C "$checkout" for-each-ref --format='%(refname:short)' \
+    "refs/heads/$n" "refs/heads/$n-*" 2>/dev/null) \
+    || { echo "local branch check failed"; return 1; }
+  b=${out%%$'\n'*}
+  if [[ -n $b ]]; then echo "local branch $b"; return 1; fi
+
+  # The FULL ref patterns (a bare "<n>-*" also matches refs/heads/foo/<n>-z),
+  # both of them, as the local check does: issue_prepare names the branch just
+  # "<n>" when no slug is generated. ls-remote tail-matches at a path boundary,
+  # so "refs/heads/547" does not match refs/heads/5470 or refs/heads/foo/547.
+  out=$(_qff_git_batch -C "$checkout" ls-remote --heads origin \
+    "refs/heads/$n" "refs/heads/$n-*" 2>/dev/null) \
+    || { echo "remote check failed"; return 1; }
+  b=${out%%$'\n'*}
+  if [[ -n $b ]]; then
+    b=${b#*$'\t'}
+    echo "remote branch ${b#refs/heads/}"; return 1
+  fi
+
+  out=$(gh pr list -R "$repo" --state open --json number,headRefName --limit 200 2>/dev/null) \
+    || { echo "PR check failed"; return 1; }
+  m=$(printf '%s' "$out" | jq -r -e --arg n "$n" \
+    'if type != "array" then error("not a list")
+     elif length >= 200 then error("a full page: the list may be cut")
+     else
+       ([.[] | select((.headRefName // "") as $h | $h == $n or ($h | startswith($n + "-")))][0].number // "") end' \
+    2>/dev/null) || { echo "PR check failed"; return 1; }
+  if [[ -n $m ]]; then echo "open PR #$m"; return 1; fi
+  return 0
+}
+
+# The oldest eligible issue, as one line "<owner/repo>\t<n>\t<checkout>"; rc 0
+# and nothing when none is eligible; rc 2 when the search / `issue view` /
+# `sesh list` itself failed (or the arguments are wrong). Each skipped issue is logged:
+# "skip: <owner/repo>#<n> — <reason>", including "no checkout" (no sesh entry
+# for its repo). Stops at the first eligible issue. The search leaves out
+# archived repos (`--archived=false`): nothing there can be claimed.
+#
+# The search index lags, so each search candidate with a checkout is re-read
+# live (`gh issue view … --json number,author,labels,createdAt,state`) and the
+# skip reasons run on that answer, not on the search's copy. A live state
+# other than OPEN is a skip "issue <state>" ("issue unreadable" when there is
+# none), a live answer without the quick-fix label is a skip "not quick-fix";
+# the re-read failing is rc 2.
+#
+#   --issue <owner/repo>#<n>   skip the search and its open-state / quick-fix
+#                              label filtering (the issue is read with
+#                              `gh issue view`, once), but still apply the skip
+#                              reasons above — for trying one named issue.
+qff_next_issue() {
+  local only="" raw sorted line repo n json checkout reason state
+  local re_issue='^([^/#[:space:]]+/[^/#[:space:]]+)#([0-9]+)$'
+  local -a lines
+  while (($#)); do
+    case $1 in
+      --issue)
+        if (($# < 2)); then
+          echo "qff_next_issue: --issue needs <owner/repo>#<n>" >&2; return 2
+        fi
+        only=$2; shift 2 ;;
+      *)
+        echo "qff_next_issue: unknown argument: $1" >&2; return 2 ;;
+    esac
+  done
+
+  if [[ -n $only ]]; then
+    if [[ ! $only =~ $re_issue ]]; then
+      echo "qff_next_issue: --issue wants <owner/repo>#<n>, got: $only" >&2; return 2
+    fi
+    repo=${BASH_REMATCH[1]} n=${BASH_REMATCH[2]}
+    raw=$(gh issue view "$n" -R "$repo" --json number,author,labels,createdAt) \
+      || { qff_log "issue view failed: $repo#$n"; return 2; }
+    json=$(printf '%s' "$raw" | jq -c .) \
+      || { qff_log "issue view unreadable: $repo#$n"; return 2; }
+    lines=("$repo"$'\t'"$n"$'\t'"$json")
+  else
+    # --archived=false: an archived repo's issue can't be claimed (labels and
+    # edits are read-only there), and as the oldest it would be picked first on
+    # every pass, so no other issue would ever be processed.
+    raw=$(gh search issues --owner "$QFF_OWNER" --label quick-fix --state open \
+      --archived=false --json repository,number,author,labels,createdAt --limit 100) \
+      || { qff_log "search failed"; return 2; }
+    if ! printf '%s' "$raw" | jq -e 'type == "array"' >/dev/null 2>&1; then
+      qff_log "search output unreadable"; return 2
+    fi
+    # One "<repo>\t<n>\t<compact issue json>" line per issue, oldest first.
+    # Compact JSON holds no raw tab or newline, so the line splits safely.
+    sorted=$(printf '%s' "$raw" | jq -r '
+      [.[] | select((.repository.nameWithOwner // "") != "" and .number != null)]
+      | sort_by([.createdAt // "", .repository.nameWithOwner, .number])
+      | .[] | [.repository.nameWithOwner, (.number | tostring), tojson] | join("\t")' 2>/dev/null) \
+      || { qff_log "search output unreadable"; return 2; }
+    mapfile -t lines <<<"$sorted"
+  fi
+
+  for line in "${lines[@]}"; do
+    if [[ -z $line ]]; then continue; fi
+    IFS=$'\t' read -r repo n json <<<"$line"
+    if checkout=$(qff_checkout_for "$repo"); then
+      :
+    else
+      if (($? >= 2)); then qff_log "sesh list failed"; return 2; fi
+      qff_log "skip: $repo#$n — no checkout"
+      continue
+    fi
+    if [[ -z $only ]]; then
+      json=$(gh issue view "$n" -R "$repo" --json number,author,labels,createdAt,state 2>/dev/null </dev/null) \
+        || { qff_log "issue view failed: $repo#$n"; return 2; }
+      state=$(printf '%s' "$json" | jq -r 'if type == "object" then (.state // "" | tostring) else "" end' \
+        2>/dev/null) || state=""
+      if [[ $state != OPEN ]]; then
+        state=${state//[$'\n\r']/ }
+        qff_log "skip: $repo#$n — issue ${state:-unreadable}"
+        continue
+      fi
+      if ! printf '%s' "$json" | jq -e '[.labels[]?.name] | index("quick-fix")' >/dev/null 2>&1; then
+        qff_log "skip: $repo#$n — not quick-fix"
+        continue
+      fi
+    fi
+    if reason=$(qff_skip_reason "$repo" "$n" "$checkout" "$json"); then
+      printf '%s\t%s\t%s\n' "$repo" "$n" "$checkout"
+      return 0
+    fi
+    qff_log "skip: $repo#$n — ${reason:-not eligible}"
+  done
+  return 0
+}
+
+# ─── outcomes: shared guards ────────────────────
+
+# rc 0 when <owner/repo> is a plain GitHub slug: two names of [A-Za-z0-9._-],
+# neither "." nor "..". Slugs become file names and URLs, so nothing else
+# gets through.
+_qff_repo_ok() {
+  local r="${1-}" re='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
+  if [[ ! $r =~ $re ]]; then return 1; fi
+  case "/$r/" in */./* | */../*) return 1 ;; esac
+  return 0
+}
+
+# rc 0 when <branch> is issue <n>'s branch as issue_prepare names it: "<n>" or
+# "<n>-<slug>" (letters, digits, . _ / -; no ".."). Every destructive step
+# (wt remove --force-delete, the remote branch delete, kill-session) and the
+# tmux resume act only on such a branch: never on "-", "" or a guess like main.
+_qff_issue_branch_ok() {
+  local n="${1-}" b="${2-}" re
+  if [[ ! $n =~ ^[0-9]+$ ]]; then return 1; fi
+  if [[ $b == "$n" ]]; then return 0; fi
+  re="^${n}-[A-Za-z0-9._][A-Za-z0-9._/-]*\$"
+  if [[ ! $b =~ $re || $b == *..* ]]; then return 1; fi
+  return 0
+}
+
+# rc 0 when <sid> is a lowercase canonical UUID (what `uuidgen | tr A-Z a-z`
+# prints). Only such an id is put into S_CLAUDE_CMD, which s types into tmux.
+_qff_uuid_ok() {
+  local re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+  [[ ${1-} =~ $re ]]
+}
+
+# ─── run records ─────────────────────────────────
+
+# The run record's path for <owner/repo>#<n>; rc 1 for a bad slug / number.
+_qff_record_path() {
+  local repo="${1-}" n="${2-}"
+  if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]+$ ]]; then return 1; fi
+  printf '%s/runs/%s__%s__%s.json\n' "$QFF_STATE_DIR" "${repo%%/*}" "${repo#*/}" "$n"
+}
+
+# Create or update the run record of <owner/repo>#<n> with <key=value>…: the
+# named fields change, the others are kept; repo and n always come from the
+# arguments. Every value is stored as a JSON string (jq --arg, never spliced
+# into a filter). The file is replaced atomically (temp file + mv), so a
+# reader never sees half a record. rc 1 (stderr says why, nothing written)
+# for a bad id, an unknown field, an outcome other than running / needs-you /
+# ready / merged, or an existing record that isn't a JSON object.
+qff_record_write() {
+  local repo="${1-}" n="${2-}" f kv k v json tmp
+  local -a named=()
+  if ! f=$(_qff_record_path "$repo" "$n"); then
+    echo "qff_record_write: bad record id: $repo#$n" >&2; return 1
+  fi
+  shift 2
+  for kv in "$@"; do
+    if [[ $kv != *=* ]]; then echo "qff_record_write: not key=value: $kv" >&2; return 1; fi
+    k=${kv%%=*} v=${kv#*=}
+    case $k in
+      checkout | project | branch | worktree | session_id | pr | started | outcome | bead) ;;
+      *) echo "qff_record_write: unknown field: $k" >&2; return 1 ;;
+    esac
+    if [[ $k == outcome && ! $v =~ ^(running|needs-you|ready|merged)$ ]]; then
+      echo "qff_record_write: bad outcome: $v" >&2; return 1
+    fi
+    named+=(--arg "$k" "$v")
+  done
+  if [[ -e $f ]]; then
+    json=$(jq -c -e 'if type == "object" then . else error("not an object") end' "$f" 2>/dev/null) \
+      || { echo "qff_record_write: unreadable record: $f" >&2; return 1; }
+  else
+    json='{}'
+  fi
+  json=$(jq -c -e --arg repo "$repo" --arg n "$n" "${named[@]}" '. + $ARGS.named' <<<"$json" 2>/dev/null) \
+    || { echo "qff_record_write: jq failed" >&2; return 1; }
+  mkdir -p "${f%/*}" 2>/dev/null || { echo "qff_record_write: can't create ${f%/*}" >&2; return 1; }
+  tmp=$(mktemp "${f%/*}/.record.XXXXXX" 2>/dev/null) \
+    || { echo "qff_record_write: can't write in ${f%/*}" >&2; return 1; }
+  if ! printf '%s\n' "$json" >"$tmp" 2>/dev/null || ! mv -f "$tmp" "$f" 2>/dev/null; then
+    rm -f "$tmp"
+    echo "qff_record_write: can't write $f" >&2; return 1
+  fi
+  return 0
+}
+
+# Print field <key> of the run record of <owner/repo>#<n>: its value, or
+# nothing when the field is empty / never written (rc 0 either way). rc 1 and
+# nothing when there is no record, or it is unreadable (logged).
+qff_record_get() {
+  local f
+  f=$(_qff_record_path "${1-}" "${2-}") || return 1
+  if [[ ! -f $f ]]; then return 1; fi
+  if ! jq -r -e --arg k "${3-}" \
+    'if type == "object" then (.[$k] // "" | tostring) else error("not an object") end' \
+    "$f" 2>/dev/null; then
+    qff_log "unreadable record: $f"
+    return 1
+  fi
+  return 0
+}
+
+# Delete the run record of <owner/repo>#<n> (rc 0 also when there is none;
+# rc 1 for a bad id).
+qff_record_delete() {
+  local f
+  f=$(_qff_record_path "${1-}" "${2-}") || return 1
+  rm -f -- "$f" 2>/dev/null || return 1
+  return 0
+}
+
+# ─── notifying the owner ─────────────────────────
+
+# A macOS notification with sound. Title and text are argv items of a
+# constant AppleScript program, never part of its source: the text carries
+# model- and user-written reasons, and AppleScript can `do shell script`.
+# Always rc 0 (a failure is logged): a notification never breaks the caller.
+qff_notify() {
+  if ! osascript -e 'on run argv' \
+    -e 'display notification (item 2 of argv) with title (item 1 of argv) sound name "Glass"' \
+    -e 'end run' "${1-}" "${2-}" >/dev/null 2>&1 </dev/null; then
+    qff_log "notify failed: ${1-}: ${2-}"
+  fi
+  return 0
+}
+
+# Hand <owner/repo>#<n> to the owner. <label> is factory:needs-you or
+# factory:ready; <branch>, <session_id> and <pr> may be "-" (unknown).
+#   1. adds <label>;
+#   2. factory:needs-you only: one comment "🏭 quickfix-factory: <reason>",
+#      plus " — <PR link>" when <pr> is a number. The reason is the run's
+#      text: cut to 300 characters ("…" marks a cut) and every "@" followed
+#      by a zero-width space, so it can't flood the issue or @mention anyone;
+#   3. when <branch> is the issue's branch and <session_id> a UUID, opens the
+#      tmux session <project>/<branch> resuming the stopped conversation:
+#      S_NO_ATTACH=1 S_CLAUDE_CMD="claude --resume <id>" $QFF_BIN_DIR/s
+#      <project> <branch>, with <project> = the sesh name of <checkout>;
+#   4. notifies "<owner/repo>#<n>: <reason> — tmux <project>/<branch>" (the
+#      tmux part only when step 3 opened the session).
+# Steps 2–4 are best-effort (failures logged) and always run. rc 0 when the
+# label was added; rc 1 when it wasn't, or for a bad repo / issue / label
+# (then nothing at all is done). Nothing on stdout.
+qff_needs_you() {
+  local repo="${1-}" n="${2-}" label="${3-}" reason="${4-}" checkout="${5-}"
+  local branch="${6-}" sid="${7-}" pr="${8-}" body shown project session="" text out rc=0
+  if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]+$ ]]; then
+    echo "qff_needs_you: bad issue: $repo#$n" >&2; return 1
+  fi
+  case $label in
+    factory:needs-you | factory:ready) ;;
+    *) echo "qff_needs_you: bad label: $label" >&2; return 1 ;;
+  esac
+  reason=${reason//[$'\n\r']/ }
+
+  if ! gh issue edit "$n" -R "$repo" --add-label "$label" >/dev/null 2>&1 </dev/null; then
+    qff_log "needs-you: $repo#$n — adding $label failed"
+    rc=1
+  fi
+
+  if [[ $label == factory:needs-you ]]; then
+    # jq counts characters (not bytes) whatever the locale.
+    shown=$(jq -rn --arg r "$reason" \
+      '$r | (if length > 300 then .[:300] + "…" else . end) | gsub("@"; "@\u200b")' 2>/dev/null) \
+      || shown="(reason unreadable — see the factory log)"
+    body="🏭 quickfix-factory: $shown"
+    if [[ $pr =~ ^[0-9]+$ ]]; then body+=" — https://github.com/$repo/pull/$pr"; fi
+    if ! gh issue comment "$n" -R "$repo" --body "$body" >/dev/null 2>&1 </dev/null; then
+      qff_log "needs-you: $repo#$n — comment failed"
+    fi
+  fi
+
+  if ! _qff_issue_branch_ok "$n" "$branch"; then
+    qff_log "needs-you: $repo#$n — no tmux: no branch"
+  elif ! _qff_uuid_ok "$sid"; then
+    qff_log "needs-you: $repo#$n — no tmux: no valid session id"
+  elif ! project=$(qff_project_for "$checkout"); then
+    qff_log "needs-you: $repo#$n — no tmux: no sesh project for ${checkout:-<no checkout>}"
+  elif out=$(S_NO_ATTACH=1 S_CLAUDE_CMD="claude --resume $sid" \
+    "$QFF_BIN_DIR/s" "$project" "$branch" 2>&1 </dev/null); then
+    session="$project/$branch"
+  else
+    qff_log "needs-you: $repo#$n — tmux resume failed: ${out##*$'\n'}"
+  fi
+
+  text="$repo#$n: $reason"
+  if [[ -n $session ]]; then text+=" — tmux $session"; fi
+  qff_notify "quick-fix factory" "$text"
+  return "$rc"
+}
+
+# ─── orphans ─────────────────────────────────────
+
+# One factory:working issue left behind by a pass that died. The search
+# index lags, so the label (and the open state) are confirmed on the issue
+# itself first. A record already at needs-you / ready means the owner was
+# told (comment, tmux, notification): only the labels are retried —
+# factory:<outcome> added, then factory:working removed — never a second
+# comment. The record is marked told as soon as qff_needs_you has run, even
+# when its label failed, so a failing label can't repeat the comment.
+# An issue that already carries factory:merged was merged by the factory (the
+# pass died, or failed to remove the label, after the merge): only
+# factory:working is removed and its run record deleted — no needs-you.
+_qff_recover_one() {
+  local repo="$1" n="$2" raw live outcome checkout branch sid pr labelled
+  local -a extra=()
+  raw=$(gh issue view "$n" -R "$repo" --json state,labels 2>/dev/null </dev/null) || raw=""
+  live=$(jq -r -e 'if type == "object" and (.labels | type) == "array"
+                then (if .state == "OPEN" and any(.labels[]; .name == "factory:working")
+                      then (if any(.labels[]; .name == "factory:merged") then "merged" else "yes" end)
+                      else "no" end)
+                else error("bad issue") end' <<<"$raw" 2>/dev/null) || live=""
+  case $live in
+    yes) ;;
+    merged)
+      if ! gh issue edit "$n" -R "$repo" --remove-label factory:working >/dev/null 2>&1 </dev/null; then
+        qff_log "orphan $repo#$n: already merged — removing factory:working failed"; return 0
+      fi
+      qff_record_delete "$repo" "$n" || qff_log "orphan $repo#$n: record delete failed"
+      qff_log "orphan $repo#$n: already merged — factory:working removed"
+      return 0 ;;
+    no) qff_log "orphan $repo#$n: no longer open with factory:working — left alone"; return 0 ;;
+    *) qff_log "orphan $repo#$n: issue unreadable — left for the next pass"; return 0 ;;
+  esac
+
+  if outcome=$(qff_record_get "$repo" "$n" outcome); then
+    checkout=$(qff_record_get "$repo" "$n" checkout) || checkout=""
+    branch=$(qff_record_get "$repo" "$n" branch) || branch=""
+    sid=$(qff_record_get "$repo" "$n" session_id) || sid=""
+    pr=$(qff_record_get "$repo" "$n" pr) || pr=""
+  else
+    outcome="" branch="" sid="" pr=""
+    checkout=$(qff_checkout_for "$repo") || checkout=""
+    extra=(checkout="$checkout")
+  fi
+
+  if [[ $outcome != needs-you && $outcome != ready ]]; then
+    qff_needs_you "$repo" "$n" factory:needs-you "previous run interrupted" \
+      "$checkout" "${branch:--}" "${sid:--}" "${pr:--}" && labelled=1 || labelled=0
+    qff_record_write "$repo" "$n" "${extra[@]}" outcome=needs-you 2>/dev/null \
+      || qff_log "orphan $repo#$n: record update failed"
+  elif gh issue edit "$n" -R "$repo" --add-label "factory:$outcome" >/dev/null 2>&1 </dev/null; then
+    labelled=1
+  else
+    labelled=0
+  fi
+  if ((!labelled)); then
+    qff_log "orphan $repo#$n: needs-you label failed — factory:working kept, retried next pass"
+    return 0
+  fi
+  if ! gh issue edit "$n" -R "$repo" --remove-label factory:working >/dev/null 2>&1 </dev/null; then
+    qff_log "orphan $repo#$n: removing factory:working failed"
+  fi
+  return 0
+}
+
+# Every open issue of $QFF_OWNER still labelled factory:working: an earlier
+# pass died mid-run (call it only while holding the pass lock). Each gets
+# needs-you with reason "previous run interrupted" (branch, session id and PR
+# from its run record, "-" when unknown), its record's outcome becomes
+# needs-you (a record is written when there is none), then factory:working is
+# removed; one already labelled factory:merged only loses factory:working
+# (and its record). rc 0 (per-issue trouble is logged); rc 2 when the search itself
+# failed or its answer is unreadable — the caller logs and goes on.
+qff_recover_orphans() {
+  local raw listed line
+  local -a lines
+  raw=$(gh search issues --owner "$QFF_OWNER" --label factory:working --state open \
+    --json repository,number --limit 100 2>/dev/null </dev/null) \
+    || { qff_log "orphans: search failed"; return 2; }
+  if ! jq -e 'type == "array"' <<<"$raw" >/dev/null 2>&1; then
+    qff_log "orphans: search output unreadable"; return 2
+  fi
+  listed=$(jq -r 'if type != "array" then error("not a list") else
+      .[] | select((.repository.nameWithOwner | type) == "string" and (.number | type) == "number")
+      | "\(.repository.nameWithOwner)\t\(.number)" end' <<<"$raw" 2>/dev/null) \
+    || { qff_log "orphans: search output unreadable"; return 2; }
+  mapfile -t lines <<<"$listed"
+  for line in "${lines[@]}"; do
+    if [[ -z $line ]]; then continue; fi
+    if ! _qff_repo_ok "${line%%$'\t'*}" || [[ ! ${line#*$'\t'} =~ ^[0-9]+$ ]]; then
+      qff_log "orphans: odd search entry skipped: $line"; continue
+    fi
+    _qff_recover_one "${line%%$'\t'*}" "${line#*$'\t'}"
+  done
+  return 0
+}
+
+# ─── the merge gate ──────────────────────────────
+
+# rc 0 when <worktree> carries a GitHub workflow (.github/workflows/*.yml or
+# *.yaml) in its working tree or in its HEAD commit (the PR head). An
+# unreadable tree counts as "has one": it can't be proven to have none.
+_qff_has_workflows() {
+  local wt="$1" f listed
+  for f in "$wt"/.github/workflows/*.yml "$wt"/.github/workflows/*.yaml; do
+    if [[ -e $f ]]; then return 0; fi
+  done
+  listed=$(git -C "$wt" ls-tree --name-only HEAD -- .github/workflows/ 2>/dev/null </dev/null) || return 0
+  while IFS= read -r f; do
+    if [[ $f == *.yml || $f == *.yaml ]]; then return 0; fi
+  done <<<"$listed"
+  return 1
+}
+
+# The CI condition of the gate: rc 0 and silent when it holds, else rc 1 +
+# "checks <bucket>" / "checks pending" / "checks unavailable" / "checks none".
+# `gh pr checks --json bucket` is read from stdout first (it exits 1 for a
+# failing check and 8 while one is pending, JSON included); every check must
+# be pass / skipping. With no check registered (stdout empty, stderr "no
+# checks reported", or an empty list) the condition holds only when ALL of:
+#   • GitHub says the repo has no workflow (`gh api repos/<repo>/actions/
+#     workflows --jq .total_count` prints exactly 0; an error or a
+#     non-integer is "checks unavailable");
+#   • the worktree carries no workflow (.github/workflows/*.yml|*.yaml);
+#   • the run said "no CI configured" / "no CI for this PR".
+# Else CI may simply not have registered yet: "checks none". The run's text
+# can only refuse here, never admit on its own.
+_qff_checks_reason() {
+  local repo="$1" pr="$2" wt="$3" text="$4" errf out err="" rc verdict count
+  errf=$(mktemp "${TMPDIR:-/tmp}/qff-checks.XXXXXX" 2>/dev/null) || { echo "checks unavailable"; return 1; }
+  out=$(gh pr checks "$pr" -R "$repo" --json bucket 2>"$errf" </dev/null) && rc=0 || rc=$?
+  err=$(<"$errf") || err=""
+  rm -f "$errf"
+  if [[ -n ${out//[[:space:]]/} ]]; then
+    verdict=$(jq -r 'if type != "array" then error("not a list")
+        elif length == 0 then "#empty"
+        else ([.[] | if type == "object" then (.bucket // "unknown" | tostring) else error("not an object") end
+               | select(. != "pass" and . != "skipping")][0] // "#ok") end' <<<"$out" 2>/dev/null) \
+      || { echo "checks unavailable"; return 1; }
+    verdict=${verdict//[$'\n\r']/ }
+    case $verdict in
+      "#ok")
+        if ((rc == 0)); then return 0; fi
+        if ((rc == 8)); then echo "checks pending"; else echo "checks unavailable"; fi
+        return 1 ;;
+      "#empty")
+        if ((rc != 0)); then echo "checks unavailable"; return 1; fi ;;
+      *) echo "checks ${verdict:-unknown}"; return 1 ;;
+    esac
+  elif ((rc == 8)); then
+    echo "checks pending"; return 1
+  elif [[ $err != *"no checks reported"* ]]; then
+    echo "checks unavailable"; return 1
+  fi
+  count=$(gh api "repos/$repo/actions/workflows" --jq .total_count 2>/dev/null </dev/null) \
+    || { echo "checks unavailable"; return 1; }
+  if [[ ! $count =~ ^[0-9]+$ ]]; then echo "checks unavailable"; return 1; fi
+  if [[ $count != 0 ]]; then echo "checks none"; return 1; fi
+  if _qff_has_workflows "$wt"; then echo "checks none"; return 1; fi
+  if [[ $text != *"no CI configured"* && $text != *"no CI for this PR"* ]]; then
+    echo "checks none"; return 1
+  fi
+  return 0
+}
+
+# The CI-config condition of the gate: rc 0 and silent when no file of PR
+# <pr> is .github or under .github/ — by its new path or its old one
+# (previous_filename: a rename or a deletion out of .github counts too), any
+# status. The files come from REST (`gh api repos/<repo>/pulls/<pr>/files
+# --paginate`, stdout only: gh prints hints on stderr), and their number must
+# equal the PR's changed_files (the list is capped, so a short read can hide
+# a file). Else rc 1 + "ci config changed: <path>" (control characters shown
+# as "?") or "ci config check failed" (an API error, an empty / unparsable /
+# non-array page, an odd entry, or a count mismatch).
+_qff_ci_config_reason() {
+  local repo="$1" pr="$2" raw verdict total
+  raw=$(gh api "repos/$repo/pulls/$pr/files" --paginate 2>/dev/null </dev/null) \
+    || { echo "ci config check failed"; return 1; }
+  verdict=$(jq -r -s '
+      if length == 0 or any(.[]; type != "array") then error("bad page") else . end
+      | [.[][]] as $f
+      | if any($f[]; type != "object" or (.filename | type) != "string"
+              or ((.previous_filename | type) != "string" and .previous_filename != null))
+        then error("bad entry") else . end
+      | ([$f[] | (.filename, (.previous_filename // empty))
+          | select(. == ".github" or startswith(".github/"))][0]) as $hit
+      | if $hit != null
+        then "changed " + ($hit | explode | map(if . < 32 or . == 127 then 63 else . end) | implode)
+        else "count \($f | length)" end' <<<"$raw" 2>/dev/null) \
+    || { echo "ci config check failed"; return 1; }
+  case $verdict in
+    "changed "*) echo "ci config changed: ${verdict#changed }"; return 1 ;;
+    "count "*) ;;
+    *) echo "ci config check failed"; return 1 ;;
+  esac
+  total=$(gh api "repos/$repo/pulls/$pr" --jq .changed_files 2>/dev/null </dev/null) \
+    || { echo "ci config check failed"; return 1; }
+  if [[ ! $total =~ ^[0-9]+$ || $total != "${verdict#count }" ]]; then
+    echo "ci config check failed"; return 1
+  fi
+  return 0
+}
+
+# rc 0 and the PR's verified head oid (40 lowercase hex) on stdout when PR
+# <pr> of <owner/repo> may be merged for issue <n>: qff_merge merges exactly
+# that commit, so nothing pushed after this check gets in. Else rc 1 and the
+# first failure on stdout, checked in this order:
+#   no-merge repo          the repo is on QFF_NO_MERGE (decided before any gh call)
+#   bad gate arguments     a non-numeric n / pr, a <started> that isn't a
+#                          positive epoch without leading zeros, a branch that
+#                          isn't the issue's, a worktree that isn't a directory
+#   issue <state>          the issue, read live, isn't OPEN
+#   issue not quick-fix    … has lost its quick-fix label
+#   issue not claimed      … has lost factory:working
+#   issue labelled factory:needs-you | factory:ready | factory:merged
+#                          … was handed off (or merged) meanwhile
+#   issue unavailable      gh issue view failed or answered without a string
+#                          state / a labels list
+#   PR unavailable         gh pr view failed or answered oddly (head oid
+#                          included: 40 lowercase hex)
+#   PR head <head>         the PR's head branch isn't exactly <branch>
+#   PR from fork           isCrossRepository isn't false
+#   PR author <login>      not opened by $QFF_OWNER
+#   PR predates run        created more than 300 s before <started>
+#   base unavailable       the repo's default branch can't be read
+#   base <base>            the PR doesn't go into the default branch
+#   ci config changed: <path>
+#                          a file of the PR — new path or old (renames and
+#                          deletions count) — is .github or under .github/
+#                          (the run would be writing the CI that judges it)
+#   ci config check failed the PR's file list can't be read in full (see
+#                          _qff_ci_config_reason)
+#   PR not open | draft
+#   head moved             headRefOid isn't the worktree's HEAD (or HEAD unreadable)
+#   checks <bucket> | checks pending | checks unavailable | checks none
+#   mergeable <state>      not MERGEABLE; UNKNOWN is re-read up to 3 times,
+#                          $QFF_MERGEABLE_WAIT s apart (GitHub computes it lazily)
+#   comment by <login> …   see qff_comment_reason
+#   edited by <login> …    see qff_edit_reason
+# The PR number comes from the headless run, so it is untrusted: the identity
+# checks prove the PR is the one this run opened (<branch> = the branch
+# issue_prepare made, <started> = the run record's start epoch). One gh pr
+# view feeds every PR check; null / missing fields fail.
+qff_merge_gate() {
+  local repo="${1-}" n="${2-}" pr="${3-}" wt="${4-}" branch="${5-}" started="${6-}" text="${7-}"
+  local raw fields state draft oid head base cross author created mergeable local_oid out wait tries def
+  local -a f
+  if ! qff_may_merge "$repo"; then echo "no-merge repo"; return 1; fi
+  # <started> is compared arithmetically: no leading zero (bash would read it
+  # as octal), no 0 (would disable the age check), no overflow.
+  if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]+$ || ! $pr =~ ^[0-9]+$ || ! $started =~ ^[1-9][0-9]{0,15}$ ]] \
+    || ! _qff_issue_branch_ok "$n" "$branch" || [[ -z $wt || ! -d $wt ]]; then
+    echo "bad gate arguments"; return 1
+  fi
+
+  # The issue first: the owner may have closed, relabelled or taken it over
+  # while the run went on.
+  raw=$(gh issue view "$n" -R "$repo" --json state,labels 2>/dev/null </dev/null) \
+    || { echo "issue unavailable"; return 1; }
+  out=$(printf '%s' "$raw" | jq -r -e '
+    if type != "object" or (.state | type) != "string" or (.labels | type) != "array"
+    then error("unreadable") else
+      [.labels[] | (.name? // "") | tostring] as $l
+      | if .state != "OPEN" then "issue " + .state
+        elif ($l | any(. == "quick-fix")) | not then "issue not quick-fix"
+        elif ($l | any(. == "factory:working")) | not then "issue not claimed"
+        elif $l | any(. == "factory:needs-you") then "issue labelled factory:needs-you"
+        elif $l | any(. == "factory:ready") then "issue labelled factory:ready"
+        elif $l | any(. == "factory:merged") then "issue labelled factory:merged"
+        else "" end end' 2>/dev/null) || { echo "issue unavailable"; return 1; }
+  if [[ -n $out ]]; then echo "${out//[$'\n\r']/ }"; return 1; fi
+
+  raw=$(gh pr view "$pr" -R "$repo" \
+    --json state,isDraft,headRefOid,headRefName,baseRefName,isCrossRepository,author,createdAt,mergeable \
+    2>/dev/null </dev/null) || { echo "PR unavailable"; return 1; }
+  # One field per line, then a "." sentinel (so an empty last field survives
+  # $(…)); a field holding a line break breaks the count → unavailable.
+  fields=$(jq -r 'if type != "object" then error("not an object") else . end
+      | [.state, .isDraft, .headRefOid, .headRefName, .baseRefName, .isCrossRepository, .author.login,
+         (.createdAt | fromdateiso8601 | floor), .mergeable]
+      | map(if . == null then "" else tostring end)
+      | (.[], ".")' <<<"$raw" 2>/dev/null) || { echo "PR unavailable"; return 1; }
+  mapfile -t f <<<"$fields"
+  if ((${#f[@]} != 10)) || [[ ${f[9]} != . || ! ${f[7]} =~ ^-?[0-9]+$ || ! ${f[2]} =~ ^[0-9a-f]{40}$ ]]; then
+    echo "PR unavailable"; return 1
+  fi
+  state=${f[0]} draft=${f[1]} oid=${f[2]} head=${f[3]} base=${f[4]} cross=${f[5]}
+  author=${f[6]} created=${f[7]} mergeable=${f[8]}
+
+  if [[ $head != "$branch" ]]; then echo "PR head ${head:-unknown}"; return 1; fi
+  if [[ $cross != false ]]; then echo "PR from fork"; return 1; fi
+  if [[ $author != "$QFF_OWNER" ]]; then echo "PR author ${author:-unknown}"; return 1; fi
+  if ((created < started - 300)); then echo "PR predates run"; return 1; fi
+
+  # Only into the default branch (a PR into a release branch is not this run's).
+  def=$(gh repo view "$repo" --json defaultBranchRef --jq .defaultBranchRef.name 2>/dev/null </dev/null) \
+    || { echo "base unavailable"; return 1; }
+  if [[ ! $def =~ ^[A-Za-z0-9._/-]+$ || $def == null ]]; then echo "base unavailable"; return 1; fi
+  if [[ $base != "$def" ]]; then echo "base ${base:-unknown}"; return 1; fi
+
+  # The run writes the code CI runs; it must not write the CI itself.
+  if ! out=$(_qff_ci_config_reason "$repo" "$pr"); then echo "${out:-ci config check failed}"; return 1; fi
+
+  if [[ $state != OPEN ]]; then echo "PR not open"; return 1; fi
+  if [[ $draft != false ]]; then echo "draft"; return 1; fi
+  local_oid=$(git -C "$wt" rev-parse --verify --quiet HEAD 2>/dev/null </dev/null) || local_oid=""
+  if [[ -z $local_oid || $oid != "$local_oid" ]]; then echo "head moved"; return 1; fi
+
+  if ! out=$(_qff_checks_reason "$repo" "$pr" "$wt" "$text"); then
+    echo "${out:-checks unavailable}"; return 1
+  fi
+
+  wait=$QFF_MERGEABLE_WAIT
+  if [[ ! $wait =~ ^[0-9]+$ ]]; then wait=5; fi
+  tries=0
+  while [[ $mergeable == UNKNOWN ]] && ((tries < 3)); do
+    sleep "$wait" || true
+    tries=$((tries + 1))
+    raw=$(gh pr view "$pr" -R "$repo" --json mergeable 2>/dev/null </dev/null) || raw=""
+    mergeable=$(jq -r -e 'if type == "object" then (.mergeable // "" | tostring) else error("x") end' \
+      <<<"$raw" 2>/dev/null) || mergeable=UNKNOWN
+  done
+  mergeable=${mergeable//[$'\n\r']/ }
+  if [[ $mergeable != MERGEABLE ]]; then echo "mergeable ${mergeable:-unknown}"; return 1; fi
+
+  if ! out=$(qff_comment_reason "$repo" "$n"); then echo "${out:-comments unavailable}"; return 1; fi
+  if ! out=$(qff_edit_reason "$repo" "$n"); then echo "${out:-edit check failed}"; return 1; fi
+  printf '%s\n' "$oid"
+  return 0
+}
+
+# ─── after the merge ─────────────────────────────
+
+# Fast-forward the primary checkout <checkout>, only when it is clean and on
+# its default branch (origin/HEAD's target; without that ref, main when
+# refs/heads/main exists, else no default → skip). rc 0: pulled, or skipped
+# with "primary not fast-forwarded: <why>" logged; rc 1: the pull itself failed.
+_qff_ff_primary() {
+  local co="${1-}" def cur st
+  if [[ -z $co || ! -d $co ]]; then
+    qff_log "primary not fast-forwarded: no checkout"; return 0
+  fi
+  if def=$(git -C "$co" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null </dev/null); then
+    def=${def#origin/}
+  elif git -C "$co" show-ref --verify --quiet refs/heads/main 2>/dev/null </dev/null; then
+    def=main
+  else
+    qff_log "primary not fast-forwarded: no default branch ($co)"; return 0
+  fi
+  if ! cur=$(git -C "$co" symbolic-ref --quiet --short HEAD 2>/dev/null </dev/null); then
+    qff_log "primary not fast-forwarded: detached HEAD ($co)"; return 0
+  fi
+  if [[ $cur != "$def" ]]; then
+    qff_log "primary not fast-forwarded: on $cur, not $def ($co)"; return 0
+  fi
+  if ! st=$(git -C "$co" status --porcelain 2>/dev/null </dev/null); then
+    qff_log "primary not fast-forwarded: status failed ($co)"; return 0
+  fi
+  if [[ -n $st ]]; then
+    qff_log "primary not fast-forwarded: dirty ($co)"; return 0
+  fi
+  if ! _qff_git_batch -C "$co" pull --ff-only >/dev/null 2>&1; then return 1; fi
+  return 0
+}
+
+# The bead to close for issue <n>: <bead> when given, else
+# "<issue_prefix>-<n>" from <checkout>'s beads config. rc 1 (nothing printed)
+# when neither yields "<prefix>-<n>": `bd close` with no id closes the
+# last-touched bead, so an id is never guessed.
+_qff_bead_for() {
+  local co="${1-}" n="${2-}" bead="${3-}" prefix re
+  if [[ ! $n =~ ^[0-9]+$ ]]; then return 1; fi
+  if [[ -z $bead || $bead == - ]]; then
+    prefix=$(bd -C "$co" config get issue_prefix 2>/dev/null </dev/null) || return 1
+    prefix=${prefix##*$'\n'}
+    if [[ -z $prefix ]]; then return 1; fi
+    bead="$prefix-$n"
+  fi
+  re="^[A-Za-z0-9][A-Za-z0-9._-]*-${n}\$"
+  if [[ ! $bead =~ $re ]]; then return 1; fi
+  printf '%s\n' "$bead"
+}
+
+# Close bead <id> in <checkout> unless it is closed already. rc 1 when bd fails.
+_qff_close_bead() {
+  local co="$1" id="$2" raw st
+  raw=$(bd -C "$co" show "$id" --json 2>/dev/null </dev/null) || return 1
+  st=$(jq -r '.[0].status // empty' <<<"$raw" 2>/dev/null) || return 1
+  if [[ $st == closed ]]; then return 0; fi
+  bd -C "$co" close "$id" >/dev/null 2>&1 </dev/null || return 1
+  return 0
+}
+
+# Merge PR <pr> of <owner/repo> (issue <n>) and clean up after it, in order:
+#   1. gh pr merge <pr> -R <owner/repo> --squash --match-head-commit <head_oid>
+#      (<head_oid> = what qff_merge_gate printed: GitHub refuses the merge if
+#      the PR's head moved since). On failure: rc 1 and
+#      "merge failed: <first stderr line>" on stdout, and NOTHING after it
+#      runs (the caller turns this into needs-you). Then gh pr view <pr>
+#      --json state must read MERGED (a merge queue or auto-merge leaves it
+#      open although gh exits 0): else rc 1, "merge failed: not merged after
+#      merge call (<state>)", and nothing after it runs either;
+#   2. the issue gets factory:merged (the caller then removes factory:working,
+#      so the issue ends with exactly one factory label);
+#   3. fast-forward the primary <checkout> (clean + on its default branch only);
+#   4. bd close <bead_id> (empty / "-" → <issue_prefix>-<n>; already closed → skip);
+#   5. wt -C <checkout> remove --yes --foreground --force-delete <branch> (a
+#      squash merge is no ancestor, so a plain remove would keep the branch;
+#      --yes: no TTY; --foreground: rc 0 means the worktree is gone);
+#   6. git push origin --delete <branch> (a failure is tolerated: GitHub may
+#      have deleted it);
+#   7. gh issue close <n>, only while the issue is still open.
+# Steps 5–6 run only for the issue's own branch (<n> / <n>-*): "-" or ""
+# skips both (logged). Steps 2–7 are best-effort: the merge already happened,
+# so each failure is logged ("cleanup: <step> failed", "cleanup: label
+# factory:merged not added") and one notification says "merged #<pr>, cleanup
+# incomplete: <steps>". rc 0 once the merge happened; nothing on stdout.
+# A no-merge repo, bad arguments or a <head_oid> that isn't 40 lowercase hex
+# → rc 1, "merge failed: …" ("merge failed: no verified head"), no gh call.
+qff_merge() {
+  local repo="${1-}" n="${2-}" pr="${3-}" co="${4-}" branch="${5-}" bead="${6-}" oid="${7-}" err st b list landed
+  local -a failed=()
+  if ! qff_may_merge "$repo"; then echo "merge failed: no-merge repo"; return 1; fi
+  if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]+$ || ! $pr =~ ^[0-9]+$ || -z $co || ! -d $co ]]; then
+    echo "merge failed: bad arguments"; return 1
+  fi
+  if [[ ! $oid =~ ^[0-9a-f]{40}$ ]]; then echo "merge failed: no verified head"; return 1; fi
+
+  if ! err=$(gh pr merge "$pr" -R "$repo" --squash --match-head-commit "$oid" 2>&1 >/dev/null </dev/null); then
+    err=${err#"${err%%[![:space:]]*}"}
+    err=${err%%$'\n'*}
+    echo "merge failed: ${err:-gh pr merge failed}"
+    return 1
+  fi
+  landed=$(gh pr view "$pr" -R "$repo" --json state 2>/dev/null </dev/null) \
+    && landed=$(jq -r -e 'if type == "object" then (.state // "" | tostring) else error("x") end' \
+      <<<"$landed" 2>/dev/null) || landed=unavailable
+  landed=${landed//[$'\n\r']/ }
+  if [[ $landed != MERGED ]]; then
+    echo "merge failed: not merged after merge call (${landed:-unknown})"
+    return 1
+  fi
+  qff_log "merged $repo#$n PR #$pr at $oid"
+
+  if ! gh issue edit "$n" -R "$repo" --add-label factory:merged >/dev/null 2>&1 </dev/null; then
+    qff_log "cleanup: label factory:merged not added ($repo#$n)"; failed+=("factory:merged label")
+  fi
+
+  if ! _qff_ff_primary "$co"; then
+    qff_log "cleanup: pull failed ($repo#$n, $co)"; failed+=(pull)
+  fi
+
+  if b=$(_qff_bead_for "$co" "$n" "$bead"); then
+    if ! _qff_close_bead "$co" "$b"; then
+      qff_log "cleanup: bd close failed ($b)"; failed+=("bd close")
+    fi
+  else
+    qff_log "cleanup: bd close failed (no bead id for $repo#$n)"; failed+=("bd close")
+  fi
+
+  if _qff_issue_branch_ok "$n" "$branch"; then
+    if ! wt -C "$co" remove --yes --foreground --force-delete "$branch" >/dev/null 2>&1 </dev/null; then
+      qff_log "cleanup: wt remove failed ($branch)"; failed+=("wt remove")
+    fi
+    if ! _qff_git_batch -C "$co" push origin --delete "$branch" >/dev/null 2>&1; then
+      qff_log "cleanup: remote branch $branch not deleted (tolerated: GitHub may have deleted it)"
+    fi
+  else
+    qff_log "cleanup: no branch for $repo#$n (${branch:-empty}) — worktree and remote branch left alone"
+  fi
+
+  if st=$(gh issue view "$n" -R "$repo" --json state 2>/dev/null </dev/null) \
+    && st=$(jq -r -e 'if type == "object" then (.state // "" | tostring) else error("x") end' <<<"$st" 2>/dev/null); then
+    if [[ $st == OPEN ]] && ! gh issue close "$n" -R "$repo" >/dev/null 2>&1 </dev/null; then
+      qff_log "cleanup: issue close failed ($repo#$n)"; failed+=("issue close")
+    fi
+  else
+    qff_log "cleanup: issue close failed ($repo#$n: state unreadable)"; failed+=("issue close")
+  fi
+
+  if ((${#failed[@]})); then
+    list=$(printf '%s, ' "${failed[@]}")
+    qff_notify "quick-fix factory" "$repo#$n: merged #$pr, cleanup incomplete: ${list%, }"
+  fi
+  return 0
+}
+
+# ─── janitor ─────────────────────────────────────
+
+# Whether tmux session <session> exists, asked on the exact target
+# "=<session>:" (a bare name prefix-matches; "=<name>" without the ":" reads a
+# "." in the name as a window separator and fails). Prints "present", or
+# "absent" when tmux says so — the session isn't there, or no server runs
+# (stale socket / no socket). rc 1 for any other failure: an error is never
+# taken for "absent".
+_qff_tmux_session() {
+  local err rc=0
+  err=$(tmux has-session -t "=$1:" 2>&1 >/dev/null </dev/null) || rc=$?
+  if ((rc == 0)); then echo present; return 0; fi
+  if ((rc == 1)) && [[ $err != *$'\n'* ]] \
+    && [[ $err == "can't find session: "* || $err == "no server running on "* \
+      || ($err == "error connecting to "* && $err == *"(No such file or directory)") ]]; then
+    echo absent; return 0
+  fi
+  return 1
+}
+
+# `git status --porcelain` of the worktree that has <branch> checked out in
+# <checkout>'s repo: printed (empty = clean); nothing when no worktree has the
+# branch. rc 1 when the worktree list or its status can't be read.
+_qff_worktree_dirty() {
+  local co="$1" branch="$2" listed line path="" wt=""
+  listed=$(git -C "$co" worktree list --porcelain 2>/dev/null </dev/null) || return 1
+  while IFS= read -r line; do
+    case $line in
+      "worktree "*) path=${line#worktree } ;;
+      "branch refs/heads/$branch") wt=$path ;;
+    esac
+  done <<<"$listed"
+  if [[ -z $wt ]]; then return 0; fi
+  git -C "$wt" status --porcelain 2>/dev/null </dev/null || return 1
+}
+
+# rc 0 when tmux session <session> may be killed: prints "absent", or
+# "present" when it has no client attached (list-clients on "=<session>:"
+# exits 0 and prints nothing). rc 1 + why not ("<session> has a client
+# attached", "list-clients failed for <session>", "tmux unavailable for
+# <session>"): then nothing may be touched.
+_qff_session_idle() {
+  local live clients
+  if ! live=$(_qff_tmux_session "$1"); then echo "tmux unavailable for $1"; return 1; fi
+  if [[ $live == present ]]; then
+    if ! clients=$(tmux list-clients -t "=$1:" 2>/dev/null </dev/null); then
+      echo "list-clients failed for $1"; return 1
+    fi
+    if [[ -n $clients ]]; then echo "$1 has a client attached"; return 1; fi
+  fi
+  echo "$live"
+}
+
+# One run record (see qff_janitor). Every early return leaves it in place.
+_qff_janitor_one() {
+  local file="$1" raw repo n outcome branch pr checkout project bead
+  local view verdict merged="" merged_oid="" lookup=1 listed session live b src tip wtdirty have_branch=0
+  local -a v failed=()
+  raw=$(jq -r 'if type != "object" then error("not an object") else
+      [.repo, .n, .outcome, .branch, .pr, .checkout, .project, .bead]
+      | map(if . == null then "" else tostring end) | (.[], ".") end' "$file" 2>/dev/null) \
+    || { qff_log "janitor: unreadable record $file"; return 0; }
+  mapfile -t v <<<"$raw"
+  if ((${#v[@]} != 9)) || [[ ${v[8]} != . ]]; then
+    qff_log "janitor: unreadable record $file"; return 0
+  fi
+  repo=${v[0]} n=${v[1]} outcome=${v[2]} branch=${v[3]} pr=${v[4]}
+  checkout=${v[5]} project=${v[6]} bead=${v[7]}
+  case $outcome in needs-you | ready) ;; *) return 0 ;; esac
+  if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]+$ ]]; then
+    qff_log "janitor: unreadable record $file"; return 0
+  fi
+  if ! _qff_issue_branch_ok "$n" "$branch"; then
+    qff_log "janitor: $repo#$n has no branch (${branch:-empty}) — left alone"; return 0
+  fi
+
+  # The merged PR (number + head commit): the record's own, once gh shows it
+  # is this branch's PR in this repo; otherwise the branch's merged same-repo
+  # PR with exactly that head.
+  if [[ $pr =~ ^[0-9]+$ ]]; then
+    view=$(gh pr view "$pr" -R "$repo" --json state,headRefName,headRefOid,isCrossRepository \
+      2>/dev/null </dev/null) || { qff_log "janitor: $repo#$n — pr view #$pr failed"; return 0; }
+    verdict=$(jq -r -e --arg b "$branch" 'if type != "object" then error("x")
+        elif .headRefName != $b or .isCrossRepository != false
+        then "ignored: head " + (.headRefName // "?" | tostring)
+             + (if .isCrossRepository != false then " (fork)" else "" end)
+        elif .state == "MERGED" then "MERGED " + (.headRefOid // "" | tostring)
+        else (.state // "" | tostring) end' <<<"$view" 2>/dev/null) \
+      || { qff_log "janitor: $repo#$n — pr view #$pr unreadable"; return 0; }
+    case $verdict in
+      "ignored: "*) qff_log "janitor: $repo#$n — pr #$pr ${verdict//[$'\n\r']/ }" ;;
+      "MERGED "*) merged=$pr merged_oid=${verdict#MERGED } lookup=0 ;;
+      *) lookup=0 ;;
+    esac
+  fi
+  if ((lookup)); then
+    listed=$(gh pr list -R "$repo" --head "$branch" --state merged \
+      --json number,headRefName,isCrossRepository,headRefOid 2>/dev/null </dev/null) \
+      || { qff_log "janitor: $repo#$n — merged-PR lookup failed"; return 0; }
+    merged=$(jq -r -e --arg b "$branch" 'if type != "array" then error("x") else
+        ([.[] | select(.headRefName == $b and .isCrossRepository == false)][0]
+         | if . == null then "" else "\(.number) \(.headRefOid // "")" end) end' \
+      <<<"$listed" 2>/dev/null) || { qff_log "janitor: $repo#$n — merged-PR lookup unreadable"; return 0; }
+    merged_oid=${merged#* } merged=${merged%% *}
+  fi
+  if [[ ! $merged =~ ^[0-9]+$ ]]; then return 0; fi
+
+  if [[ -z $checkout || ! -d $checkout ]]; then
+    qff_log "janitor: $repo#$n — checkout missing (${checkout:-empty}) — left alone"; return 0
+  fi
+  if [[ -z $project ]]; then project=$(qff_project_for "$checkout") || project=""; fi
+  if [[ -z $project ]]; then
+    qff_log "janitor: $repo#$n — no sesh project for $checkout — left alone"; return 0
+  fi
+
+  # Exact targets "=<session>:" (see _qff_tmux_session). A live session must
+  # answer list-clients with nothing; any tmux error leaves everything alone.
+  session="$project/$branch"
+  if [[ $session == *:* ]]; then
+    qff_log "janitor: $repo#$n — session name $session has a ':' (no exact tmux target) — left alone"; return 0
+  fi
+  if ! live=$(_qff_session_idle "$session"); then
+    qff_log "janitor: $repo#$n — $live — left alone"; return 0
+  fi
+
+  # Never delete work the merge didn't take: a local branch must be the merged
+  # head or behind it (the owner may have kept committing after the merge).
+  if git -C "$checkout" show-ref --verify --quiet "refs/heads/$branch" 2>/dev/null </dev/null; then
+    have_branch=1
+  else
+    src=$?
+    if ((src != 1)); then
+      qff_log "janitor: $repo#$n — branch check failed in $checkout — left alone"; return 0
+    fi
+  fi
+  if ((have_branch)); then
+    tip=$(git -C "$checkout" rev-parse --verify --quiet "refs/heads/$branch^{commit}" 2>/dev/null </dev/null) || tip=""
+    if [[ -z $tip || ! $merged_oid =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+      qff_log "janitor: $repo#$n — can't compare $branch with PR #$merged's head — left alone"; return 0
+    fi
+    if [[ $tip != "$merged_oid" ]] \
+      && ! git -C "$checkout" merge-base --is-ancestor "$tip" "$merged_oid" >/dev/null 2>&1 </dev/null; then
+      qff_log "janitor: $repo#$n — $branch has commits PR #$merged didn't merge — left alone"; return 0
+    fi
+    # wt refuses a dirty worktree; check first, so the session isn't killed
+    # for a removal that can't happen (the owner left work in progress there).
+    if ! wtdirty=$(_qff_worktree_dirty "$checkout" "$branch"); then
+      qff_log "janitor: $repo#$n — worktree of $branch unreadable — left alone"; return 0
+    fi
+    if [[ -n $wtdirty ]]; then
+      qff_log "janitor: $repo#$n — worktree of $branch has uncommitted changes — left alone"; return 0
+    fi
+  fi
+
+  # Asked again right before the kill: the owner may have attached while the
+  # branch was checked. A session that won't die may still run in the
+  # worktree: then keep it all.
+  if ! live=$(_qff_session_idle "$session"); then
+    qff_log "janitor: $repo#$n — $live — left alone"; return 0
+  fi
+  if [[ $live == present ]] && ! tmux kill-session -t "=$session:" >/dev/null 2>&1 </dev/null; then
+    qff_log "janitor: $repo#$n — kill-session $session failed — left alone"; return 0
+  fi
+
+  # The owner may have removed the worktree and branch already.
+  if ((have_branch)); then
+    if ! wt -C "$checkout" remove --yes --foreground --force-delete "$branch" >/dev/null 2>&1 </dev/null; then
+      qff_log "janitor: $repo#$n — wt remove failed ($branch)"; failed+=("wt remove")
+    fi
+  else
+    qff_log "janitor: $repo#$n — branch $branch already gone"
+  fi
+
+  if b=$(_qff_bead_for "$checkout" "$n" "$bead"); then
+    if ! _qff_close_bead "$checkout" "$b"; then
+      qff_log "janitor: $repo#$n — bd close failed ($b)"; failed+=("bd close")
+    fi
+  else
+    qff_log "janitor: $repo#$n — bd close skipped: no bead id"; failed+=("bd close")
+  fi
+
+  if ! _qff_ff_primary "$checkout"; then
+    qff_log "janitor: $repo#$n — pull failed ($checkout)"; failed+=(pull)
+  fi
+
+  if ((${#failed[@]})); then
+    qff_log "janitor: $repo#$n — PR #$merged merged, cleanup incomplete: ${failed[*]}"
+  fi
+  # The record goes only once the worktree is gone: until then, retry next pass.
+  case " ${failed[*]} " in
+    *" wt remove "*) return 0 ;;
+  esac
+  qff_record_delete "$repo" "$n" || qff_log "janitor: $repo#$n — record delete failed"
+  qff_log "janitor: $repo#$n — cleaned up after PR #$merged"
+  return 0
+}
+
+# Clean up after issues the owner took over. A run record qualifies when:
+#   • its outcome is needs-you or ready, and its branch is the issue's own;
+#   • its PR is merged: the record's `pr` once gh shows it is this branch's
+#     same-repo PR, else `gh pr list -R <repo> --head <branch> --state merged`
+#     filtered to same-repo PRs with exactly that head;
+#   • tmux session <project>/<branch> (exact target "=<session>:") is absent,
+#     or present with no client attached — asked once before the branch
+#     checks and again right before the kill; any tmux error leaves it alone;
+#   • the local branch, if any, is that PR's head or behind it (commits the
+#     merge didn't take are never deleted), and its worktree, if any, has no
+#     uncommitted changes.
+# Then: tmux kill-session (a failure leaves the rest alone), wt remove --yes
+# --foreground --force-delete <branch> (when the branch still exists), bd
+# close (the record's
+# bead, else <issue_prefix>-<n>), the primary fast-forward, and the record is
+# deleted, unless wt remove failed (then it stays for the next pass). A record
+# without the issue's branch is never touched (logged each pass). Always rc 0;
+# problems are logged.
+qff_janitor() {
+  local f
+  if [[ ! -d $QFF_STATE_DIR/runs ]]; then return 0; fi
+  for f in "$QFF_STATE_DIR"/runs/*.json; do
+    if [[ -f $f ]]; then _qff_janitor_one "$f"; fi
+  done
+  return 0
+}
