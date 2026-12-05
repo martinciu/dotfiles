@@ -191,7 +191,10 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   a tmux session resuming the run + a notification. **gruppo/dotfiles never auto-merge**
   (`QFF_NO_MERGE`) — they change the factory itself. Pause: `touch
   ~/.config/quickfix-factory/pause`. Env `QFF_*` overrides the defaults (cap
-  5/day, timeout 7200 s, owner, trusted commenters, state/log dirs). After a
+  5/day, timeout 7200 s, owner, trusted commenters, state/log dirs). Before a
+  claim the pass reads `ccpulse status --json` and skips (claims nothing) when
+  the 7-day quota is past `100 − max(5, 8 × days to reset)`%, older than 4 h
+  or unreadable (`QFF_QUOTA_*`). After a
   merge to `main`, the owner runs bootstrap, then `quickfix-factory install`
   (refuses off the Studio, or before bootstrap linked `~/.local/bin/quickfix-factory`).
   Read-only `quickfix-factory status [--json]` (now: lock, queue, waiting) and

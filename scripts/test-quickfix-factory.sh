@@ -3137,6 +3137,79 @@ run_cli
 assert_eq "$rc" "0" "pass: a lock dir without a pid file is stale -> exit 0"
 assert_contains "$(logf gh.log)" "search issues --owner martinciu --label quick-fix" "pass: ... and the pass goes on"
 
+# The quota check: after the pick, before the claim. A skip claims nothing.
+cli_reset
+set_quota '.percent_7d = 96 | .minutes_to_reset_7d = 600'      # limit 95
+run_cli
+assert_eq "$rc" "0" "pass: over the quota line -> exit 0"
+assert_contains "$(flog)" "pass: quota 96% ≥ 95% (10h to reset) $EM skipping martinciu/ccpulse#547" \
+  "pass: ... logged with the picked issue"
+assert_not_contains "$(logf gh.log)" "issue edit" "pass: ... no claim, no label"
+assert_not_contains "$(logf gh.log)" "label list" "pass: ... no label list either"
+assert_true "pass: ... no runs.log start line (the cap is not consumed)" test ! -s "$QFF_LOG_DIR/runs.log"
+assert_true "pass: ... no run record" test ! -e "$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json"
+assert_eq "$(logf claude.log)" "" "pass: ... no headless run"
+assert_eq "$(summary)" "" "pass: ... no pass summary line"
+assert_eq "$(_qff_last_pass_json)" "null" "pass: ... and status's last_pass doesn't take the skip line for a pass"
+assert_true "pass: ... the lock is released" test ! -e "$QFF_STATE_DIR/lock"
+
+cli_reset
+set_quota '.minutes_to_reset_7d = 0'
+run_cli
+assert_eq "$rc" "0" "pass: quota data from before the weekly reset -> exit 0"
+assert_contains "$(flog)" "pass: quota data predates the weekly reset $EM skipping martinciu/ccpulse#547" "pass: ... logged"
+assert_not_contains "$(logf gh.log)" "issue edit" "pass: ... no claim"
+
+cli_reset
+set_quota ".quota_updated_at = \"$(ago 18000)\""
+run_cli
+assert_eq "$rc" "0" "pass: quota data 5 h old -> exit 0"
+assert_contains "$(flog)" "pass: quota data 5h old (max 4h) $EM skipping martinciu/ccpulse#547" "pass: ... logged"
+assert_not_contains "$(logf gh.log)" "issue edit" "pass: ... no claim"
+
+cli_reset
+touch "$SHIM/ccpulse.fail"
+run_cli
+assert_eq "$rc" "1" "pass: ccpulse failing -> exit 1 (the factory can't see its own brake)"
+assert_contains "$(flog)" "pass: quota unavailable (ccpulse failed: rc 1) $EM skipping martinciu/ccpulse#547" "pass: ... logged"
+assert_not_contains "$(logf gh.log)" "issue edit" "pass: ... no claim"
+assert_contains "$(logf gh.log)" "search issues --owner martinciu --label factory:working" \
+  "pass: ... orphan recovery still ran (ccpulse gates only the claim)"
+assert_true "pass: ... the lock is released" test ! -e "$QFF_STATE_DIR/lock"
+
+cli_reset
+run_cli
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --add-label factory:working" \
+  "pass: under the quota line -> the pass claims as before"
+assert_order "pass: the quota check runs after the queue pick, before the labels and the claim" \
+  "gh search issues --owner martinciu --label quick-fix" "ccpulse status --json" "gh label list" \
+  "gh issue edit 547 -R martinciu/ccpulse --add-label factory:working"
+assert_eq "$(grep -c '^ccpulse ' "$SHIM/calls.log")" "1" "pass: ... ccpulse is asked once per pass"
+
+cli_reset
+set_quota '.percent_7d = 96 | .minutes_to_reset_7d = 600'
+issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T00:00:00Z quick-fix >"$SHIM/issue-view.json"
+run_cli --issue martinciu/ccpulse#547
+assert_eq "$rc" "0" "pass: --issue over the quota line -> exit 0"
+assert_contains "$(flog)" "pass: quota 96% ≥ 95% (10h to reset) $EM skipping martinciu/ccpulse#547" \
+  "pass: --issue is gated like a queue pass"
+assert_not_contains "$(logf gh.log)" "issue edit" "pass: --issue ... no claim"
+
+cli_reset
+set_search
+run_cli
+assert_eq "$rc" "0" "pass: empty queue -> exit 0"
+assert_not_contains "$(logf calls.log)" "ccpulse" "pass: empty queue -> ccpulse is never asked"
+
+cli_reset
+CLI_ENV=(QFF_QUOTA_HEADROOM=abc)
+run_cli
+assert_eq "$rc" "1" "pass: a bad QFF_QUOTA_HEADROOM -> exit 1"
+assert_contains "$(flog)" "pass: bad QFF_QUOTA_HEADROOM (abc)" "pass: ... logged"
+assert_eq "$(logf gh.log)" "" "pass: ... before any gh call"
+assert_eq "$(logf ccpulse.log)" "" "pass: ... and before ccpulse"
+assert_true "pass: ... no lock left behind" test ! -e "$QFF_STATE_DIR/lock"
+
 # ── queue ──
 cli_reset
 set_search
