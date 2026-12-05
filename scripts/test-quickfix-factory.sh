@@ -558,7 +558,7 @@ echo "defaults"
 
 out=$(env -i HOME=/nohome PATH="$ORIG_PATH" "$BASH" -c \
   'source "$1"; printf "%s|%s|%s|%s|%s|%s|%s" "$QFF_OWNER" "$QFF_NO_MERGE" "$QFF_DAILY_CAP" "$QFF_TIMEOUT" "$QFF_STATE_DIR" "$QFF_LOG_DIR" "$QFF_TRUSTED_COMMENTERS"' _ "$LIB")
-assert_eq "$out" "martinciu|gruppo dotfiles|5|5400|/nohome/.config/quickfix-factory|/nohome/Library/Logs/quickfix-factory|claude[bot]" \
+assert_eq "$out" "martinciu|gruppo dotfiles|5|7200|/nohome/.config/quickfix-factory|/nohome/Library/Logs/quickfix-factory|claude[bot]" \
   "defaults: every QFF_* variable has its table default"
 
 out=$(env -i HOME=/nohome PATH="$ORIG_PATH" QFF_OWNER=bob QFF_NO_MERGE=foo QFF_DAILY_CAP=9 "$BASH" -c \
@@ -2938,8 +2938,13 @@ assert_eq "$(px AbandonProcessGroup "$PLT")" "true" "plist: AbandonProcessGroup 
 assert_eq "$(px RunAtLoad "$PLT")" "false" "plist: RunAtLoad false"
 assert_eq "$(px ProgramArguments.0 "$PLT") $(px ProgramArguments.1 "$PLT")" "/bin/sh -c" "plist: runs through /bin/sh -c"
 assert_eq "$(px ProgramArguments.2 "$PLT")" \
-  'PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/bin:/bin" exec /usr/bin/perl -e '"'"'alarm shift; exec @ARGV'"'"' 6300 "$HOME/.local/bin/quickfix-factory"' \
-  "plist: explicit PATH incl. the mise shims, execs the linked CLI under a 6300 s pass watchdog"
+  'PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/bin:/bin" exec /usr/bin/perl -e '"'"'alarm shift; exec @ARGV'"'"' 8100 "$HOME/.local/bin/quickfix-factory"' \
+  "plist: explicit PATH incl. the mise shims, execs the linked CLI under an 8100 s pass watchdog"
+wd=$(px ProgramArguments.2 "$PLT" | sed -E "s/.*'alarm shift; exec @ARGV' ([0-9]+) .*/\1/")
+to=$(env -i HOME=/nohome PATH="$ORIG_PATH" "$BASH" -c 'source "$1"; echo "$QFF_TIMEOUT"' _ "$LIB")
+wd_margin="n/a (watchdog '$wd', timeout '$to')"   # non-numeric extraction -> FAIL, not an arithmetic abort
+[[ $wd =~ ^[0-9]+$ && $to =~ ^[0-9]+$ ]] && wd_margin=$((10#$wd - 10#$to))
+assert_eq "$wd_margin" "900" "plist: the pass watchdog sits 900 s above the default QFF_TIMEOUT"
 assert_eq "$(px StandardOutPath "$PLT")|$(px StandardErrorPath "$PLT")" \
   "__HOME__/Library/Logs/quickfix-factory/launchd.out.log|__HOME__/Library/Logs/quickfix-factory/launchd.err.log" \
   "plist: stdout / stderr into the log dir (__HOME__ rendered by install)"
