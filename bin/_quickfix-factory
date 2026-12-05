@@ -84,10 +84,11 @@
 #   qff_janitor                    clean up after issues the owner took over
 #                                  once their PR is merged; always rc 0
 #   qff_status_json                the factory's state right now as one JSON object
-#                                  {now, paused, agent, running, today, waiting,
-#                                  queue, last_pass}; read-only (QFF_NO_LOG is
-#                                  forced on inside); rc 1 + one stderr line and
+#                                  {now, paused, agent, running, today, quota,
+#                                  waiting, queue, last_pass}; read-only (QFF_NO_LOG
+#                                  is forced on inside); rc 1 + one stderr line and
 #                                  nothing on stdout when a source can't be read
+#                                  (ccpulse is not one: quota says unavailable)
 #   qff_status_text                that JSON on stdin, as a readable summary
 #   qff_report_json <since>        the runs since YYYY-MM-DD, one row per `start`
 #                                  line of runs.log paired with its pass summary
@@ -1619,17 +1620,21 @@ _qff_last_pass_json() {
 }
 
 # One JSON object, the factory's state right now:
-#   {now, paused, agent{loaded, last_exit}, running, today{started, cap},
+#   {now, paused, agent{loaded, last_exit}, running, today{started, cap}, quota,
 #    waiting[], queue[], last_pass}
 # (see the helpers above; queue = qff_queue_walk --all as {repo, issue, title,
 # created, eligible, reason}, created as GitHub gives it; every other stamp is
 # ISO 8601 local with offset). cap is a number when QFF_DAILY_CAP is a
-# non-negative integer, else null. Read-only: nothing is logged or written.
-# rc 1, one line on stderr naming the source and nothing on stdout, when a
-# source can't be read: runs.log, factory.log, a waiting search, the queue.
+# non-negative integer, else null. quota is qff_quota_json's verdict (what
+# the next pass would decide); ccpulse failing never fails status: quota then
+# says unavailable, and with no verdict at all its reason is "quota unavailable
+# (quota check failed)". Read-only: nothing is logged or written (ccpulse may
+# refresh its own cache). rc 1, one line on stderr naming the source and nothing
+# on stdout, when a source can't be read: runs.log, factory.log, a waiting
+# search, the queue.
 qff_status_json() {
   local QFF_NO_LOG=1   # dynamic scope: the walk and the record reads stay silent too
-  local now_epoch now_iso paused=false starts last_pass agent running waiting walk queue cap=null
+  local now_epoch now_iso paused=false starts last_pass agent running waiting walk queue cap=null quota
   now_epoch=$(date +%s)
   now_iso=$(_qff_iso "$now_epoch") || now_iso=""
   if [[ -e $QFF_STATE_DIR/pause ]]; then paused=true; fi
@@ -1647,12 +1652,16 @@ qff_status_json() {
   walk=$(qff_queue_walk --all 2>/dev/null </dev/null) || { echo "quickfix-factory: queue unavailable" >&2; return 1; }
   queue=$(jq -sc '[.[] | {repo, issue, title, created, eligible, reason}]' <<<"$walk" 2>/dev/null) \
     || { echo "quickfix-factory: queue unavailable" >&2; return 1; }
+  if ! quota=$(qff_quota_json) || [[ -z $quota ]]; then
+    quota='{"ok":false,"unavailable":true,"used_pct":null,"limit_pct":null,"minutes_to_reset":null,'
+    quota+='"updated_at":null,"age_minutes":null,"source":null,"reason":"quota unavailable (quota check failed)"}'
+  fi
 
   jq -nc --arg now "$now_iso" --argjson paused "$paused" --argjson agent "$agent" --argjson running "$running" \
     --argjson started "$starts" --argjson cap "$cap" --argjson waiting "$waiting" --argjson queue "$queue" \
-    --argjson last_pass "$last_pass" \
+    --argjson last_pass "$last_pass" --argjson quota "$quota" \
     '{now: $now, paused: $paused, agent: $agent, running: $running, today: {started: $started, cap: $cap},
-      waiting: $waiting, queue: $queue, last_pass: $last_pass}' \
+      quota: $quota, waiting: $waiting, queue: $queue, last_pass: $last_pass}' \
     || { echo "quickfix-factory: status unavailable" >&2; return 1; }
 }
 
@@ -1671,6 +1680,11 @@ qff_status_text() {
     "Paused:   " + (if .paused then "yes (pause file present)" else "no" end),
     "Today:    " + (if .today.cap == null then "\(.today.started) runs started (no valid cap)"
                     else "\(.today.started) of \(.today.cap) runs started" end),
+    "Quota:    " + (if .quota.ok
+                    then "\(.quota.used_pct)% of the week used, limit \(.quota.limit_pct)%"
+                         + " (\(.quota.minutes_to_reset / 60 | floor)h to reset)"
+                    elif .quota.unavailable then "unavailable — \(.quota.reason | clean)"
+                    else "skip — \(.quota.reason | clean)" end),
     "",
     "Running:  " + (if .running == null then "nothing"
                     else "\(.running | issue), \(.running.elapsed_minutes) min so far (since \(.running.started | clean))" end),

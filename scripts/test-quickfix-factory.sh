@@ -3949,7 +3949,7 @@ mkdir -p "$QFF_STATE_DIR/lock"; echo "$LP" >"$QFF_STATE_DIR/lock/pid"
 
 before=$(snap); run_cli status --json; after=$(snap)
 assert_eq "$rc" "0" "status: exit 0 (not the Studio, lock held by a live pass)"
-assert_eq "$(sj 'keys')" '["agent","last_pass","now","paused","queue","running","today","waiting"]' "status: exactly the documented keys"
+assert_eq "$(sj 'keys')" '["agent","last_pass","now","paused","queue","quota","running","today","waiting"]' "status: exactly the documented keys"
 now=$(jq -r .now <<<"$out")
 [[ $now =~ $re_iso ]]; assert_eq "$?" "0" "status: now is ISO 8601 with offset ($now)"
 assert_eq "$(sj '.paused')" "false" "status: not paused"
@@ -3970,7 +3970,7 @@ assert_eq "$(grep -cE '^(issue edit|issue comment|issue close|label create|pr me
 assert_true "status: no lock taken or replaced" test "$(cat "$QFF_STATE_DIR/lock/pid")" = "$LP"
 # The library function alone is silent too: QFF_NO_LOG is forced on inside it.
 before=$(snap); direct=$(qff_status_json); drc=$?; after=$(snap)
-assert_eq "$drc:$(jq -c 'keys' <<<"$direct")" '0:["agent","last_pass","now","paused","queue","running","today","waiting"]' "status lib: qff_status_json prints the same object"
+assert_eq "$drc:$(jq -c 'keys' <<<"$direct")" '0:["agent","last_pass","now","paused","queue","quota","running","today","waiting"]' "status lib: qff_status_json prints the same object"
 assert_eq "$after" "$before" "status lib: ... and, without QFF_NO_LOG, still writes no log line (the queue walk logs its skips)"
 
 # Agent
@@ -4033,6 +4033,35 @@ for sec in Agent Running Today Waiting Queue "Last pass"; do
   assert_contains "$out" "$sec" "status text: names the '$sec' section"
 done
 assert_contains "$out" "martinciu/ccpulse#547" "status text: names the running issue"
+
+# Quota: the verdict the next pass would reach; ccpulse never fails status.
+set_quota '.percent_7d = 60 | .minutes_to_reset_7d = 840 | .quota_source = "statusline"'
+before=$(snap); run_cli status --json; after=$(snap)
+assert_eq "$rc:$(sj '.quota | [.ok, .used_pct, .limit_pct, .minutes_to_reset, .source, .reason]')" \
+  '0:[true,60,95,840,"statusline",null]' "status: quota object"
+assert_eq "$after" "$before" "status: ... asking ccpulse writes nothing under the state and log dirs"
+run_cli status
+assert_contains "$out" "Quota:    60% of the week used, limit 95% (14h to reset)" "status text: quota line"
+assert_eq "$(grep -A1 '^Today:' <<<"$out" | tail -n1 | cut -c1-6)" "Quota:" "status text: ... right after Today"
+set_quota '.percent_7d = 96 | .minutes_to_reset_7d = 600'; run_cli status
+assert_contains "$out" "Quota:    skip $EM quota 96% ≥ 95% (10h to reset)" "status text: skip verdict"
+touch "$SHIM/ccpulse.fail"; run_cli status --json
+assert_eq "$rc:$(sj '.quota | [.ok, .unavailable, .reason]')" '0:[false,true,"quota unavailable (ccpulse failed: rc 1)"]' \
+  "status: ccpulse failing -> rc 0, quota unavailable"
+assert_eq "$(sj 'keys')" '["agent","last_pass","now","paused","queue","quota","running","today","waiting"]' \
+  "status: ... every key still there"
+assert_eq "$(sj '.today.cap')" "5" "status: ... every other key intact"
+run_cli status
+assert_eq "$rc" "0" "status text: ccpulse failing -> exit 0"
+assert_contains "$out" "Quota:    unavailable $EM quota unavailable (ccpulse failed: rc 1)" "status text: unavailable verdict"
+rm -f "$SHIM/ccpulse.fail" "$SHIM/ccpulse.json"
+# No verdict at all (qff_quota_json itself failing): still a quota object, still rc 0.
+direct=$(qff_quota_json() { return 1; }; qff_status_json); drc=$?
+assert_eq "$drc:$(jq -c '.quota | [.ok, .unavailable, .used_pct, .limit_pct, .reason]' <<<"$direct")" \
+  '0:[false,true,null,null,"quota unavailable (quota check failed)"]' "status lib: no quota verdict -> the failed-check object, rc 0"
+assert_eq "$(jq -c '.quota | keys' <<<"$direct")" \
+  '["age_minutes","limit_pct","minutes_to_reset","ok","reason","source","unavailable","updated_at","used_pct"]' \
+  "status lib: ... with the verdict's keys"
 
 # No lock
 kill "$LP"; wait "$LP" 2>/dev/null
