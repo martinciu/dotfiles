@@ -12,7 +12,9 @@
 #            is skipped, the skip reasons are not);
 #         4. claim it (factory:working) and open its run record (when that
 #            can't be written: factory:needs-you, no run, exit 1), then bead +
-#            branch (issue_prepare) and its worktree;
+#            branch (issue_prepare), the primary checkout fast-forwarded (a new
+#            branch only; a failed pull is logged, never fatal) and the
+#            worktree;
 #         5. claude -p "/mc:factory <n>" in the worktree, under an alarm;
 #         6. the issue's comments and edit history are checked again: input
 #            from anyone untrusted since the claim → factory:needs-you,
@@ -318,7 +320,16 @@ work_issue() {
   # The worktree (reused when the branch exists, as `s` does).
   wt_err=$(mktemp "${TMPDIR:-/tmp}/qff-wt.XXXXXX")
   local -a create=(--create)
-  if git -C "$checkout" show-ref --verify --quiet "refs/heads/$branch" 2>/dev/null; then create=(); fi
+  if git -C "$checkout" show-ref --verify --quiet "refs/heads/$branch" 2>/dev/null; then
+    create=()
+  else
+    # --create bases the branch on the primary's local default branch, so
+    # bring it up to origin first: a fix written against code merged by hand
+    # (GitHub UI, another machine) since the last pull would be stale. The
+    # helper skips a dirty or off-default primary on its own; a failed pull
+    # only costs a log line, never the pass (set -e: keep the call guarded).
+    _qff_ff_primary "$checkout" || qff_log "pass: $repo#$n — primary pull failed"
+  fi
   if json=$(wt -C "$checkout" switch "${create[@]}" --no-cd --format=json "$branch" </dev/null 2>"$wt_err") \
     && worktree=$(jq -r -e '.path | strings' <<<"$json" 2>/dev/null) && [[ -d $worktree ]]; then
     rm -f "$wt_err"

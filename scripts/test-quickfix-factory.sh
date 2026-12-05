@@ -3394,6 +3394,51 @@ assert_contains "$(comments)" "quickfix-factory: worktree failed: wt: branch is 
 assert_eq "$(logf claude.log)" "" "pass: wt switch failing -> no run"
 assert_eq "$(logf s.log)" "" "pass: wt switch failing -> no tmux"
 
+# ── the primary is refreshed before a new worktree ──
+# wt switch --create bases the branch on the primary's local default branch, so
+# the pass fast-forwards the primary first (a stale base = a fix against code
+# already changed on origin). The run stops at step 1 (claude_says) so the
+# merge cleanup's own pull never muddies the order. The CLI fixtures' checkout
+# has no upstream, so its pull fails unless a test sets one.
+cli_reset
+claude_says "FACTORY: stopped $EM Step 1: x"
+git -C "$CCO" branch -q --set-upstream-to=origin/main main
+CLI_OTHER="$T/cli-other"
+rm -rf "$CLI_OTHER"
+git clone -q "$CR/github.com/martinciu/ccpulse.git" "$CLI_OTHER"
+git -C "$CLI_OTHER" -c user.name=t -c user.email=t@t commit -q --allow-empty -m upstream
+git -C "$CLI_OTHER" push -q origin main
+CLI_ORIGIN_MAIN=$(git -C "$CLI_OTHER" rev-parse HEAD)
+run_cli
+git -C "$CCO" branch -q --unset-upstream
+assert_eq "$rc" "0" "pass: a fresh claim -> exit 0"
+assert_order "pass: a fresh claim -> the primary's pull --ff-only before wt switch --create"   "gh issue edit 547 -R martinciu/ccpulse --add-label factory:working"   "git -C $CCO pull --ff-only" "wt -C $CCO switch --create" "claude -p"
+assert_eq "$(git -C "$CCO" rev-parse HEAD)" "$CLI_ORIGIN_MAIN" "pass: ... and the primary is at origin/main (the new branch's base)"
+assert_not_contains "$(flog)" "primary pull failed" "pass: ... nothing logged when the pull works"
+
+cli_reset
+claude_says "FACTORY: stopped $EM Step 1: x"
+run_cli   # no upstream: the pull itself fails
+assert_eq "$rc" "0" "pass: the primary's pull fails -> exit 0 (never fails the pass)"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM primary pull failed" "pass: ... logged"
+assert_order "pass: ... the pull was tried, then the worktree is made anyway"   "git -C $CCO pull --ff-only" "wt -C $CCO switch --create"
+assert_contains "$(logf claude.log)" "[/mc:factory 547]" "pass: ... and the run goes ahead"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=0 reason=stopped $EM Step 1: x"   "pass: ... the issue ends as it would with a good pull"
+
+# The intake skips an issue whose branch already exists, so the branch can only
+# appear between the intake and the worktree step: a gh hook makes it at the
+# claim. (Passes on the old CLI too: it guards "--create case only".)
+cli_reset
+claude_says "FACTORY: stopped $EM Step 1: x"
+printf '#!/opt/homebrew/bin/bash\ncase "$*" in *"--add-label factory:working"*) git -C "%s" branch -q 547 ;; esac\n' "$CCO" >"$SHIM/gh.hook"
+chmod +x "$SHIM/gh.hook"
+run_cli
+git -C "$CCO" branch -q -D 547
+assert_eq "$rc" "0" "pass: the branch already exists -> exit 0"
+assert_not_contains "$(logf calls.log)" " pull" "pass: ... the worktree is reused, so the primary is left alone (no pull)"
+assert_contains "$(logf wt.log)" "-C $CCO switch --no-cd --format=json 547" "pass: ... wt switch without --create"
+assert_contains "$(logf claude.log)" "[/mc:factory 547]" "pass: ... and the run goes ahead"
+
 # ── needs-you label can't be added ──
 cli_reset
 claude_says "FACTORY: stopped $EM Step 2: tests red"
