@@ -81,7 +81,7 @@
 #     is GitHub's answer, never the run's: its text can only refuse a merge.
 #   • Destructive steps act only on validated targets: the issue's own branch
 #     (<n> / <n>-*) for wt remove --force-delete and the remote branch delete,
-#     exact tmux targets (=<session>) for kill-session, a <prefix>-<n> bead id
+#     exact tmux targets (=<session>:) for kill-session, a <prefix>-<n> bead id
 #     for bd close. Anything else is skipped and logged, never guessed.
 # Requires: bash 5, gh, git, jq, sesh, bd, wt, tmux, osascript.
 
@@ -608,7 +608,9 @@ qff_notify() {
 # factory:ready; <branch>, <session_id> and <pr> may be "-" (unknown).
 #   1. adds <label>;
 #   2. factory:needs-you only: one comment "🏭 quickfix-factory: <reason>",
-#      plus " — <PR link>" when <pr> is a number;
+#      plus " — <PR link>" when <pr> is a number. The reason is the run's
+#      text: cut to 300 characters ("…" marks a cut) and every "@" followed
+#      by a zero-width space, so it can't flood the issue or @mention anyone;
 #   3. when <branch> is the issue's branch and <session_id> a UUID, opens the
 #      tmux session <project>/<branch> resuming the stopped conversation:
 #      S_NO_ATTACH=1 S_CLAUDE_CMD="claude --resume <id>" $QFF_BIN_DIR/s
@@ -620,7 +622,7 @@ qff_notify() {
 # (then nothing at all is done). Nothing on stdout.
 qff_needs_you() {
   local repo="${1-}" n="${2-}" label="${3-}" reason="${4-}" checkout="${5-}"
-  local branch="${6-}" sid="${7-}" pr="${8-}" body project session="" text out rc=0
+  local branch="${6-}" sid="${7-}" pr="${8-}" body shown project session="" text out rc=0
   if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]+$ ]]; then
     echo "qff_needs_you: bad issue: $repo#$n" >&2; return 1
   fi
@@ -636,7 +638,11 @@ qff_needs_you() {
   fi
 
   if [[ $label == factory:needs-you ]]; then
-    body="🏭 quickfix-factory: $reason"
+    # jq counts characters (not bytes) whatever the locale.
+    shown=$(jq -rn --arg r "$reason" \
+      '$r | (if length > 300 then .[:300] + "…" else . end) | gsub("@"; "@\u200b")' 2>/dev/null) \
+      || shown="(reason unreadable — see the factory log)"
+    body="🏭 quickfix-factory: $shown"
     if [[ $pr =~ ^[0-9]+$ ]]; then body+=" — https://github.com/$repo/pull/$pr"; fi
     if ! gh issue comment "$n" -R "$repo" --body "$body" >/dev/null 2>&1 </dev/null; then
       qff_log "needs-you: $repo#$n — comment failed"
@@ -819,8 +825,9 @@ _qff_checks_reason() {
 # that commit, so nothing pushed after this check gets in. Else rc 1 and the
 # first failure on stdout, checked in this order:
 #   no-merge repo          the repo is on QFF_NO_MERGE (decided before any gh call)
-#   bad gate arguments     a non-numeric n / pr / started, a branch that isn't
-#                          the issue's, a worktree that isn't a directory
+#   bad gate arguments     a non-numeric n / pr, a <started> that isn't a
+#                          positive epoch without leading zeros, a branch that
+#                          isn't the issue's, a worktree that isn't a directory
 #   PR unavailable         gh pr view failed or answered oddly (head oid
 #                          included: 40 lowercase hex)
 #   PR head <head>         the PR's head branch isn't exactly <branch>
@@ -829,6 +836,10 @@ _qff_checks_reason() {
 #   PR predates run        created more than 300 s before <started>
 #   base unavailable       the repo's default branch can't be read
 #   base <base>            the PR doesn't go into the default branch
+#   workflow changed       the PR touches .github/workflows/ (the run would
+#                          be writing the CI that judges it)
+#   workflow check failed  the PR's file list is missing, odd or truncated
+#                          (changedFiles > files listed)
 #   PR not open | draft
 #   head moved             headRefOid isn't the worktree's HEAD (or HEAD unreadable)
 #   checks <bucket> | checks pending | checks unavailable | checks none
@@ -842,30 +853,37 @@ _qff_checks_reason() {
 # view feeds every PR check; null / missing fields fail.
 qff_merge_gate() {
   local repo="${1-}" n="${2-}" pr="${3-}" wt="${4-}" branch="${5-}" started="${6-}" text="${7-}"
-  local raw fields state draft oid head base cross author created mergeable local_oid out wait tries def
+  local raw fields state draft oid head base cross author created mergeable wf local_oid out wait tries def
   local -a f
   if ! qff_may_merge "$repo"; then echo "no-merge repo"; return 1; fi
-  if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]+$ || ! $pr =~ ^[0-9]+$ || ! $started =~ ^[0-9]+$ ]] \
+  # <started> is compared arithmetically: no leading zero (bash would read it
+  # as octal), no 0 (would disable the age check), no overflow.
+  if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]+$ || ! $pr =~ ^[0-9]+$ || ! $started =~ ^[1-9][0-9]{0,15}$ ]] \
     || ! _qff_issue_branch_ok "$n" "$branch" || [[ -z $wt || ! -d $wt ]]; then
     echo "bad gate arguments"; return 1
   fi
 
   raw=$(gh pr view "$pr" -R "$repo" \
-    --json state,isDraft,headRefOid,headRefName,baseRefName,isCrossRepository,author,createdAt,mergeable \
+    --json state,isDraft,headRefOid,headRefName,baseRefName,isCrossRepository,author,createdAt,mergeable,files,changedFiles \
     2>/dev/null </dev/null) || { echo "PR unavailable"; return 1; }
   # One field per line, then a "." sentinel (so an empty last field survives
   # $(…)); a field holding a line break breaks the count → unavailable.
   fields=$(jq -r 'if type != "object" then error("not an object") else . end
       | [.state, .isDraft, .headRefOid, .headRefName, .baseRefName, .isCrossRepository, .author.login,
-         (.createdAt | fromdateiso8601 | floor), .mergeable]
+         (.createdAt | fromdateiso8601 | floor), .mergeable,
+         (if (.files | type) != "array" or (.changedFiles | type) != "number" then "failed"
+          elif any(.files[]; type != "object" or (.path | type) != "string") then "failed"
+          elif any(.files[]; .path | startswith(".github/workflows/")) then "changed"
+          elif .changedFiles > (.files | length) then "failed"
+          else "ok" end)]
       | map(if . == null then "" else tostring end)
       | (.[], ".")' <<<"$raw" 2>/dev/null) || { echo "PR unavailable"; return 1; }
   mapfile -t f <<<"$fields"
-  if ((${#f[@]} != 10)) || [[ ${f[9]} != . || ! ${f[7]} =~ ^-?[0-9]+$ || ! ${f[2]} =~ ^[0-9a-f]{40}$ ]]; then
+  if ((${#f[@]} != 11)) || [[ ${f[10]} != . || ! ${f[7]} =~ ^-?[0-9]+$ || ! ${f[2]} =~ ^[0-9a-f]{40}$ ]]; then
     echo "PR unavailable"; return 1
   fi
   state=${f[0]} draft=${f[1]} oid=${f[2]} head=${f[3]} base=${f[4]} cross=${f[5]}
-  author=${f[6]} created=${f[7]} mergeable=${f[8]}
+  author=${f[6]} created=${f[7]} mergeable=${f[8]} wf=${f[9]}
 
   if [[ $head != "$branch" ]]; then echo "PR head ${head:-unknown}"; return 1; fi
   if [[ $cross != false ]]; then echo "PR from fork"; return 1; fi
@@ -877,6 +895,13 @@ qff_merge_gate() {
     || { echo "base unavailable"; return 1; }
   if [[ ! $def =~ ^[A-Za-z0-9._/-]+$ || $def == null ]]; then echo "base unavailable"; return 1; fi
   if [[ $base != "$def" ]]; then echo "base ${base:-unknown}"; return 1; fi
+
+  # The run writes the code CI runs; it must not write the CI itself.
+  case $wf in
+    ok) ;;
+    changed) echo "workflow changed"; return 1 ;;
+    *) echo "workflow check failed"; return 1 ;;
+  esac
 
   if [[ $state != OPEN ]]; then echo "PR not open"; return 1; fi
   if [[ $draft != false ]]; then echo "draft"; return 1; fi
@@ -973,11 +998,15 @@ _qff_close_bead() {
 #      (<head_oid> = what qff_merge_gate printed: GitHub refuses the merge if
 #      the PR's head moved since). On failure: rc 1 and
 #      "merge failed: <first stderr line>" on stdout, and NOTHING after it
-#      runs (the caller turns this into needs-you);
+#      runs (the caller turns this into needs-you). Then gh pr view <pr>
+#      --json state must read MERGED (a merge queue or auto-merge leaves it
+#      open although gh exits 0): else rc 1, "merge failed: not merged after
+#      merge call (<state>)", and nothing after it runs either;
 #   2. fast-forward the primary <checkout> (clean + on its default branch only);
 #   3. bd close <bead_id> (empty / "-" → <issue_prefix>-<n>; already closed → skip);
-#   4. wt -C <checkout> remove --yes --force-delete <branch> (a squash merge is
-#      no ancestor, so a plain remove would keep the branch; --yes: no TTY);
+#   4. wt -C <checkout> remove --yes --foreground --force-delete <branch> (a
+#      squash merge is no ancestor, so a plain remove would keep the branch;
+#      --yes: no TTY; --foreground: rc 0 means the worktree is gone);
 #   5. git push origin --delete <branch> (a failure is tolerated: GitHub may
 #      have deleted it);
 #   6. gh issue close <n>, only while the issue is still open.
@@ -988,7 +1017,7 @@ _qff_close_bead() {
 # A no-merge repo, bad arguments or a <head_oid> that isn't 40 lowercase hex
 # → rc 1, "merge failed: …" ("merge failed: no verified head"), no gh call.
 qff_merge() {
-  local repo="${1-}" n="${2-}" pr="${3-}" co="${4-}" branch="${5-}" bead="${6-}" oid="${7-}" err st b list
+  local repo="${1-}" n="${2-}" pr="${3-}" co="${4-}" branch="${5-}" bead="${6-}" oid="${7-}" err st b list landed
   local -a failed=()
   if ! qff_may_merge "$repo"; then echo "merge failed: no-merge repo"; return 1; fi
   if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]+$ || ! $pr =~ ^[0-9]+$ || -z $co || ! -d $co ]]; then
@@ -1000,6 +1029,14 @@ qff_merge() {
     err=${err#"${err%%[![:space:]]*}"}
     err=${err%%$'\n'*}
     echo "merge failed: ${err:-gh pr merge failed}"
+    return 1
+  fi
+  landed=$(gh pr view "$pr" -R "$repo" --json state 2>/dev/null </dev/null) \
+    && landed=$(jq -r -e 'if type == "object" then (.state // "" | tostring) else error("x") end' \
+      <<<"$landed" 2>/dev/null) || landed=unavailable
+  landed=${landed//[$'\n\r']/ }
+  if [[ $landed != MERGED ]]; then
+    echo "merge failed: not merged after merge call (${landed:-unknown})"
     return 1
   fi
   qff_log "merged $repo#$n PR #$pr at $oid"
@@ -1017,7 +1054,7 @@ qff_merge() {
   fi
 
   if _qff_issue_branch_ok "$n" "$branch"; then
-    if ! wt -C "$co" remove --yes --force-delete "$branch" >/dev/null 2>&1 </dev/null; then
+    if ! wt -C "$co" remove --yes --foreground --force-delete "$branch" >/dev/null 2>&1 </dev/null; then
       qff_log "cleanup: wt remove failed ($branch)"; failed+=("wt remove")
     fi
     if ! _qff_git_batch -C "$co" push origin --delete "$branch" >/dev/null 2>&1; then
@@ -1045,6 +1082,24 @@ qff_merge() {
 
 # ─── janitor ─────────────────────────────────────
 
+# Whether tmux session <session> exists, asked on the exact target
+# "=<session>:" (a bare name prefix-matches; "=<name>" without the ":" reads a
+# "." in the name as a window separator and fails). Prints "present", or
+# "absent" when tmux says so — the session isn't there, or no server runs
+# (stale socket / no socket). rc 1 for any other failure: an error is never
+# taken for "absent".
+_qff_tmux_session() {
+  local err rc=0
+  err=$(tmux has-session -t "=$1:" 2>&1 >/dev/null </dev/null) || rc=$?
+  if ((rc == 0)); then echo present; return 0; fi
+  if ((rc == 1)) && [[ $err != *$'\n'* ]] \
+    && [[ $err == "can't find session: "* || $err == "no server running on "* \
+      || ($err == "error connecting to "* && $err == *"(No such file or directory)") ]]; then
+    echo absent; return 0
+  fi
+  return 1
+}
+
 # `git status --porcelain` of the worktree that has <branch> checked out in
 # <checkout>'s repo: printed (empty = clean); nothing when no worktree has the
 # branch. rc 1 when the worktree list or its status can't be read.
@@ -1064,7 +1119,7 @@ _qff_worktree_dirty() {
 # One run record (see qff_janitor). Every early return leaves it in place.
 _qff_janitor_one() {
   local file="$1" raw repo n outcome branch pr checkout project bead
-  local view verdict merged="" merged_oid="" lookup=1 listed session clients b src tip wtdirty have_branch=0
+  local view verdict merged="" merged_oid="" lookup=1 listed session live clients b src tip wtdirty have_branch=0
   local -a v failed=()
   raw=$(jq -r 'if type != "object" then error("not an object") else
       [.repo, .n, .outcome, .branch, .pr, .checkout, .project, .bead]
@@ -1123,11 +1178,22 @@ _qff_janitor_one() {
     qff_log "janitor: $repo#$n — no sesh project for $checkout — left alone"; return 0
   fi
 
-  # Exact targets: a bare -t prefix-matches (proj/42 would hit proj/422-x).
+  # Exact targets "=<session>:" (see _qff_tmux_session). A live session must
+  # answer list-clients with nothing; any tmux error leaves everything alone.
   session="$project/$branch"
-  clients=$(tmux list-clients -t "=$session" 2>/dev/null </dev/null) || clients=""
-  if [[ -n $clients ]]; then
-    qff_log "janitor: $repo#$n — $session has a client attached — later"; return 0
+  if [[ $session == *:* ]]; then
+    qff_log "janitor: $repo#$n — session name $session has a ':' (no exact tmux target) — left alone"; return 0
+  fi
+  if ! live=$(_qff_tmux_session "$session"); then
+    qff_log "janitor: $repo#$n — tmux unavailable for $session — left alone"; return 0
+  fi
+  if [[ $live == present ]]; then
+    if ! clients=$(tmux list-clients -t "=$session:" 2>/dev/null </dev/null); then
+      qff_log "janitor: $repo#$n — list-clients failed for $session — left alone"; return 0
+    fi
+    if [[ -n $clients ]]; then
+      qff_log "janitor: $repo#$n — $session has a client attached — later"; return 0
+    fi
   fi
 
   # Never delete work the merge didn't take: a local branch must be the merged
@@ -1159,15 +1225,14 @@ _qff_janitor_one() {
     fi
   fi
 
-  if tmux has-session -t "=$session" 2>/dev/null </dev/null; then
-    if ! tmux kill-session -t "=$session" >/dev/null 2>&1 </dev/null; then
-      qff_log "janitor: $repo#$n — kill-session $session failed"; failed+=(kill-session)
-    fi
+  # A session that won't die may still run in the worktree: keep it all.
+  if [[ $live == present ]] && ! tmux kill-session -t "=$session:" >/dev/null 2>&1 </dev/null; then
+    qff_log "janitor: $repo#$n — kill-session $session failed — left alone"; return 0
   fi
 
   # The owner may have removed the worktree and branch already.
   if ((have_branch)); then
-    if ! wt -C "$checkout" remove --yes --force-delete "$branch" >/dev/null 2>&1 </dev/null; then
+    if ! wt -C "$checkout" remove --yes --foreground --force-delete "$branch" >/dev/null 2>&1 </dev/null; then
       qff_log "janitor: $repo#$n — wt remove failed ($branch)"; failed+=("wt remove")
     fi
   else
@@ -1203,13 +1268,14 @@ _qff_janitor_one() {
 #   • its PR is merged: the record's `pr` once gh shows it is this branch's
 #     same-repo PR, else `gh pr list -R <repo> --head <branch> --state merged`
 #     filtered to same-repo PRs with exactly that head;
-#   • no client is attached to tmux session <project>/<branch> (exact target
-#     "=<session>");
+#   • tmux session <project>/<branch> (exact target "=<session>:") is absent,
+#     or present with no client attached; any tmux error leaves it alone;
 #   • the local branch, if any, is that PR's head or behind it (commits the
 #     merge didn't take are never deleted), and its worktree, if any, has no
 #     uncommitted changes.
-# Then: tmux kill-session, wt remove --yes --force-delete <branch> (when the
-# branch still exists), bd close (the record's
+# Then: tmux kill-session (a failure leaves the rest alone), wt remove --yes
+# --foreground --force-delete <branch> (when the branch still exists), bd
+# close (the record's
 # bead, else <issue_prefix>-<n>), the primary fast-forward, and the record is
 # deleted, unless wt remove failed (then it stays for the next pass). A record
 # without the issue's branch is never touched (logged each pass). Always rc 0;

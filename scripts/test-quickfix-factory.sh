@@ -105,6 +105,8 @@ fi
 #          --state merged → $SHIM/prs-merged.json, else [] (prs-merged.fail)
 #        pr view        → $SHIM/pr-view-<pr>.json, else pr-view.json (pr-view.fail);
 #          --json mergeable (a re-query) → next line of mergeable.queue, else MERGEABLE
+#          --json state  → $SHIM/pr-state.json, else MERGED once `pr merge`
+#                          succeeded for <pr> (merged-<pr>), else OPEN
 #        pr checks      → stdout checks.out, stderr checks.err, rc checks.rc; with
 #                          no checks.rc: like the real tool when no check is
 #                          registered (stderr "no checks reported…", rc 1)
@@ -168,6 +170,10 @@ case "$1 $2" in
                    esac ;;
   "pr view")       [ -e "$d/pr-view.fail" ] && die "GraphQL: Could not resolve to a PullRequest with the number of $3."
                    case $A in
+                     *" --json state "*)
+                       if [ -f "$d/pr-state.json" ]; then cat "$d/pr-state.json"
+                       elif [ -e "$d/merged-$3" ]; then echo '{"state":"MERGED"}'
+                       else echo '{"state":"OPEN"}'; fi ;;
                      *" --json mergeable "*)
                        m=MERGEABLE
                        if [ -s "$d/mergeable.queue" ]; then
@@ -198,6 +204,7 @@ case "$1 $2" in
                        exit 1
                      fi
                    fi
+                   touch "$d/merged-$3"
                    echo "✓ Squashed and merged pull request #$3" ;;
   "repo view")     case $A in
                      *" --json defaultBranchRef --jq .defaultBranchRef.name "*)
@@ -285,8 +292,13 @@ SHIM
 # ($SHIM/bin/s, reached through QFF_BIN_DIR — never through PATH).
 #   tmux: sessions are the lines of $SHIM/tmux-sessions; the clients of
 #         session S are the lines of $SHIM/tmux-clients-<S with / → _>.
-#         Targets resolve like tmux's: "=S" is exact, a bare S is exact and
-#         then PREFIX, so a bare target can hit the wrong session.
+#         Targets parse like tmux 3.8's: "<name>:" is a session; without a
+#         ":", a "." splits window.pane ("=a.b/1" → "can't find window: a");
+#         "=name" is exact, a bare name is exact and then PREFIX. Errors use
+#         tmux's texts ("can't find session: <name>").
+#         $SHIM/tmux-server: down (stale socket) / nosocket / anything else
+#         (permission denied) → every call fails like tmux with no server.
+#         tmux-list-clients.fail / tmux-kill.fail → that call fails.
 #   osascript: each call appends its argv (one item per line) to
 #         osascript.argv, the -e program lines to osascript.e and every other
 #         item to osascript.args (osascript.fail → rc 1).
@@ -299,22 +311,38 @@ write_ops_shims() {
 d=$(cd "$(dirname "$0")" && pwd)
 echo "$*" >>"$d/tmux.log"
 echo "tmux $*" >>"$d/calls.log"
+sock=/private/tmp/tmux-501/default
+if [ -f "$d/tmux-server" ]; then
+  case $(cat "$d/tmux-server") in
+    down)     echo "no server running on $sock" >&2 ;;
+    nosocket) echo "error connecting to $sock (No such file or directory)" >&2 ;;
+    *)        echo "error connecting to $sock (Permission denied)" >&2 ;;
+  esac
+  exit 1
+fi
 t=""; prev=""
 for a in "$@"; do [ "$prev" = -t ] && t=$a; prev=$a; done
 touch "$d/tmux-sessions"
-if [[ $t == =* ]]; then
-  s=$(grep -xF -- "${t#=}" "$d/tmux-sessions" | head -n1)
+case $t in
+  *:*) name=${t%%:*}
+       [ -z "${t#*:}" ] || { echo "tmux shim: window targets unsupported: $t" >&2; exit 99; } ;;
+  *.*) w=${t%%.*}; echo "can't find window: ${w#=}" >&2; exit 1 ;;
+  *)   name=$t ;;
+esac
+if [[ $name == =* ]]; then
+  s=$(grep -xF -- "${name#=}" "$d/tmux-sessions" | head -n1)
 else
-  s=$(grep -xF -- "$t" "$d/tmux-sessions" | head -n1)
-  [ -n "$s" ] || s=$(awk -v p="$t" 'index($0, p) == 1 { print; exit }' "$d/tmux-sessions")
+  s=$(grep -xF -- "$name" "$d/tmux-sessions" | head -n1)
+  [ -n "$s" ] || s=$(awk -v p="$name" 'index($0, p) == 1 { print; exit }' "$d/tmux-sessions")
 fi
+[ -n "$s" ] || { echo "can't find session: ${name#=}" >&2; exit 1; }
 case "$1" in
-  has-session)  [ -n "$s" ] ;;
-  list-clients) [ -n "$s" ] || { echo "can't find session: ${t#=}" >&2; exit 1; }
+  has-session)  exit 0 ;;
+  list-clients) [ -e "$d/tmux-list-clients.fail" ] && { echo "server exited unexpectedly" >&2; exit 1; }
                 f="$d/tmux-clients-${s//\//_}"
                 if [ -f "$f" ]; then cat "$f"; fi
                 exit 0 ;;
-  kill-session) [ -n "$s" ] || { echo "can't find session: ${t#=}" >&2; exit 1; }
+  kill-session) [ -e "$d/tmux-kill.fail" ] && { echo "lost server" >&2; exit 1; }
                 grep -vxF -- "$s" "$d/tmux-sessions" >"$d/tmux-sessions.tmp"
                 mv "$d/tmux-sessions.tmp" "$d/tmux-sessions" ;;
   *)            echo "tmux shim: unsupported args: $*" >&2; exit 99 ;;
@@ -1256,7 +1284,8 @@ clear_fixtures() {
   rm -f "${SHIM:?}"/*.fail "${SHIM:?}/bd-closed" "${SHIM:?}/bd-prefix" "${SHIM:?}"/issue-state-*.json \
     "${SHIM:?}/prs-merged.json" "${SHIM:?}"/pr-view*.json "${SHIM:?}/mergeable.queue" \
     "${SHIM:?}"/tmux-clients-* "${SHIM:?}/working.json" "${SHIM:?}"/comments*.json "${SHIM:?}/graphql.json" \
-    "${SHIM:?}/pr-head" "${SHIM:?}/default-branch" "${SHIM:?}/workflows-count"
+    "${SHIM:?}/pr-head" "${SHIM:?}/default-branch" "${SHIM:?}/workflows-count" \
+    "${SHIM:?}"/merged-* "${SHIM:?}/pr-state.json" "${SHIM:?}/tmux-server"
 }
 
 # ─── section: run records ───────────────────
@@ -1384,6 +1413,34 @@ reset_logs
 ny factory:needs-you $'line one\nline two' "$NCO" 547-fix "$SID" - >/dev/null
 assert_eq "$(comment_line)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: line one line two" \
   "needs-you: a multi-line reason becomes one line"
+
+# The run's text can't flood the issue or notify anyone: 300 characters at
+# most (… marks a cut), and every @ is followed by a zero-width space.
+ZW=$(printf '\xe2\x80\x8b')
+x300=$(printf 'x%.0s' {1..300})
+reset_logs
+ny factory:needs-you "${x300}yyyy" "$NCO" 547-fix "$SID" 12 >/dev/null
+assert_eq "$(comment_line)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: ${x300}… $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "needs-you: a reason over 300 characters is cut to 300 + '…' (the PR link stays)"
+reset_logs
+ny factory:needs-you "$x300" "$NCO" 547-fix "$SID" - >/dev/null
+assert_eq "$(comment_line)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: $x300" \
+  "needs-you: exactly 300 characters -> kept whole, no '…'"
+e300=$(printf 'é%.0s' {1..300})
+reset_logs
+ny factory:needs-you "${e300}é" "$NCO" 547-fix "$SID" - >/dev/null
+assert_eq "$(comment_line)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: ${e300}…" \
+  "needs-you: the cap counts characters, not bytes (301 × é -> 300 + '…')"
+reset_logs
+ny factory:needs-you "ping @martinciu and @acme/team, mail a@b.c" "$NCO" 547-fix "$SID" - >/dev/null
+assert_eq "$(comment_line)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: ping @${ZW}martinciu and @${ZW}acme/team, mail a@${ZW}b.c" \
+  "needs-you: every @ in the reason is defused with a zero-width space"
+assert_not_contains "$(comment_line)" "@martinciu" "needs-you: ... so no @mention survives"
+x299=$(printf 'x%.0s' {1..299})
+reset_logs
+ny factory:needs-you "${x299}@abc" "$NCO" 547-fix "$SID" - >/dev/null
+assert_eq "$(comment_line)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: ${x299}@${ZW}…" \
+  "needs-you: cut first, then defused (the zero-width space doesn't count)"
 
 # Untrusted text never becomes code.
 reset_logs
@@ -1573,7 +1630,8 @@ iso() { jq -nr --argjson e "$1" '$e | todate'; }
 set_pr() {
   jq -nc --arg sha "$GSHA" --arg c "$(iso "$NOW")" \
     '{state:"OPEN", isDraft:false, headRefOid:$sha, headRefName:"547-fix", baseRefName:"main", isCrossRepository:false,
-      author:{login:"martinciu", is_bot:false}, createdAt:$c, mergeable:"MERGEABLE"} | '"${1:-.}" \
+      author:{login:"martinciu", is_bot:false}, createdAt:$c, mergeable:"MERGEABLE",
+      files:[{path:"cmd/main.go", additions:3, deletions:1}], changedFiles:1} | '"${1:-.}" \
     >"$SHIM/pr-view.json"
 }
 # set_checks <rc> <stdout> [stderr] → what `gh pr checks` answers; no_checks →
@@ -1604,7 +1662,7 @@ set_pr; set_checks 0 "$GREEN"; reset_logs
 out=$(gate); rc=$?
 assert_eq "$rc:$out" "0:$GSHA" "gate: all green -> pass (rc 0 + the verified head oid)"
 log=$(logf gh.log)
-assert_contains "$log" "pr view 12 -R martinciu/ccpulse --json state,isDraft,headRefOid,headRefName,baseRefName,isCrossRepository,author,createdAt,mergeable" \
+assert_contains "$log" "pr view 12 -R martinciu/ccpulse --json state,isDraft,headRefOid,headRefName,baseRefName,isCrossRepository,author,createdAt,mergeable,files,changedFiles" \
   "gate: one 'gh pr view' with every field the PR checks need"
 assert_contains "$log" "repo view martinciu/ccpulse --json defaultBranchRef --jq .defaultBranchRef.name" \
   "gate: the repo's default branch from 'gh repo view'"
@@ -1645,6 +1703,23 @@ gate_case '.' "base main" "the repo's default is trunk, the PR goes into main"
 set_pr '.baseRefName = "trunk"'; reset_logs
 out=$(gate "no CI configured"); rc=$?
 assert_eq "$rc:$out" "0:$GSHA" "gate: a PR into the default (trunk) -> pass"
+# The run writes code CI runs: a PR that touches a workflow is never auto-merged.
+rm -f "$SHIM/default-branch"
+gate_case '.files += [{path:".github/workflows/ci.yml"}] | .changedFiles = 2' "workflow changed" "a PR that edits a workflow"
+gate_case '.files = [{path:".github/workflows/new.yaml"}]' "workflow changed" "a PR that adds a workflow"
+gate_case '.changedFiles = 150' "workflow check failed" "a truncated file list (150 changed, 1 listed)"
+gate_case 'del(.files)' "workflow check failed" "no file list"
+gate_case '.files = "cmd/main.go"' "workflow check failed" "a file list that isn't a list"
+gate_case 'del(.changedFiles)' "workflow check failed" "no changed-file count"
+gate_case '.files = [{path:null}]' "workflow check failed" "a file without a path"
+gate_case '.baseRefName = "release" | .files = [{path:".github/workflows/ci.yml"}]' "base release" "base before workflow"
+gate_case '.files = [{path:".github/workflows/ci.yml"}] | .state = "CLOSED"' "workflow changed" "workflow before state"
+set_pr '.files = [{path:"docs/.github/workflows/x.yml"}, {path:".github/workflowsx/y.yml"}, {path:"README.md"}] | .changedFiles = 3'
+reset_logs
+out=$(gate "no CI configured"); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: workflow look-alikes outside .github/workflows/ -> pass"
+set_pr
+
 for bad in '' 'null' $'main\nx' 'ma in'; do
   printf '%s' "$bad" >"$SHIM/default-branch"
   set_pr; reset_logs
@@ -1842,7 +1917,9 @@ set_pr
 
 reset_logs
 for args in "547 12x $GW 547-fix $STARTED" "5x 12 $GW 547-fix $STARTED" "547 12 $GW - $STARTED" \
-            "547 12 $GW 999-other $STARTED" "547 12 $GW 547-fix abc" "547 12 $T/nonexistent 547-fix $STARTED"; do
+            "547 12 $GW 999-other $STARTED" "547 12 $GW 547-fix abc" "547 12 $T/nonexistent 547-fix $STARTED" \
+            "547 12 $GW 547-fix 0" "547 12 $GW 547-fix 0$STARTED" "547 12 $GW 547-fix 09999" \
+            "547 12 $GW 547-fix 99999999999999999999"; do
   # shellcheck disable=SC2086
   out=$(qff_merge_gate martinciu/ccpulse $args "no CI configured"); rc=$?
   assert_eq "$rc:$out" "1:bad gate arguments" "gate: arguments '$args' -> 'bad gate arguments'"
@@ -1885,13 +1962,13 @@ fresh_primary; advance_origin; reset_logs
 out=$(merge); rc=$?
 assert_eq "$rc:$out" "0:" "merge: success -> rc 0, nothing on stdout"
 assert_order "merge: order — pr merge --squash --match-head-commit, pull --ff-only, bd close, wt remove, push --delete, issue close" \
-  "gh pr merge 12 -R martinciu/ccpulse --squash --match-head-commit $MOID" "git -C $PCO pull --ff-only" "bd -C $PCO close ccpulse-547" \
-  "wt -C $PCO remove --yes --force-delete 547-fix" "git -C $PCO push origin --delete 547-fix" \
+  "gh pr merge 12 -R martinciu/ccpulse --squash --match-head-commit $MOID" "gh pr view 12 -R martinciu/ccpulse --json state" "git -C $PCO pull --ff-only" "bd -C $PCO close ccpulse-547" \
+  "wt -C $PCO remove --yes --foreground --force-delete 547-fix" "git -C $PCO push origin --delete 547-fix" \
   "gh issue close 547 -R martinciu/ccpulse"
 assert_eq "$(git -C "$PCO" rev-parse HEAD)" "$ORIGIN_MAIN" "merge: the primary checkout is fast-forwarded to origin/main"
 assert_eq "$(remote_branch)" "" "merge: the remote branch is deleted"
 assert_eq "$(logf bd-closed)" "ccpulse-547" "merge: the bead is closed"
-assert_eq "$(logf wt.log)" "-C $PCO remove --yes --force-delete 547-fix" "merge: wt remove uses --yes --force-delete (a squash merge is no ancestor)"
+assert_eq "$(logf wt.log)" "-C $PCO remove --yes --foreground --force-delete 547-fix" "merge: wt remove uses --yes --force-delete (a squash merge is no ancestor)"
 assert_contains "$(logf gh.log)" "issue view 547 -R martinciu/ccpulse --json state" "merge: closes the issue only after checking it is still open"
 assert_eq "$(logf osascript.argv)" "" "merge: a clean merge sends no notification"
 
@@ -1900,7 +1977,7 @@ out=$(merge); rc=$?
 assert_eq "$rc:$out" "0:" "merge: dirty primary -> rc 0"
 assert_not_contains "$(logf calls.log)" " pull" "merge: dirty primary -> no pull"
 assert_contains "$(flog)" "primary not fast-forwarded: dirty" "merge: ... logged"
-assert_contains "$(logf wt.log)" "remove --yes --force-delete 547-fix" "merge: ... the rest of the cleanup still runs"
+assert_contains "$(logf wt.log)" "remove --yes --foreground --force-delete 547-fix" "merge: ... the rest of the cleanup still runs"
 assert_eq "$(logf osascript.argv)" "" "merge: a skipped fast-forward is not a cleanup failure"
 
 fresh_primary; advance_origin; git -C "$PCO" switch -q -c side; reset_logs
@@ -1942,6 +2019,25 @@ assert_not_contains "$(logf gh.log)" "issue close" "merge: gh pr merge fails -> 
 assert_eq "$(grep -vc '^pr merge' "$SHIM/gh.log")" "0" "merge: gh pr merge fails -> no gh call after it"
 assert_eq "$(remote_branch):$(git -C "$PCO" rev-parse HEAD)" "547-fix:$head_before" "merge: ... remote branch and primary untouched"
 assert_eq "$(logf osascript.argv)" "" "merge: ... and no notification (the caller turns it into needs-you)"
+
+# The merge must have landed before anything is cleaned up (a merge queue or
+# auto-merge leaves the PR open with gh exiting 0).
+for c in 'OPEN|{"state":"OPEN"}' 'CLOSED|{"state":"CLOSED"}' 'unknown|{}' 'unavailable|garbage' 'unavailable|'; do
+  want=${c%%|*}; ans=${c#*|}
+  fresh_primary; advance_origin; printf '%s' "$ans" >"$SHIM/pr-state.json"
+  head_before=$(git -C "$PCO" rev-parse HEAD); reset_logs
+  out=$(merge); rc=$?
+  assert_eq "$rc:$out" "1:merge failed: not merged after merge call ($want)" \
+    "merge: gh pr merge exits 0 but the PR reads '${ans:-<empty>}' -> rc 1, nothing cleaned up"
+  assert_eq "$(logf bd.log):$(logf wt.log):$(logf osascript.argv)" "::" "merge: ... ('${ans:-<empty>}') no bd / wt / notification"
+  assert_eq "$(grep -vc -e '^pr merge' -e '^pr view 12 -R martinciu/ccpulse --json state$' "$SHIM/gh.log")" "0" \
+    "merge: ... ('${ans:-<empty>}') no gh call after the read-back"
+  assert_eq "$(remote_branch):$(git -C "$PCO" rev-parse HEAD)" "547-fix:$head_before" "merge: ... ('${ans:-<empty>}') remote branch and primary untouched"
+done
+touch "$SHIM/pr-view.fail"; reset_logs
+out=$(merge); rc=$?
+assert_eq "$rc:$out:$(logf wt.log)" "1:merge failed: not merged after merge call (unavailable):" "merge: the read-back fails -> rc 1, nothing cleaned up"
+rm -f "$SHIM/pr-view.fail"
 
 # Only the gate-verified head is merged: GitHub refuses once the head moved.
 fresh_primary; advance_origin; printf '%s\n' "$MOID" >"$SHIM/pr-head"; reset_logs
@@ -2076,21 +2172,21 @@ untouched() {   # untouched <desc>
 fresh_jan; attach ccpulse/547-fix
 out=$(qff_janitor); rc=$?
 assert_eq "$rc:$out" "0:" "janitor: rc 0, silent"
-assert_contains "$(logf tmux.log)" "list-clients -t =ccpulse/547-fix" "janitor: asks tmux for the session's clients"
+assert_contains "$(logf tmux.log)" "list-clients -t =ccpulse/547-fix:" "janitor: asks tmux for the session's clients (exact target =<session>:)"
 untouched "client attached"
 assert_contains "$(logf tmux-sessions)" "ccpulse/547-fix" "janitor: client attached -> the session lives on"
 
 fresh_jan
 out=$(qff_janitor); rc=$?
 assert_eq "$rc:$out" "0:" "janitor: no client -> rc 0, silent"
-assert_contains "$(logf tmux.log)" "kill-session -t =ccpulse/547-fix" "janitor: no client -> kill-session"
+assert_contains "$(logf tmux.log)" "kill-session -t =ccpulse/547-fix:" "janitor: no client -> kill-session"
 assert_eq "$(logf tmux-sessions)" "ccpulse/other" "janitor: ... only that session is gone"
-assert_eq "$(logf wt.log)" "-C $JCO remove --yes --force-delete 547-fix" "janitor: no client -> wt remove --yes --force-delete <branch>"
+assert_eq "$(logf wt.log)" "-C $JCO remove --yes --foreground --force-delete 547-fix" "janitor: no client -> wt remove --yes --foreground --force-delete <branch>"
 assert_eq "$(logf bd-closed)" "ccpulse-547" "janitor: no client -> bd close <the record's bead>"
 assert_true "janitor: ... and the record is deleted" [ ! -e "$JREC" ]
 assert_order "janitor: kill-session, wt remove, bd close, pull" \
   "tmux kill-session" "wt -C $JCO remove" "bd -C $JCO close" "git -C $JCO pull --ff-only"
-assert_eq "$(grep -- '-t ' "$SHIM/tmux.log" | grep -vc -- '-t =')" "0" "janitor: every tmux target is exact (-t =<session>)"
+assert_eq "$(grep -- '-t ' "$SHIM/tmux.log" | grep -Evc -- '-t =[^ ]+:$')" "0" "janitor: every tmux target is exact (-t =<session>:)"
 
 # Exact targets matter: branch 547's session must not resolve to ccpulse/5470-other.
 fresh_jan
@@ -2100,7 +2196,58 @@ merged_list 12 547 "$JTIP" false
 printf 'ccpulse/5470-other\n' >"$SHIM/tmux-sessions"; attach ccpulse/5470-other
 qff_janitor >/dev/null
 assert_eq "$(logf tmux-sessions)" "ccpulse/5470-other" "janitor: session ccpulse/547 is matched exactly — ccpulse/5470-other survives"
-assert_contains "$(logf wt.log)" "remove --yes --force-delete 547" "janitor: ... and a client on a look-alike session doesn't hold the cleanup back"
+assert_contains "$(logf wt.log)" "remove --yes --foreground --force-delete 547" "janitor: ... and a client on a look-alike session doesn't hold the cleanup back"
+
+# A "." in the session name (sesh project ciunelis.pl): "=<name>" alone would
+# read it as a window and every tmux call would fail. A failing tmux call must
+# never pass for "no client attached".
+fresh_jan_dot() {
+  fresh_jan
+  set_sesh ciunelis.pl "$JCO"
+  qff_record_write martinciu/ccpulse 547 project=ciunelis.pl
+  printf 'ciunelis.pl/547-fix\nciunelis.pl/547-fix-b\n' >"$SHIM/tmux-sessions"
+  reset_logs
+}
+fresh_jan_dot; attach ciunelis.pl/547-fix
+qff_janitor >/dev/null
+untouched "dotted project, client attached"
+assert_contains "$(logf tmux.log)" "list-clients -t =ciunelis.pl/547-fix:" "janitor: dotted project -> list-clients on =<session>:"
+assert_contains "$(logf tmux-sessions)" "ciunelis.pl/547-fix" "janitor: ... and the session lives on"
+fresh_jan_dot
+qff_janitor >/dev/null
+assert_contains "$(logf tmux.log)" "kill-session -t =ciunelis.pl/547-fix:" "janitor: dotted project, no client -> kill-session =<session>:"
+assert_eq "$(logf tmux-sessions)" "ciunelis.pl/547-fix-b" "janitor: ... only that session is gone (not the look-alike)"
+assert_contains "$(logf wt.log)" "remove --yes --foreground --force-delete 547-fix" "janitor: ... then wt remove"
+assert_true "janitor: ... and the record is deleted" [ ! -e "$JREC" ]
+fresh_jan_dot; touch "$SHIM/tmux-list-clients.fail"
+qff_janitor >/dev/null
+untouched "dotted project, list-clients fails"
+assert_contains "$(flog)" "list-clients failed" "janitor: ... logged"
+fresh_jan_dot; printf 'ciunelis.pl/547-fix-b\n' >"$SHIM/tmux-sessions"
+qff_janitor >/dev/null
+assert_not_contains "$(logf tmux.log)" "kill-session" "janitor: dotted project, no session -> nothing to kill"
+assert_eq "$(logf tmux-sessions)" "ciunelis.pl/547-fix-b" "janitor: ... the look-alike survives"
+assert_contains "$(logf wt.log)" "remove --yes --foreground --force-delete 547-fix" "janitor: ... and the cleanup proceeds"
+for c in "down|proceeds|no tmux server (stale socket)" "nosocket|proceeds|no tmux server (no socket)" \
+         "broken|untouched|tmux can't be reached (permission denied)"; do
+  IFS='|' read -r mode want desc <<<"$c"
+  fresh_jan; printf '%s\n' "$mode" >"$SHIM/tmux-server"
+  qff_janitor >/dev/null
+  if [ "$want" = proceeds ]; then
+    assert_contains "$(logf wt.log)" "remove --yes --foreground --force-delete 547-fix" "janitor: $desc -> no session can be live: cleanup proceeds"
+  else
+    untouched "$desc"
+    assert_contains "$(flog)" "tmux unavailable" "janitor: ... ($desc) logged"
+  fi
+done
+fresh_jan; touch "$SHIM/tmux-kill.fail"
+qff_janitor >/dev/null
+assert_eq "$(logf wt.log):$(logf bd-closed)" ":" "janitor: kill-session fails -> no wt remove, no bd close (the session may still run there)"
+assert_true "janitor: ... the record stays" [ -f "$JREC" ]
+assert_contains "$(flog)" "kill-session ccpulse/547-fix failed" "janitor: ... logged"
+fresh_jan; qff_record_write martinciu/ccpulse 547 project=a:b
+qff_janitor >/dev/null
+untouched "a ':' in the session name (no exact tmux target exists)"
 
 # The record's PR number is only trusted once its head matches the branch.
 fresh_jan
@@ -2118,7 +2265,7 @@ untouched "record pr -> a merged PR from a fork"
 fresh_jan; qff_record_write martinciu/ccpulse 547 pr=
 merged_list 13 547-fix "$JTIP" false
 qff_janitor >/dev/null
-assert_eq "$(logf wt.log)" "-C $JCO remove --yes --force-delete 547-fix" "janitor: no record pr -> a merged same-repo PR with the exact head counts"
+assert_eq "$(logf wt.log)" "-C $JCO remove --yes --foreground --force-delete 547-fix" "janitor: no record pr -> a merged same-repo PR with the exact head counts"
 assert_true "janitor: ... record deleted" [ ! -e "$JREC" ]
 fresh_jan; qff_record_write martinciu/ccpulse 547 pr=
 merged_list 14 547-fix-x "$JTIP" false 15 547-fix "$JTIP" true
@@ -2196,7 +2343,7 @@ git -C "$JCO" -c user.name=t -c user.email=t@t commit -q --allow-empty -m pushed
 merged_pr 12 547-fix "$(git -C "$JCO" rev-parse HEAD)"
 git -C "$JCO" reset -q --hard "$JTIP"; git -C "$JCO" switch -q main
 qff_janitor >/dev/null
-assert_eq "$(logf wt.log)" "-C $JCO remove --yes --force-delete 547-fix" "janitor: a local branch behind the merged head -> cleaned up"
+assert_eq "$(logf wt.log)" "-C $JCO remove --yes --foreground --force-delete 547-fix" "janitor: a local branch behind the merged head -> cleaned up"
 fresh_jan; merged_pr 12 547-fix ""
 qff_janitor >/dev/null
 untouched "the merged PR's head commit is unknown"
@@ -2215,7 +2362,7 @@ assert_contains "$(logf tmux-sessions)" "ccpulse/547-fix" "janitor: ... and the 
 assert_contains "$(flog)" "uncommitted changes" "janitor: ... logged"
 rm -f "$JWT/wip.txt"; reset_logs
 qff_janitor >/dev/null
-assert_eq "$(logf wt.log)" "-C $JCO remove --yes --force-delete 547-fix" "janitor: a clean worktree -> cleaned up"
+assert_eq "$(logf wt.log)" "-C $JCO remove --yes --foreground --force-delete 547-fix" "janitor: a clean worktree -> cleaned up"
 
 fresh_jan
 qff_record_write martinciu/fitcat 9 checkout="$JCO" project=ccpulse branch=9-x pr= outcome=ready
@@ -2304,7 +2451,7 @@ printf '%s\n' "{\"state\":\"MERGED\",\"headRefName\":\"547-fix\",\"headRefOid\":
 out=$(run_strict_ops cleanup)
 assert_contains "$out" "merge-plain=ok" "strict: merge survives failing cleanup steps in a plain call (rc 0)"
 assert_contains "$out" "janitor-plain=ok" "strict: janitor survives failing steps in a plain call"
-assert_contains "$(logf wt.log)" "remove --yes --force-delete 547-fix" "strict: ... having reached wt remove"
+assert_contains "$(logf wt.log)" "remove --yes --foreground --force-delete 547-fix" "strict: ... having reached wt remove"
 assert_contains "$out" "end" "strict: cleanup — the script survives"
 clear_fixtures
 
