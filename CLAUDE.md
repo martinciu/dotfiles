@@ -183,6 +183,17 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   names use `/`. Branch name verbatim — `s` does **not** apply `worktree-`
   (reserved for `EnterWorktree`). Completions in `completions/s.fish`
   (non-exclusive — fresh names still create).
+- **`quickfix-factory` is the Studio-only quick-fix daemon** (`bin/quickfix-factory`
+  CLI + sourced `bin/_quickfix-factory`; launchd `com.martinciu.quickfix-factory`,
+  every 10 min). A pass takes the oldest open owner-authored `quick-fix` issue,
+  runs `claude -p "/mc:factory <n>"` in its own worktree, then merges only
+  through the gate, else `factory:needs-you`/`factory:ready` + a tmux session
+  resuming the run + a notification. **gruppo/dotfiles never auto-merge**
+  (`QFF_NO_MERGE`) — they change the factory itself. Pause: `touch
+  ~/.config/quickfix-factory/pause`. Env `QFF_*` overrides the defaults (cap
+  5/day, timeout 5400 s, owner, trusted commenters, state/log dirs). After a
+  merge to `main`, the owner runs `quickfix-factory install` (refuses off the
+  Studio). **Out of sandbox scope.** Smoke: `scripts/test-quickfix-factory.sh`.
 - **`vim`/`vimdiff` alias to nvim; `vi` is `command vim`** (legacy minimal vim,
   `.vimrc` + `solarized8`). All guarded on `command -v nvim`. Don't add
   vim-plug / LSP to minimal vim.
@@ -530,6 +541,7 @@ derivatives, re-run after swapping a source.
 - Sandbox smoke: `scripts/test-sandbox.sh`
 - nvimpager smoke: `scripts/test-nvimpager.sh`
 - slm smoke: `scripts/test-slm.sh`
+- quickfix-factory: `scripts/test-quickfix-factory.sh`
 
 ## First-time setup on a new machine
 

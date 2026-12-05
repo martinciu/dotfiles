@@ -1,5 +1,6 @@
 #!/opt/homebrew/bin/bash
-# Smoke tests for bin/_quickfix-factory (the quickfix-factory library).
+# Smoke tests for bin/_quickfix-factory (the quickfix-factory library), the
+# bin/quickfix-factory CLI (run as a child process) and its launchd plist.
 # Invoked from scripts/test-helpers.sh; can also be run standalone.
 #
 # Harness: the library is SOURCED into this shell so the functions are
@@ -95,7 +96,13 @@ fi
 #        issue view     → $SHIM/issue-view.json        (issue-view.fail)
 #          --json state[,labels] → $SHIM/issue-state-<n>.json, else
 #                          {"state":"OPEN","labels":[]} (issue-state.fail)
-#        issue edit     --add-label (add-label.fail) / --remove-label (remove-label.fail)
+#          --json title,body,url (issue_prepare) → $SHIM/issue-meta.json, else
+#                          a plain title/body/url      (issue-view.fail)
+#        issue edit     --add-label (add-label.fail, or add-label.<label>.fail
+#                          for that label only) / --remove-label (remove-label.fail)
+#        label list     → $SHIM/labels.json, else []   (label-list.fail)
+#        label create   → rc 0                          (label-create.fail)
+#        every call also appends "<cwd>\t<args>" to gh-cwd.log
 #        issue comment  (comment.fail)   issue close (issue-close.fail)
 #        api …/<n>/comments → $SHIM/comments-<n>.json, else comments.json,
 #                          else []                     (comments.fail)
@@ -130,6 +137,7 @@ fi
 #      -C <dir> show <id> --json → status closed when <id> is in bd-closed (bd-show.fail)
 #      -C <dir> close <id>       → appends <id> to bd-closed (bd-close.fail)
 #      -C <dir> config get issue_prefix → $SHIM/bd-prefix, else "ccpulse"
+#      -C <dir> update … / label add … → rc 0 (issue_prepare's bead shaping)
 #   tmux, osascript, wt, git (pass-through), $SHIM/bin/s — see write_ops_shims
 REAL_GIT_BIN=$(PATH="$ORIG_PATH" command -v git)
 
@@ -139,6 +147,7 @@ write_gh_shim() {
 d=$(cd "$(dirname "$0")" && pwd)
 echo "$*" >>"$d/gh.log"
 echo "gh $*" >>"$d/calls.log"
+printf '%s\t%s\n' "$(pwd -P)" "$*" >>"$d/gh-cwd.log"
 die() { echo "gh: $1" >&2; exit 1; }
 A=" $* "
 # Anything not listed below is a bug in the caller: exit 99, never a silent success.
@@ -155,11 +164,21 @@ case "$1 $2" in
                        [ -e "$d/issue-state.fail" ] && die "HTTP 502"
                        if [ -f "$d/issue-state-$3.json" ]; then cat "$d/issue-state-$3.json"
                        else echo '{"state":"OPEN","labels":[]}'; fi ;;
+                     *" --json title,body,url "*)
+                       [ -e "$d/issue-view.fail" ] && die "Could not resolve to an Issue"
+                       if [ -f "$d/issue-meta.json" ]; then cat "$d/issue-meta.json"
+                       else printf '{"title":"Fix the thing","body":"sketch","url":"https://github.com/x/y/issues/%s"}\n' "$3"; fi ;;
                      *) [ -e "$d/issue-view.fail" ] && die "Could not resolve to an Issue"
                        cat "$d/issue-view.json" ;;
                    esac ;;
+  "label list")    [ -e "$d/label-list.fail" ] && die "HTTP 502"
+                   if [ -f "$d/labels.json" ]; then cat "$d/labels.json"; else echo '[]'; fi ;;
+  "label create")  [ -e "$d/label-create.fail" ] && die "HTTP 422: already exists"
+                   echo "✓ Label \"$3\" created" ;;
   "issue edit")    case $A in
-                     *" --add-label "*)    [ -e "$d/add-label.fail" ] && die "HTTP 502" ;;
+                     *" --add-label "*)    [ -e "$d/add-label.fail" ] && die "HTTP 502"
+                                           lab=$A; lab=${lab#* --add-label }; lab=${lab%% *}
+                                           [ -e "$d/add-label.$lab.fail" ] && die "HTTP 502" ;;
                      *" --remove-label "*) [ -e "$d/remove-label.fail" ] && die "HTTP 502" ;;
                      *) echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
                    esac
@@ -306,6 +325,8 @@ if [ "$1" = -C ]; then
         if [ -f "$d/bd-prefix" ]; then cat "$d/bd-prefix"; else echo ccpulse; fi
         exit 0
       fi ;;
+    update | label)   # issue_prepare shaping an adopted bead
+      exit 0 ;;
   esac
 fi
 echo "bd shim: unsupported args: $*" >&2; exit 99
@@ -330,7 +351,10 @@ SHIM
 #   osascript: each call appends its argv (one item per line) to
 #         osascript.argv, the -e program lines to osascript.e and every other
 #         item to osascript.args (osascript.fail → rc 1).
-#   wt:   rc 0 and a line on stdout (wt.fail → rc 1).
+#   wt:   rc 0 and a line on stdout (wt.fail → rc 1); `-C <dir> switch …`
+#         prints {"path": <the path in $SHIM/wt-switch.path>} (wt-switch.fail
+#         → rc 1, two stderr lines). Every call appends "<cwd>\t<args>" to
+#         wt-cwd.log.
 #   s:    records its argv and S_NO_ATTACH / S_CLAUDE_CMD in $SHIM/s.log,
 #         prints "<project>/<name>" (s.fail → rc 1).
 write_ops_shims() {
@@ -403,7 +427,13 @@ SHIM
 d=$(cd "$(dirname "$0")" && pwd)
 echo "$*" >>"$d/wt.log"
 echo "wt $*" >>"$d/calls.log"
+printf '%s\t%s\n' "$(pwd -P)" "$*" >>"$d/wt-cwd.log"
 [ -e "$d/wt.fail" ] && { echo "wt: boom" >&2; exit 1; }
+if [ "$3" = switch ]; then
+  [ -e "$d/wt-switch.fail" ] && { printf 'wt: branch is checked out elsewhere\nhint: run wt list\n' >&2; exit 1; }
+  printf '{"action":"created","path":"%s"}\n' "$(cat "$d/wt-switch.path")"
+  exit 0
+fi
 echo "✓ Removed worktree"
 exit 0
 SHIM
@@ -2544,6 +2574,574 @@ assert_contains "$out" "merge-plain=ok" "strict: merge survives failing cleanup 
 assert_contains "$out" "janitor-plain=ok" "strict: janitor survives failing steps in a plain call"
 assert_contains "$(logf wt.log)" "remove --yes --foreground --force-delete 547-fix" "strict: ... having reached wt remove"
 assert_contains "$out" "end" "strict: cleanup — the script survives"
+clear_fixtures
+
+# ─── section: the CLI (bin/quickfix-factory) ──
+# The real CLI runs as a child process against the same shims, plus claude /
+# scutil / launchctl shims written below. The child gets QFF_BIN_DIR (the `s`
+# shim) and QFF_MERGEABLE_WAIT explicitly — the harness doesn't export them —
+# and XDG_CONFIG_HOME under the temp HOME, so issue_prepare's slug step finds
+# no slm and the branch is the bare issue number.
+echo
+echo "quickfix-factory (CLI)"
+
+CLI="$REPO/bin/quickfix-factory"
+new_world
+QFF_MERGEABLE_WAIT=0
+
+#   claude: records its argv (one [item] each) in claude.log and `pwd -P` in
+#           claude-cwd.log; prints claude.out, exits with claude.rc (else 0);
+#           with claude.sleep it execs `sleep <n>` instead (the alarm test).
+#   scutil: `--get LocalHostName` → $SHIM/hostname.
+#   launchctl: logs to launchctl.log; `print` succeeds while launchctl.loaded
+#           exists; bootout removes it, bootstrap creates it.
+write_cli_shims() {
+  cat >"$SHIM/claude" <<'SHIM'
+#!/opt/homebrew/bin/bash
+d=$(cd "$(dirname "$0")" && pwd)
+{ printf 'argv:'; printf ' [%s]' "$@"; printf '\n'; } >>"$d/claude.log"
+pwd -P >>"$d/claude-cwd.log"
+echo "claude $*" >>"$d/calls.log"
+[ -f "$d/claude.sleep" ] && exec sleep "$(cat "$d/claude.sleep")"
+[ -f "$d/claude.out" ] && cat "$d/claude.out"
+[ -f "$d/claude.rc" ] && exit "$(cat "$d/claude.rc")"
+exit 0
+SHIM
+  cat >"$SHIM/scutil" <<'SHIM'
+#!/opt/homebrew/bin/bash
+d=$(cd "$(dirname "$0")" && pwd)
+[ "$*" = "--get LocalHostName" ] || { echo "scutil shim: unsupported args: $*" >&2; exit 99; }
+cat "$d/hostname"
+SHIM
+  cat >"$SHIM/launchctl" <<'SHIM'
+#!/opt/homebrew/bin/bash
+d=$(cd "$(dirname "$0")" && pwd)
+echo "$*" >>"$d/launchctl.log"
+echo "launchctl $*" >>"$d/calls.log"
+case $1 in
+  print)     [ -e "$d/launchctl.loaded" ] && { echo "service = …"; exit 0; }
+             echo "Could not find service" >&2; exit 113 ;;
+  bootout)   rm -f "$d/launchctl.loaded" ;;
+  bootstrap) [ -e "$d/launchctl-bootstrap.fail" ] && { echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; }
+             touch "$d/launchctl.loaded" ;;
+  *)         echo "launchctl shim: unsupported args: $*" >&2; exit 99 ;;
+esac
+SHIM
+  chmod +x "$SHIM/claude" "$SHIM/scutil" "$SHIM/launchctl"
+}
+write_cli_shims
+
+CR="$T/cli"
+CCO=$(mk_repo "$CR" martinciu/ccpulse)          # the primary checkouts
+GCO=$(mk_repo "$CR" martinciu/gruppo)
+set_sesh ccpulse "$CCO" gruppo "$GCO"
+# The run's worktree: a separate repo whose HEAD is known up front (the wt
+# shim hands its path out), so the checkout never gains branch 547.
+CWT=$(mk_repo "$T/cliwt" martinciu/ccpulse)
+git -C "$CWT" switch -q -c 547
+git -C "$CWT" -c user.name=t -c user.email=t@t commit -q --allow-empty -m fix
+CSHA=$(git -C "$CWT" rev-parse HEAD)
+CWT_P=$(cd "$CWT" && pwd -P)
+CLI_CWD="$T/cli-cwd"
+mkdir -p "$CLI_CWD"
+CLI_CWD_P=$(cd "$CLI_CWD" && pwd -P)
+TODAY=$(date +%F)
+YESTERDAY=$(date -r $(($(date +%s) - 86400)) +%F)
+RUNJSON="$QFF_LOG_DIR/runs/$TODAY-martinciu__ccpulse-547.json"
+CLI_ENV=()
+
+# claude_says <result text> [jq-filter] → what the headless run prints.
+claude_says() {
+  jq -nc --arg r "$1" '{type:"result", subtype:"success", is_error:false, result:$r,
+    session_id:"x"} | '"${2:-.}" >"$SHIM/claude.out"
+}
+# cli_pr [jq-filter] → PR #12 as `gh pr view` shows it: this run's PR (head
+# 547, same repo, by the owner, created now, open, mergeable, head = the
+# worktree's HEAD). The filter says what differs.
+cli_pr() {
+  jq -nc --arg sha "$CSHA" --arg c "$(iso "$(date +%s)")" \
+    '{state:"OPEN", isDraft:false, headRefOid:$sha, headRefName:"547", baseRefName:"main",
+      isCrossRepository:false, author:{login:"martinciu", is_bot:false}, createdAt:$c,
+      mergeable:"MERGEABLE"} | '"${1:-.}" >"$SHIM/pr-view-12.json"
+}
+# cli_reset → a fresh pass world: ccpulse#547 is the one eligible issue, its
+# run says merge-ready PR #12, and the gate would pass.
+cli_reset() {
+  clear_fixtures; reset_logs
+  rm -f "${SHIM:?}"/claude.* "${SHIM:?}/labels.json" "${SHIM:?}/issue-meta.json" \
+    "${SHIM:?}/hostname" "${SHIM:?}/launchctl.loaded" "${SHIM:?}/search.json" "${SHIM:?}/issue-view.json"
+  rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
+  set_search "$(issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T00:00:00Z quick-fix)"
+  printf '%s\n' "$CWT" >"$SHIM/wt-switch.path"
+  claude_says $'did the work\nFACTORY: merge-ready PR #12'
+  cli_pr
+  set_checks 0 "$GREEN"
+  printf '%s' "$CSHA" >"$SHIM/pr-head"
+  CLI_ENV=()
+}
+# run_cli [args…] → out (stdout), rc, and the child's stderr in $SHIM/cli.err.
+run_cli() {
+  out=$(cd "$CLI_CWD" && env PATH="$SHIM:$ORIG_PATH" QFF_BIN_DIR="$SHIM/bin" QFF_MERGEABLE_WAIT=0 \
+    XDG_CONFIG_HOME="$HOME/.config" ${CLI_ENV[@]+"${CLI_ENV[@]}"} "$CLI" "$@" 2>"$SHIM/cli.err")
+  rc=$?
+}
+rec() { qff_record_get martinciu/ccpulse 547 "$1"; }   # the run record's field
+comments() { grep '^issue comment' "$SHIM/gh.log" 2>/dev/null; }
+summary() { grep 'pass: martinciu/' "$QFF_LOG_DIR/factory.log" 2>/dev/null | tail -n1 | cut -d' ' -f3-; }
+
+# ── files ──
+assert_true "cli: bin/quickfix-factory exists and is executable" test -x "$CLI"
+assert_true "cli: bin/_quickfix-factory stays non-executable (sourced)" test ! -x "$LIB"
+PLT="$REPO/launchd/com.martinciu.quickfix-factory.plist"
+assert_eq "$(plutil -lint "$PLT" 2>&1 | sed 's/.*: //')" "OK" "plist: the tracked template passes plutil -lint"
+px() { plutil -extract "$1" raw -o - "$2" 2>/dev/null; }
+assert_eq "$(px Label "$PLT")" "com.martinciu.quickfix-factory" "plist: Label"
+assert_eq "$(px StartInterval "$PLT")" "600" "plist: StartInterval 600"
+assert_eq "$(px AbandonProcessGroup "$PLT")" "true" "plist: AbandonProcessGroup true (the tmux server outlives the job)"
+assert_eq "$(px RunAtLoad "$PLT")" "false" "plist: RunAtLoad false"
+assert_eq "$(px ProgramArguments.0 "$PLT") $(px ProgramArguments.1 "$PLT")" "/bin/sh -c" "plist: runs through /bin/sh -c"
+assert_eq "$(px ProgramArguments.2 "$PLT")" \
+  'PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/bin:/bin" exec "$HOME/.local/bin/quickfix-factory"' \
+  "plist: explicit PATH incl. the mise shims, execs the linked CLI"
+assert_eq "$(px StandardOutPath "$PLT")|$(px StandardErrorPath "$PLT")" \
+  "__HOME__/Library/Logs/quickfix-factory/launchd.out.log|__HOME__/Library/Logs/quickfix-factory/launchd.err.log" \
+  "plist: stdout / stderr into the log dir (__HOME__ rendered by install)"
+
+# ── usage ──
+cli_reset
+run_cli --bogus
+assert_eq "$rc" "2" "cli: unknown argument -> exit 2"
+run_cli --issue
+assert_eq "$rc" "2" "cli: --issue without a value -> exit 2"
+run_cli --issue ccpulse547
+assert_eq "$rc" "2" "cli: --issue not <owner/repo>#<n> -> exit 2"
+run_cli --issue ''
+assert_eq "$rc" "2" "cli: --issue '' -> exit 2 (never a whole-queue pass)"
+assert_eq "$(logf gh.log)" "" "cli: usage errors call no gh"
+assert_true "cli: usage errors take no lock" test ! -e "$QFF_STATE_DIR/lock"
+
+# ── brakes ──
+cli_reset
+mkdir -p "$QFF_STATE_DIR"; touch "$QFF_STATE_DIR/pause"
+run_cli
+assert_eq "$rc" "0" "pass: pause file -> exit 0"
+assert_eq "$(logf gh.log)" "" "pass: pause file -> no gh calls"
+assert_contains "$(flog)" "pass: paused" "pass: pause file -> logged"
+
+cli_reset
+mkdir -p "$QFF_LOG_DIR"
+for i in 1 2 3 4 5; do echo "$TODAY 0$i:00:00 start martinciu/ccpulse#$i"; done >"$QFF_LOG_DIR/runs.log"
+run_cli
+assert_eq "$rc" "0" "pass: cap reached -> exit 0"
+assert_eq "$(logf gh.log)" "" "pass: cap reached -> no gh calls"
+assert_contains "$(flog)" "pass: daily cap reached" "pass: cap reached -> logged"
+
+cli_reset
+set_search
+mkdir -p "$QFF_LOG_DIR"
+{ for i in 1 2 3 4 5 6; do echo "$YESTERDAY 0$i:00:00 start martinciu/ccpulse#$i"; done
+  for i in 1 2 3 4; do echo "$TODAY 0$i:00:00 start martinciu/ccpulse#$i"; done
+  echo "$TODAY 05:00:00 note martinciu/ccpulse#9"; } >"$QFF_LOG_DIR/runs.log"
+run_cli
+assert_eq "$rc" "0" "pass: cap counts only today's start lines -> 4 today (+ yesterday's 6) -> not capped"
+assert_contains "$(logf gh.log)" "search issues --owner martinciu --label quick-fix" \
+  "pass: ... and the pass goes on to the queue"
+
+cli_reset
+CLI_ENV=(QFF_DAILY_CAP=abc)
+run_cli
+assert_eq "$rc" "1" "pass: a non-numeric QFF_DAILY_CAP -> exit 1 (factory failure)"
+assert_eq "$(logf gh.log)" "" "pass: ... before any gh call"
+CLI_ENV=(QFF_TIMEOUT=0)
+run_cli
+assert_eq "$rc" "1" "pass: QFF_TIMEOUT 0 (no alarm at all) -> exit 1"
+assert_eq "$(logf gh.log)" "" "pass: ... before any gh call"
+
+cli_reset
+mkdir -p "$QFF_STATE_DIR/lock"
+sleep 30 &
+LPID=$!
+echo "$LPID" >"$QFF_STATE_DIR/lock/pid"
+run_cli
+assert_eq "$rc" "0" "pass: lock held by a live pid -> exit 0"
+assert_eq "$(logf gh.log)" "" "pass: lock held by a live pid -> no gh calls"
+assert_eq "$(cat "$QFF_STATE_DIR/lock/pid" 2>/dev/null)" "$LPID" "pass: lock held -> the other pass's lock is left in place"
+# A live pid written before the last boot belongs to some other process now.
+touch -t 200001010000 "$QFF_STATE_DIR/lock/pid"
+set_search
+run_cli
+assert_eq "$rc" "0" "pass: a lock from before the last boot is stale (live but recycled pid) -> exit 0"
+assert_contains "$(logf gh.log)" "search issues --owner martinciu --label quick-fix" \
+  "pass: ... the pass took the lock and went on"
+kill "$LPID" 2>/dev/null; wait "$LPID" 2>/dev/null
+
+cli_reset
+set_search
+sleep 0 &
+DPID=$!
+wait "$DPID"
+mkdir -p "$QFF_STATE_DIR/lock"; echo "$DPID" >"$QFF_STATE_DIR/lock/pid"
+run_cli
+assert_eq "$rc" "0" "pass: stale lock -> exit 0"
+assert_contains "$(logf gh.log)" "search issues --owner martinciu --label quick-fix" \
+  "pass: stale lock -> removed, pass continues (gh search called)"
+assert_contains "$(flog)" "stale lock" "pass: stale lock -> logged"
+assert_true "pass: the pass releases its lock on exit" test ! -e "$QFF_STATE_DIR/lock"
+
+cli_reset
+mkdir -p "$QFF_STATE_DIR/lock"
+set_search
+run_cli
+assert_eq "$rc" "0" "pass: a lock dir without a pid file is stale -> exit 0"
+assert_contains "$(logf gh.log)" "search issues --owner martinciu --label quick-fix" "pass: ... and the pass goes on"
+
+# ── queue ──
+cli_reset
+set_search
+run_cli
+assert_eq "$rc" "0" "pass: nothing eligible -> exit 0"
+assert_not_contains "$(logf gh.log)" "--add-label" "pass: nothing eligible -> no claim"
+assert_contains "$(flog)" "pass: nothing eligible" "pass: nothing eligible -> logged"
+assert_true "pass: nothing eligible -> no runs.log start line" test ! -s "$QFF_LOG_DIR/runs.log"
+
+# The janitor runs every pass, between orphan recovery and the queue: a
+# handed-off record makes it ask for that branch's merged PR.
+cli_reset
+set_search
+qff_record_write martinciu/ccpulse 500 checkout="$CCO" project=ccpulse branch=500-fix outcome=ready
+run_cli
+assert_order "pass: orphan recovery, then the janitor, then the queue" \
+  "gh search issues --owner martinciu --label factory:working" \
+  "gh pr list -R martinciu/ccpulse --head 500-fix --state merged" \
+  "gh search issues --owner martinciu --label quick-fix"
+
+cli_reset
+touch "$SHIM/search.fail"
+run_cli
+assert_eq "$rc" "1" "pass: the queue search failing -> exit 1 (factory failure)"
+assert_not_contains "$(logf gh.log)" "--add-label" "pass: search failing -> no claim"
+
+cli_reset
+touch "$SHIM/working.fail"
+qff_record_write martinciu/ccpulse 500 checkout="$CCO" project=ccpulse branch=500-fix outcome=ready
+run_cli
+assert_eq "$rc" "0" "pass: the orphan search failing -> exit 0"
+assert_contains "$(logf gh.log)" "pr list -R martinciu/ccpulse --head 500-fix --state merged" \
+  "pass: orphan search failing -> the janitor still runs"
+assert_not_contains "$(logf gh.log)" "--label quick-fix" "pass: orphan search failing -> no new issue this pass"
+assert_not_contains "$(logf gh.log)" "--add-label" "pass: orphan search failing -> no claim"
+
+# ── merge-ready, may merge ──
+cli_reset
+run_cli
+assert_eq "$rc" "0" "pass: merge-ready in ccpulse -> exit 0"
+assert_order "pass: merge-ready in ccpulse -> claim, then pr merge, then factory:working removed" \
+  "gh issue edit 547 -R martinciu/ccpulse --add-label factory:working" \
+  "gh pr merge 12" \
+  "gh issue edit 547 -R martinciu/ccpulse --remove-label factory:working"
+assert_order "pass: ... with the claude run between the claim and the merge" \
+  "gh issue edit 547 -R martinciu/ccpulse --add-label factory:working" "claude -p" "gh pr merge 12"
+assert_contains "$(logf gh.log)" "pr merge 12 -R martinciu/ccpulse --squash --match-head-commit $CSHA" \
+  "pass: the merge pins the head the gate verified (--match-head-commit <oid>)"
+cl=$(logf claude.log)
+CSID=$(printf '%s' "$cl" | sed -nE 's/.*\[--session-id\] \[([^]]*)\].*/\1/p')
+assert_true "pass: the session id is a lowercase UUID" \
+  bash -c '[[ $1 =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]' _ "$CSID"
+assert_eq "$cl" "argv: [-p] [/mc:factory 547] [--session-id] [$CSID] [--permission-mode] [auto] [--output-format] [json]" \
+  "pass: claude got -p '/mc:factory 547' --session-id <uuid> --permission-mode auto --output-format json"
+assert_eq "$(logf claude-cwd.log)" "$CWT_P" "pass: claude runs in the worktree"
+assert_eq "$(grep -sF 'pr merge' "$SHIM/gh-cwd.log" | cut -f1)" "$CLI_CWD_P" \
+  "pass: the pass itself never leaves its cwd (pr merge from the launch dir)"
+assert_eq "$(grep -sF ' remove ' "$SHIM/wt-cwd.log" | cut -f1)" "$CLI_CWD_P" \
+  "pass: ... nor does wt remove run from inside the worktree"
+assert_eq "$(grep -sF -- '--remove-label factory:working' "$SHIM/gh-cwd.log" | cut -f1)" "$CLI_CWD_P" \
+  "pass: ... nor the label removal"
+assert_eq "$(grep -c " start " "$QFF_LOG_DIR/runs.log" 2>/dev/null)" "1" "pass: runs.log gained one start line"
+assert_true "pass: ... '<date> <time> start <owner/repo>#<n>' dated today" \
+  grep -sEq "^$TODAY [0-9]{2}:[0-9]{2}:[0-9]{2} start martinciu/ccpulse#547\$" "$QFF_LOG_DIR/runs.log"
+assert_contains "$(logf wt.log)" "-C $CCO switch --create --no-cd --format=json 547" \
+  "pass: the worktree via wt switch --create --no-cd --format=json <branch>"
+assert_contains "$(logf gh.log)" "label list -R martinciu/ccpulse --json name --limit 200" "pass: labels listed in the claimed repo"
+assert_eq "$(grep -sc '^label create' "$SHIM/gh.log")" "3" "pass: the three missing labels created"
+assert_not_contains "$(logf gh.log)" "label edit" "pass: never edits a label"
+assert_true "pass: the run's JSON saved under runs/<date>-<owner>__<repo>-<n>.json" cmp -s "$RUNJSON" "$SHIM/claude.out"
+assert_true "pass: ... and its stderr beside it (.err)" test -f "${RUNJSON%.json}.err"
+rec outcome >/dev/null 2>&1; assert_eq "$?" "1" "pass: merged -> the run record is deleted"
+assert_contains "$(logf bd-closed)" "ccpulse-547" "pass: merged -> the bead is closed (qff_merge ran its cleanup)"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=merged rc=0 reason=merged PR #12" \
+  "pass: one summary line in factory.log"
+assert_true "pass: the lock is released" test ! -e "$QFF_STATE_DIR/lock"
+assert_eq "$(logf s.log)" "" "pass: merged -> no tmux session"
+assert_eq "$(cat "$SHIM/cli.err")" "" "pass: merged -> nothing on stderr"
+
+# Labels: only the missing ones are created.
+cli_reset
+echo '[{"name":"factory:working"},{"name":"bug"},{"name":"factory:ready"}]' >"$SHIM/labels.json"
+run_cli
+assert_eq "$(grep -s '^label create' "$SHIM/gh.log" | cut -d' ' -f3)" "factory:needs-you" \
+  "pass: labels -> only the missing one is created"
+cli_reset
+touch "$SHIM/label-list.fail"
+run_cli
+assert_eq "$rc" "1" "pass: labels unreadable -> exit 1"
+assert_not_contains "$(logf gh.log)" "--add-label" "pass: labels unreadable -> nothing claimed"
+cli_reset
+touch "$SHIM/label-create.fail"
+run_cli
+assert_eq "$rc" "1" "pass: a label can't be created -> exit 1"
+assert_not_contains "$(logf gh.log)" "--add-label" "pass: label create failing -> nothing claimed"
+
+# The claim failing ends the pass with nothing else done.
+cli_reset
+touch "$SHIM/add-label.factory:working.fail"
+run_cli
+assert_eq "$rc" "1" "pass: the claim failing -> exit 1"
+assert_true "pass: claim failing -> no runs.log start line" test ! -s "$QFF_LOG_DIR/runs.log"
+rec outcome >/dev/null 2>&1; assert_eq "$?" "1" "pass: claim failing -> no run record"
+assert_eq "$(logf claude.log)" "" "pass: claim failing -> no run"
+assert_not_contains "$(logf gh.log)" "--remove-label" "pass: claim failing -> no label removal"
+
+# ── merge-ready, not merged ──
+cli_reset
+run_cli --no-merge
+assert_eq "$rc" "0" "pass: --no-merge -> exit 0"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --add-label factory:ready" "pass: --no-merge -> factory:ready"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: --no-merge -> no pr merge"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --remove-label factory:working" "pass: --no-merge -> factory:working removed"
+CSID=$(sed -nE 's/.*\[--session-id\] \[([^]]*)\].*/\1/p' "$SHIM/claude.log" 2>/dev/null)
+assert_eq "$(rec outcome)|$(rec pr)|$(rec branch)|$(rec worktree)|$(rec session_id)|$(rec bead)|$(rec project)|$(rec checkout)" \
+  "ready|12|547|$CWT|$CSID|ccpulse-547|ccpulse|$CCO" "pass: --no-merge -> the record holds outcome ready and everything known"
+assert_true "pass: ... and its start epoch" bash -c '[[ $1 =~ ^[1-9][0-9]+$ ]]' _ "$(rec started)"
+assert_contains "$(logf s.log)" "S_CLAUDE_CMD=claude --resume $CSID" "pass: ready -> tmux resumes the run's session"
+assert_eq "$(comments)" "" "pass: ready -> no issue comment"
+assert_contains "$(logf osascript.args)" "martinciu/ccpulse#547: ready to merge $EM tmux ccpulse/547" "pass: ready -> notified 'ready to merge'"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=ready rc=0 reason=ready to merge" "pass: --no-merge -> summary line"
+
+cli_reset
+set_search "$(issue_obj martinciu/gruppo 547 martinciu 2026-11-01T00:00:00Z quick-fix)"
+run_cli
+assert_eq "$rc" "0" "pass: merge-ready in gruppo -> exit 0"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/gruppo --add-label factory:ready" "pass: merge-ready in gruppo -> factory:ready"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: merge-ready in gruppo -> no pr merge"
+assert_not_contains "$(logf gh.log)" "pr checks" "pass: merge-ready in gruppo -> no gate either"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/gruppo --remove-label factory:working" "pass: gruppo -> factory:working removed"
+
+# The run's PR number is untrusted: a PR whose head isn't this run's branch
+# drives nothing.
+cli_reset
+cli_pr '.headRefName = "999-other"'
+run_cli
+assert_eq "$rc" "0" "pass: merge-ready naming someone else's PR -> exit 0"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: ... no pr merge"
+assert_not_contains "$(logf gh.log)" "pr checks" "pass: ... never reaches the gate"
+assert_contains "$(logf gh.log)" "--add-label factory:needs-you" "pass: ... needs-you"
+assert_contains "$(flog)" "pr #12 ignored: head 999-other" "pass: ... logged 'pr #<N> ignored: head <x>'"
+assert_eq "$(rec pr)" "" "pass: ... the record keeps no pr"
+assert_not_contains "$(comments)" "/pull/12" "pass: ... the comment links no PR"
+cli_reset
+cli_pr '.isCrossRepository = true'
+run_cli
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: merge-ready naming a fork PR -> no pr merge"
+assert_eq "$(rec pr)" "" "pass: fork PR -> the record keeps no pr"
+cli_reset
+cli_pr '.headRefName = "999-other"'
+run_cli --no-merge
+assert_contains "$(logf gh.log)" "--add-label factory:needs-you" "pass: --no-merge with someone else's PR -> needs-you, not ready"
+assert_not_contains "$(logf gh.log)" "--add-label factory:ready" "pass: ... never factory:ready"
+
+# Gate and merge failures become needs-you.
+cli_reset
+set_checks 0 '[{"bucket":"fail"}]'
+run_cli
+assert_eq "$rc" "0" "pass: gate fails -> exit 0"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: gate fails -> no pr merge"
+assert_contains "$(comments)" "quickfix-factory: gate: checks fail" "pass: gate fails -> needs-you naming the failed condition"
+assert_eq "$(rec outcome)" "needs-you" "pass: gate fails -> record outcome needs-you"
+cli_reset
+touch "$SHIM/pr-merge.fail"
+run_cli
+assert_eq "$rc" "0" "pass: the merge fails -> exit 0"
+assert_contains "$(comments)" "merge failed: X Pull request martinciu/ccpulse#12 is not mergeable" \
+  "pass: the merge fails -> needs-you with 'merge failed: <first stderr line>'"
+assert_eq "$(logf bd-closed)" "" "pass: the merge fails -> no cleanup (bead open)"
+assert_eq "$(rec outcome)" "needs-you" "pass: the merge fails -> record kept, outcome needs-you"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "pass: the merge fails -> factory:working removed"
+
+# ── the run stops ──
+cli_reset
+claude_says "FACTORY: stopped $EM Step 1: no usable sketch"
+run_cli
+assert_eq "$rc" "0" "pass: stopped -> exit 0"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --add-label factory:needs-you" "pass: stopped -> factory:needs-you"
+assert_contains "$(comments)" "quickfix-factory: stopped $EM Step 1: no usable sketch" "pass: stopped -> one comment with the reason"
+CSID=$(sed -nE 's/.*\[--session-id\] \[([^]]*)\].*/\1/p' "$SHIM/claude.log" 2>/dev/null)
+assert_contains "$(logf s.log)" "argv: [ccpulse] [547]" "pass: stopped -> tmux session <project>/<branch>"
+assert_contains "$(logf s.log)" "S_CLAUDE_CMD=claude --resume $CSID" "pass: stopped -> ... resuming the run's session"
+assert_contains "$(logf osascript.args)" "martinciu/ccpulse#547: stopped $EM Step 1: no usable sketch $EM tmux ccpulse/547" \
+  "pass: stopped -> notified"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "pass: stopped -> factory:working removed"
+assert_eq "$(rec outcome)" "needs-you" "pass: stopped -> record outcome needs-you"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=0 reason=stopped $EM Step 1: no usable sketch" \
+  "pass: stopped -> summary line"
+cli_reset
+claude_says "FACTORY: stopped $EM Step 1: no usable sketch"
+CLI_ENV=(LC_ALL=C LANG=)
+run_cli
+assert_contains "$(comments)" "quickfix-factory: stopped $EM Step 1: no usable sketch" \
+  "pass: stopped -> same reason in the C locale (launchd has no LANG)"
+
+cli_reset
+claude_says "FACTORY: needs-you PR #12 $EM smoke test not run"
+run_cli
+assert_contains "$(comments)" "quickfix-factory: needs-you $EM smoke test not run $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "pass: needs-you with this run's PR -> the comment links it"
+assert_eq "$(rec pr)" "12" "pass: needs-you with this run's PR -> recorded"
+
+cli_reset
+printf 30 >"$SHIM/claude.sleep"
+CLI_ENV=(QFF_TIMEOUT=1)
+t0=$(date +%s)
+run_cli
+t1=$(date +%s)
+assert_eq "$rc" "142" "pass: claude killed by alarm -> exit 142"
+assert_true "pass: ... after about QFF_TIMEOUT, not the 30 s sleep" test $((t1 - t0)) -lt 30
+assert_contains "$(comments)" "quickfix-factory: run timed out" "pass: alarm -> needs-you 'run timed out'"
+assert_contains "$(logf s.log)" "S_CLAUDE_CMD=claude --resume" "pass: alarm -> tmux resume"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "pass: alarm -> factory:working removed"
+assert_eq "$(summary | sed 's/ reason=.*//')" "pass: martinciu/ccpulse#547 outcome=needs-you rc=142" "pass: alarm -> summary rc=142"
+
+cli_reset
+printf 'this is not json\n' >"$SHIM/claude.out"
+run_cli
+assert_eq "$rc" "0" "pass: invalid JSON -> exit 0"
+assert_contains "$(comments)" "quickfix-factory: run failed: invalid JSON" "pass: invalid JSON -> needs-you"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: invalid JSON -> no merge"
+cli_reset
+printf '%s\n%s\n' "$(cat "$SHIM/claude.out")" "$(cat "$SHIM/claude.out")" >"$SHIM/claude.out.2"
+mv "$SHIM/claude.out.2" "$SHIM/claude.out"
+run_cli
+assert_contains "$(comments)" "run failed: invalid JSON" "pass: two JSON documents -> invalid JSON, no merge"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: two JSON documents -> no merge"
+cli_reset
+claude_says 'FACTORY: merge-ready PR #12' '.is_error = true'
+run_cli
+assert_contains "$(comments)" "run failed: error result" "pass: is_error true -> needs-you, even with a merge-ready line"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: is_error -> no merge"
+cli_reset
+printf 3 >"$SHIM/claude.rc"
+run_cli
+assert_contains "$(comments)" "run failed: rc 3" "pass: claude rc 3 -> needs-you 'run failed: rc 3'"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: rc 3 (merge-ready printed) -> no merge"
+cli_reset
+claude_says 'all done, no marker'
+run_cli
+assert_contains "$(comments)" "quickfix-factory: no FACTORY line" "pass: no FACTORY line -> needs-you"
+cli_reset
+claude_says ''
+run_cli
+assert_contains "$(comments)" "quickfix-factory: no FACTORY line" "pass: empty result -> needs-you"
+
+# ── preparation fails ──
+cli_reset
+echo ccpulse-547 >"$SHIM/bd-closed"
+run_cli
+assert_eq "$rc" "0" "pass: issue_prepare fails (closed bead) -> exit 0"
+assert_contains "$(comments)" "quickfix-factory: bead ccpulse-547 closed" "pass: closed bead -> needs-you 'bead <id> closed'"
+assert_eq "$(logf s.log)" "" "pass: closed bead -> no tmux"
+assert_eq "$(logf claude.log)" "" "pass: closed bead -> no run"
+assert_not_contains "$(logf wt.log)" "switch" "pass: closed bead -> no worktree"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "pass: closed bead -> factory:working removed"
+assert_eq "$(rec outcome)" "needs-you" "pass: closed bead -> record outcome needs-you"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=- reason=bead ccpulse-547 closed" \
+  "pass: closed bead -> summary line (no run: rc=-)"
+cli_reset
+echo ccpulse-547 >"$SHIM/bd-closed"
+CLI_ENV=(LC_ALL=C LANG=)
+run_cli
+assert_contains "$(comments)" "quickfix-factory: bead ccpulse-547 closed" \
+  "pass: closed bead -> same reason in the C locale"
+
+cli_reset
+echo "$CCO" >"$SHIM/bd.fail"
+# --issue skips only the search: the skip reasons (here: no beads) still apply.
+issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T00:00:00Z quick-fix >"$SHIM/issue-view.json"
+run_cli --issue martinciu/ccpulse#547
+assert_contains "$(flog)" "skip: martinciu/ccpulse#547 $EM no beads" "pass: --issue still applies the skip reasons"
+assert_not_contains "$(logf gh.log)" "--add-label" "pass: --issue skipped -> no claim"
+rm -f "$SHIM/bd.fail"
+
+cli_reset
+touch "$SHIM/wt-switch.fail"
+run_cli
+assert_eq "$rc" "0" "pass: the worktree can't be made -> exit 0"
+assert_contains "$(comments)" "quickfix-factory: worktree failed: wt: branch is checked out elsewhere" \
+  "pass: wt switch failing -> needs-you 'worktree failed: <first stderr line>'"
+assert_eq "$(logf claude.log)" "" "pass: wt switch failing -> no run"
+assert_eq "$(logf s.log)" "" "pass: wt switch failing -> no tmux"
+
+# ── needs-you label can't be added ──
+cli_reset
+claude_says "FACTORY: stopped $EM Step 2: tests red"
+touch "$SHIM/add-label.factory:needs-you.fail"
+run_cli
+assert_eq "$rc" "0" "pass: the needs-you label can't be added -> exit 0"
+assert_not_contains "$(logf gh.log)" "--remove-label factory:working" \
+  "pass: needs-you label failing -> factory:working kept (orphan recovery retries)"
+assert_eq "$(rec outcome)" "needs-you" "pass: needs-you label failing -> record outcome needs-you (no second comment later)"
+
+# ── --issue ──
+cli_reset
+issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T00:00:00Z quick-fix >"$SHIM/issue-view.json"
+claude_says "FACTORY: stopped $EM Step 1: x"
+run_cli --issue martinciu/ccpulse#547
+assert_eq "$rc" "0" "pass: --issue -> exit 0"
+assert_contains "$(logf gh.log)" "issue view 547 -R martinciu/ccpulse --json number,author,labels,createdAt" "pass: --issue reads that issue"
+assert_not_contains "$(logf gh.log)" "--label quick-fix" "pass: --issue skips the search"
+assert_contains "$(logf gh.log)" "--add-label factory:working" "pass: --issue claims it"
+
+# ── install ──
+cli_reset
+IH="$T/inst-home"
+mkdir -p "$IH"
+echo Laptop >"$SHIM/hostname"
+out=$(HOME="$IH" PATH="$SHIM:$ORIG_PATH" "$CLI" install 2>"$SHIM/cli.err"); rc=$?
+assert_eq "$rc" "1" "install: hostname not Studio -> exit 1"
+assert_eq "$(find "$IH" -mindepth 1 | head -n1)" "" "install: not Studio -> nothing written"
+assert_eq "$(logf launchctl.log)" "" "install: not Studio -> no launchctl"
+assert_contains "$(cat "$SHIM/cli.err")" "Studio" "install: not Studio -> says why"
+
+echo Studio >"$SHIM/hostname"
+IPL="$IH/Library/LaunchAgents/com.martinciu.quickfix-factory.plist"
+out=$(HOME="$IH" PATH="$SHIM:$ORIG_PATH" "$CLI" install 2>"$SHIM/cli.err"); rc=$?
+assert_eq "$rc" "0" "install: Studio -> exit 0"
+assert_true "install: the plist is rendered into ~/Library/LaunchAgents" test -f "$IPL"
+assert_not_contains "$(cat "$IPL" 2>/dev/null)" "__HOME__" "install: no __HOME__ left"
+assert_eq "$(px StandardOutPath "$IPL")|$(px StandardErrorPath "$IPL")" \
+  "$IH/Library/Logs/quickfix-factory/launchd.out.log|$IH/Library/Logs/quickfix-factory/launchd.err.log" \
+  "install: __HOME__ -> \$HOME in the log paths"
+assert_eq "$(px ProgramArguments.2 "$IPL")" "$(px ProgramArguments.2 "$PLT")" \
+  "install: the command keeps its literal \$HOME (sh expands it at run time)"
+assert_eq "$(plutil -lint "$IPL" 2>&1 | sed 's/.*: //')" "OK" "install: the rendered plist passes plutil -lint"
+assert_true "install: the log dir exists" test -d "$IH/Library/Logs/quickfix-factory"
+assert_contains "$(logf launchctl.log)" "bootstrap gui/$(id -u) $IPL" "install: launchctl bootstrap gui/<uid> <plist>"
+assert_not_contains "$(logf launchctl.log)" "bootout" "install: not loaded before -> no bootout"
+assert_eq "$(cat "$SHIM/cli.err")" "" "install: Studio -> nothing on stderr"
+
+reset_logs
+touch "$SHIM/launchctl.loaded"
+out=$(HOME="$IH" PATH="$SHIM:$ORIG_PATH" "$CLI" install 2>"$SHIM/cli.err"); rc=$?
+assert_eq "$rc" "0" "install: previously loaded -> exit 0"
+assert_order "install: previously loaded -> bootout first, then bootstrap" \
+  "launchctl print gui/$(id -u)/com.martinciu.quickfix-factory" \
+  "launchctl bootout gui/$(id -u)/com.martinciu.quickfix-factory" \
+  "launchctl bootstrap gui/$(id -u) $IPL"
+
+reset_logs
+touch "$SHIM/launchctl-bootstrap.fail"
+rm -f "$SHIM/launchctl.loaded"
+out=$(HOME="$IH" PATH="$SHIM:$ORIG_PATH" "$CLI" install 2>"$SHIM/cli.err"); rc=$?
+assert_eq "$rc" "1" "install: launchctl bootstrap failing -> exit 1"
+rm -f "$SHIM/launchctl-bootstrap.fail"
 clear_fixtures
 
 # ─── sections end here — append new sections ABOVE this line ──

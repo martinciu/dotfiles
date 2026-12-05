@@ -1,0 +1,432 @@
+#!/opt/homebrew/bin/bash
+# quickfix-factory — take one owner-authored `quick-fix` issue per pass, run it
+# headless, then merge it through the gate or hand it to the owner.
+#
+#   quickfix-factory [--no-merge] [--issue <owner/repo>#<n>]
+#       One pass (launchd starts one every 10 min):
+#         1. brakes: the pause file, the daily cap, the pass lock;
+#         2. orphan recovery, then the janitor;
+#         3. the oldest eligible issue (or the one --issue names: the search
+#            is skipped, the skip reasons are not);
+#         4. claim it (factory:working), then bead + branch (issue_prepare)
+#            and its worktree;
+#         5. claude -p "/mc:factory <n>" in the worktree, under an alarm;
+#         6. merge-ready → the merge gate, then the merge; merge-ready in a
+#            no-merge repo (or with --no-merge) → factory:ready; anything
+#            else → factory:needs-you. Both hand-offs open a tmux session
+#            resuming the run and notify;
+#         7. factory:working comes off, and one summary line goes to
+#            factory.log.
+#   quickfix-factory install
+#       Renders launchd/com.martinciu.quickfix-factory.plist into
+#       ~/Library/LaunchAgents and (re)loads it. Studio only.
+#
+# Exit: 0 ok (paused, capped, locked, nothing to do, merged, handed to the
+# owner); 142 the run hit the alarm; 1 the factory itself failed; 2 usage.
+#
+# Glue only: every decision lives in the sibling library _quickfix-factory.
+# Everything the headless run prints is untrusted; it reaches GitHub, tmux and
+# notifications only through that library, as argv. Knobs: QFF_* (defaults in
+# the library). Logs: $QFF_LOG_DIR (factory.log, runs.log, runs/).
+set -euo pipefail
+unset CDPATH
+
+HERE=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+# shellcheck source=_quickfix-factory
+source "$HERE/_quickfix-factory"
+# shellcheck source=_issue-session
+source "$HERE/_issue-session"
+
+AGENT=com.martinciu.quickfix-factory
+LOCK="$QFF_STATE_DIR/lock"
+declare -A LABEL_COLOR=([factory:working]=fbca04 [factory:needs-you]=d93f0b [factory:ready]=0e8a16)
+declare -A LABEL_DESC=(
+  [factory:working]="quickfix-factory is running this issue"
+  [factory:needs-you]="quickfix-factory stopped: the owner takes over"
+  [factory:ready]="quickfix-factory: PR ready, merged by hand"
+)
+
+usage() {
+  cat >&2 <<'EOF'
+usage: quickfix-factory [--no-merge] [--issue <owner/repo>#<n>]
+       quickfix-factory install
+EOF
+  exit "${1:-2}"
+}
+
+# ─── install ─────────────────────────────────────
+
+# Render the tracked plist (__HOME__ → $HOME) into ~/Library/LaunchAgents and
+# load it, booting out a loaded copy first. Refuses (nothing written, no
+# launchctl) anywhere but the Studio.
+install_agent() {
+  local host tpl dir plist tmp content uid
+  host=$(scutil --get LocalHostName 2>/dev/null) || host=""
+  if [[ $host != Studio ]]; then
+    echo "quickfix-factory: install runs only on the Studio (LocalHostName: ${host:-unknown})" >&2
+    return 1
+  fi
+  # $HOME goes into XML and paths verbatim: plain characters only.
+  if [[ ! $HOME =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+    echo "quickfix-factory: unusual HOME ($HOME), not rendering the plist" >&2
+    return 1
+  fi
+  tpl="$HERE/../launchd/$AGENT.plist"
+  if [[ ! -f $tpl ]]; then echo "quickfix-factory: template missing: $tpl" >&2; return 1; fi
+  dir="$HOME/Library/LaunchAgents"
+  plist="$dir/$AGENT.plist"
+  mkdir -p "$dir" "$HOME/Library/Logs/quickfix-factory"
+
+  tmp=$(mktemp "${TMPDIR:-/tmp}/$AGENT.XXXXXX")
+  content=$(<"$tpl")
+  printf '%s\n' "${content//__HOME__/"$HOME"}" >"$tmp"
+  if ! plutil -lint "$tmp" >/dev/null; then
+    rm -f "$tmp"
+    echo "quickfix-factory: the rendered plist doesn't lint" >&2
+    return 1
+  fi
+  chmod 644 "$tmp"
+
+  uid=$(id -u)
+  if launchctl print "gui/$uid/$AGENT" >/dev/null 2>&1; then
+    if ! launchctl bootout "gui/$uid/$AGENT"; then
+      rm -f "$tmp"
+      echo "quickfix-factory: launchctl bootout failed" >&2
+      return 1
+    fi
+  fi
+  mv -f "$tmp" "$plist"
+  if ! launchctl bootstrap "gui/$uid" "$plist"; then
+    echo "quickfix-factory: launchctl bootstrap failed ($plist)" >&2
+    return 1
+  fi
+  echo "quickfix-factory: loaded $plist (every 10 min; pause: touch $QFF_STATE_DIR/pause)"
+}
+
+# ─── brakes ──────────────────────────────────────
+
+# rc 0 when today's (local date) `start` lines in runs.log reach the cap;
+# rc 1 below it; rc 2 when runs.log exists but can't be read.
+cap_reached() {
+  local f="$QFF_LOG_DIR/runs.log" count
+  if [[ ! -e $f ]]; then return 1; fi
+  count=$(awk -v d="$(date +%F)" '$1 == d && $3 == "start" { c++ } END { print c + 0 }' "$f" 2>/dev/null) \
+    || return 2
+  if ((count >= QFF_DAILY_CAP)); then return 0; fi
+  return 1
+}
+
+# Boot time, epoch seconds (`sysctl` lives in /usr/sbin, off launchd's PATH).
+boot_epoch() {
+  local out re='sec = ([0-9]+)'
+  out=$(/usr/sbin/sysctl -n kern.boottime 2>/dev/null) || return 1
+  [[ $out =~ $re ]] || return 1
+  echo "${BASH_REMATCH[1]}"
+}
+
+# rc 0 when the lock belongs to a live pass: its pid answers kill -0 and was
+# written since the last boot (after a reboot the same pid is some other
+# process). A missing or odd pid file is a pass that died while taking it.
+lock_live() {
+  local pid boot mtime
+  pid=$(cat "$LOCK/pid" 2>/dev/null) || return 1
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  if boot=$(boot_epoch) && mtime=$(stat -f %m "$LOCK/pid" 2>/dev/null) && ((mtime < boot)); then
+    return 1
+  fi
+  return 0
+}
+
+# The EXIT trap: drop the lock, but only our own.
+release_lock() {
+  if [[ $(cat "$LOCK/pid" 2>/dev/null) == "$$" ]]; then rm -rf "$LOCK"; fi
+}
+
+# rc 0: the lock is ours (released on exit); rc 1: a live pass holds it;
+# rc 2: it can't be taken at all.
+take_lock() {
+  local old
+  mkdir -p "$QFF_STATE_DIR" 2>/dev/null || return 2
+  if ! mkdir "$LOCK" 2>/dev/null; then
+    if [[ ! -d $LOCK ]]; then return 2; fi
+    if lock_live; then return 1; fi
+    old=$(cat "$LOCK/pid" 2>/dev/null) || old=""
+    qff_log "pass: stale lock removed (pid ${old:-none})"
+    rm -rf "$LOCK" 2>/dev/null || return 2
+    mkdir "$LOCK" 2>/dev/null || return 1   # another pass took it meanwhile
+  fi
+  echo "$$" >"$LOCK/pid" || return 2
+  trap release_lock EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  return 0
+}
+
+# ─── one issue ───────────────────────────────────
+
+# The pass's issue: set by the queue, then filled in as the run goes.
+repo="" n="" checkout="" project="" started="" branch="" bead="" worktree="" sid="" pr=""
+outcome="" reason="" crc=- timed_out=0 internal=0 no_merge=0
+
+# Update the run record; a failure is the factory's (exit 1), not the issue's.
+record() {
+  if ! qff_record_write "$repo" "$n" "$@"; then
+    qff_log "pass: $repo#$n — run record update failed"
+    internal=1
+  fi
+}
+
+# Make sure the three factory labels exist in <repo>; create only the missing
+# ones (an existing label is never edited). rc 1 when the list can't be read
+# or a label can't be created.
+ensure_labels() {
+  local raw have l
+  raw=$(gh label list -R "$1" --json name --limit 200 2>/dev/null </dev/null) || return 1
+  have=$(jq -r 'if type == "array" then .[].name else error("not a list") end' <<<"$raw" 2>/dev/null) \
+    || return 1
+  for l in factory:working factory:needs-you factory:ready; do
+    if grep -qxF -- "$l" <<<"$have"; then continue; fi
+    gh label create "$l" -R "$1" --color "${LABEL_COLOR[$l]}" --description "${LABEL_DESC[$l]}" \
+      >/dev/null 2>&1 </dev/null || return 1
+    qff_log "pass: label $l created in $1"
+  done
+  return 0
+}
+
+# rc 0 when PR <pr> is this run's: its head is exactly <branch> and it isn't
+# from a fork. Else rc 1 and why ("head <x>", "head <x> (fork)", "unavailable").
+pr_is_ours() {
+  local view verdict
+  view=$(gh pr view "$1" -R "$repo" --json headRefName,isCrossRepository 2>/dev/null </dev/null) \
+    || { echo "unavailable"; return 1; }
+  verdict=$(jq -r -e --arg b "$branch" 'if type != "object" then error("not an object")
+      elif .headRefName == $b and .isCrossRepository == false then "ok"
+      else "head " + (.headRefName // "?" | tostring)
+           + (if .isCrossRepository != false then " (fork)" else "" end) end' <<<"$view" 2>/dev/null) \
+    || { echo "unavailable"; return 1; }
+  verdict=${verdict//[$'\n\r']/ }
+  if [[ $verdict == ok ]]; then return 0; fi
+  echo "$verdict"
+  return 1
+}
+
+# Bead + branch, worktree, the headless run and its verdict. Sets outcome
+# (merged / ready / needs-you) and reason; every early return is a needs-you
+# whose reason says which step failed.
+work_issue() {
+  local runbase prep_err last re_closed='aborted — bead ([^ ]+) left closed' wt_err json result verdict
+  local cand="" note="" out oid rest
+  outcome=needs-you
+  runbase="$QFF_LOG_DIR/runs/$(date +%F)-${repo%%/*}__${repo#*/}-$n"
+
+  # Bead + branch. issue_prepare exits on error, so it runs in a subshell, in
+  # the checkout, with no stdin (a closed bead's prompt reads EOF → abort).
+  prep_err="$runbase.prepare.err"
+  if ! branch=$(cd "$checkout" && issue_prepare quickfix-factory "$n" </dev/null 2>"$prep_err"); then
+    branch=""
+    last=$(tail -n1 "$prep_err" 2>/dev/null) || last=""
+    if [[ $last =~ $re_closed ]]; then
+      reason="bead ${BASH_REMATCH[1]} closed"
+    else
+      reason="prepare failed: ${last:-no message}"
+    fi
+    return 0
+  fi
+  if ! _qff_issue_branch_ok "$n" "$branch"; then
+    reason="prepare failed: unexpected branch ${branch:-<empty>}"
+    branch=""
+    return 0
+  fi
+  bead=$(_qff_bead_for "$checkout" "$n" "") || bead=""
+
+  # The worktree (reused when the branch exists, as `s` does).
+  wt_err=$(mktemp "${TMPDIR:-/tmp}/qff-wt.XXXXXX")
+  local -a create=(--create)
+  if git -C "$checkout" show-ref --verify --quiet "refs/heads/$branch" 2>/dev/null; then create=(); fi
+  if json=$(wt -C "$checkout" switch "${create[@]}" --no-cd --format=json "$branch" </dev/null 2>"$wt_err") \
+    && worktree=$(jq -r -e '.path | strings' <<<"$json" 2>/dev/null) && [[ -d $worktree ]]; then
+    rm -f "$wt_err"
+  else
+    last=$(head -n1 "$wt_err" 2>/dev/null) || last=""
+    rm -f "$wt_err"
+    worktree=""
+    record branch="$branch" bead="$bead"
+    reason="worktree failed: ${last:-no worktree path}"
+    return 0
+  fi
+  record branch="$branch" bead="$bead" worktree="$worktree"
+
+  # The headless run, in the worktree (a subshell: the pass never leaves its
+  # own cwd, so removing the worktree later can't trip over it).
+  sid=$(uuidgen | tr 'A-Z' 'a-z') || sid=""
+  if ! _qff_uuid_ok "$sid"; then
+    sid=""
+    internal=1
+    reason="run failed: no session id"
+    return 0
+  fi
+  record session_id="$sid"
+  crc=0
+  (cd "$worktree" &&
+    perl -e 'alarm shift; exec @ARGV' "$QFF_TIMEOUT" claude -p "/mc:factory $n" --session-id "$sid" --permission-mode auto --output-format json </dev/null) \
+    >"$runbase.json" 2>"$runbase.err" || crc=$?
+
+  if ((crc == 142)); then timed_out=1; reason="run timed out"; return 0; fi
+  if ((crc != 0)); then reason="run failed: rc $crc"; return 0; fi
+  # Exactly one JSON object; anything else is garbage, not a verdict.
+  if ! jq -e -s 'length == 1 and (.[0] | type) == "object"' "$runbase.json" >/dev/null 2>&1; then
+    reason="run failed: invalid JSON"; return 0
+  fi
+  if jq -e '.is_error == true' "$runbase.json" >/dev/null 2>&1; then
+    reason="run failed: error result"; return 0
+  fi
+  if ! result=$(jq -r '.result // "" | if type == "string" then . else error("not text") end' \
+    "$runbase.json" 2>/dev/null); then
+    reason="run failed: invalid JSON"; return 0
+  fi
+
+  verdict=$(qff_classify "$result")
+  case $verdict in
+    "merge-ready "*) cand=${verdict#merge-ready } ;;
+    "needs-you "*)
+      rest=${verdict#needs-you }
+      cand=${rest%% *}
+      reason="needs-you — ${rest#* }" ;;
+    "stopped "*) reason="stopped — ${verdict#stopped }" ;;
+    *) reason="no FACTORY line" ;;
+  esac
+
+  # The run's PR number is untrusted: it is used only once gh shows the PR
+  # is this run's.
+  if [[ -n $cand ]]; then
+    if note=$(pr_is_ours "$cand"); then
+      pr=$cand
+      record pr="$pr"
+    else
+      qff_log "pr #$cand ignored: $note"
+    fi
+  fi
+  if [[ $verdict != "merge-ready "* ]]; then return 0; fi
+
+  if [[ -z $pr ]]; then
+    reason="merge-ready PR #$cand ignored: $note"
+  elif ((no_merge)) || ! qff_may_merge "$repo"; then
+    outcome=ready reason="ready to merge"
+  elif ! oid=$(qff_merge_gate "$repo" "$n" "$pr" "$worktree" "$branch" "$started" "$result"); then
+    reason="gate: ${oid:-unknown}"
+  elif ! out=$(qff_merge "$repo" "$n" "$pr" "$checkout" "$branch" "${bead:--}" "$oid"); then
+    reason=${out:-merge failed}
+  else
+    outcome=merged reason="merged PR #$pr"
+  fi
+  return 0
+}
+
+# ─── the pass ────────────────────────────────────
+
+if [[ ${1-} == install ]]; then
+  if (($# != 1)); then usage; fi
+  install_agent   # errexit: a failure exits 1
+  exit 0
+fi
+
+only=""
+while (($#)); do
+  case $1 in
+    --no-merge) no_merge=1; shift ;;
+    --issue)
+      if (($# < 2)) || [[ -z $2 ]]; then usage; fi
+      only=$2; shift 2 ;;
+    -h | --help) usage 0 ;;
+    *) usage ;;
+  esac
+done
+re_issue='^[^/#[:space:]]+/[^/#[:space:]]+#[0-9]+$'
+if [[ -n $only && ! $only =~ $re_issue ]]; then usage; fi
+
+# Brakes: none of them asks GitHub anything.
+if [[ -e $QFF_STATE_DIR/pause ]]; then qff_log "pass: paused"; exit 0; fi
+if [[ ! $QFF_DAILY_CAP =~ ^(0|[1-9][0-9]*)$ || ! $QFF_TIMEOUT =~ ^[1-9][0-9]*$ ]]; then
+  qff_log "pass: bad QFF_DAILY_CAP ($QFF_DAILY_CAP) or QFF_TIMEOUT ($QFF_TIMEOUT)"
+  exit 1
+fi
+rc=0
+cap_reached || rc=$?
+case $rc in
+  0) qff_log "pass: daily cap reached ($QFF_DAILY_CAP)"; exit 0 ;;
+  1) ;;
+  *) qff_log "pass: runs.log unreadable"; exit 1 ;;
+esac
+rc=0
+take_lock || rc=$?
+case $rc in
+  0) ;;
+  1) qff_log "pass: another pass holds the lock"; exit 0 ;;
+  *) qff_log "pass: can't take the lock in $QFF_STATE_DIR"; exit 1 ;;
+esac
+if ! mkdir -p "$QFF_LOG_DIR/runs" 2>/dev/null; then
+  qff_log "pass: can't create $QFF_LOG_DIR/runs"
+  exit 1
+fi
+
+rc=0
+qff_recover_orphans || rc=$?
+qff_janitor
+if ((rc != 0)); then
+  qff_log "pass: orphan search failed — no new issue this pass"
+  exit 0
+fi
+
+args=()
+if [[ -n $only ]]; then args=(--issue "$only"); fi
+rc=0
+picked=$(qff_next_issue "${args[@]}") || rc=$?
+if ((rc != 0)); then qff_log "pass: queue unavailable (rc $rc)"; exit 1; fi
+if [[ -z $picked ]]; then qff_log "pass: nothing eligible"; exit 0; fi
+IFS=$'\t' read -r repo n checkout <<<"$picked"
+
+# Claim: labels first, so every hand-off label exists before the issue is
+# taken; then the cap line and the run record.
+if ! ensure_labels "$repo"; then
+  qff_log "pass: $repo#$n — labels unavailable, not claimed"
+  exit 1
+fi
+if ! gh issue edit "$n" -R "$repo" --add-label factory:working >/dev/null 2>&1 </dev/null; then
+  qff_log "pass: $repo#$n — claim failed"
+  exit 1
+fi
+printf '%s start %s#%s\n' "$(date '+%F %T')" "$repo" "$n" >>"$QFF_LOG_DIR/runs.log"
+started=$(date +%s)
+project=$(qff_project_for "$checkout") || project=""
+record checkout="$checkout" project="$project" started="$started" outcome=running \
+  branch= bead= worktree= session_id= pr=
+
+work_issue
+
+# Hand-off. Until the owner is told (label added), factory:working stays:
+# an unlabelled issue would be queued again.
+keep_working=0
+if [[ $outcome == merged ]]; then
+  qff_record_delete "$repo" "$n" || { qff_log "pass: $repo#$n — run record delete failed"; internal=1; }
+else
+  if ! qff_needs_you "$repo" "$n" "factory:$outcome" "$reason" "$checkout" \
+    "${branch:--}" "${sid:--}" "${pr:--}"; then
+    keep_working=1
+  fi
+  record outcome="$outcome"
+fi
+if ((keep_working)); then
+  qff_log "pass: $repo#$n — factory:$outcome not added; factory:working kept for the next pass"
+elif ! gh issue edit "$n" -R "$repo" --remove-label factory:working >/dev/null 2>&1 </dev/null; then
+  qff_log "pass: $repo#$n — removing factory:working failed"
+fi
+
+summary="pass: $repo#$n outcome=$outcome rc=$crc reason=${reason//[$'\n\r']/ }"
+qff_log "$summary"
+printf '%s\n' "$summary"
+
+if ((timed_out)); then exit 142; fi
+if ((internal)); then exit 1; fi
+exit 0
