@@ -44,12 +44,13 @@
 #   qff_recover_orphans            factory:working issues of a dead pass →
 #                                  needs-you; rc 2 when the search failed
 #   qff_merge_gate <owner/repo> <n> <pr> <worktree> <branch> <started> <result_text>
-#                                  rc 0 silent: PR <pr> may be merged; else
-#                                  rc 1 + the first failure
-#   qff_merge <owner/repo> <n> <pr> <checkout> <branch> <bead_id>
-#                                  squash-merge, then best-effort cleanup;
-#                                  rc 1 + "merge failed: …" only when the
-#                                  merge itself failed (nothing else ran)
+#                                  rc 0 + the verified head oid on stdout (pass
+#                                  it to qff_merge); else rc 1 + the first failure
+#   qff_merge <owner/repo> <n> <pr> <checkout> <branch> <bead_id> <head_oid>
+#                                  squash-merge exactly <head_oid>, then
+#                                  best-effort cleanup; rc 1 + "merge failed: …"
+#                                  only when the merge itself failed (nothing
+#                                  else ran)
 #   qff_janitor                    clean up after issues the owner took over
 #                                  once their PR is merged; always rc 0
 #
@@ -59,10 +60,11 @@
 #     An empty value falls back to the default, except QFF_TRUSTED_COMMENTERS:
 #     set-but-empty means "trust nobody but the owner" (only an unset variable
 #     gets the default, claude[bot]). Sourcing creates nothing on disk.
-#   • qff_comment_reason, qff_edit_reason, qff_skip_reason and qff_merge_gate
-#     share one contract: rc 0 and silent when clean, else rc 1 and the reason
-#     on stdout. Call them as `if ! reason=$(qff_…); then …` — never
-#     `if reason=$(…)`.
+#   • qff_comment_reason, qff_edit_reason and qff_skip_reason share one
+#     contract: rc 0 and silent when clean, else rc 1 and the reason on stdout.
+#     qff_merge_gate is the same on failure, but on success prints the head
+#     oid it verified. Call them as `if ! out=$(qff_…); then …` — never
+#     `if out=$(…)`.
 #   • The library never calls `set -e` / `exit` — it `return`s. Every function
 #     is correct under the caller's `set -euo pipefail` AND when called as
 #     `x=$(qff_fn …) || …` (errexit is off inside both), so each command whose
@@ -75,7 +77,8 @@
 #     prints — reasons, PR numbers) is data, never code: it reaches osascript,
 #     gh and s only as argv items, a session id is used only when it is a
 #     UUID, and a PR number drives no merge or cleanup until gh shows it is
-#     this run's PR (head = the issue's branch, same repo).
+#     this run's PR (head = the issue's branch, same repo). Whether CI exists
+#     is GitHub's answer, never the run's: its text can only refuse a merge.
 #   • Destructive steps act only on validated targets: the issue's own branch
 #     (<n> / <n>-*) for wt remove --force-delete and the remote branch delete,
 #     exact tmux targets (=<session>) for kill-session, a <prefix>-<n> bead id
@@ -763,13 +766,18 @@ _qff_has_workflows() {
 # The CI condition of the gate: rc 0 and silent when it holds, else rc 1 +
 # "checks <bucket>" / "checks pending" / "checks unavailable" / "checks none".
 # `gh pr checks --json bucket` is read from stdout first (it exits 1 for a
-# failing check and 8 while one is pending, JSON included). With no check
-# registered (stdout empty, stderr "no checks reported", or an empty list) the
-# condition holds only when the run said "no CI configured" / "no CI for this
-# PR" AND the worktree carries no workflow: else CI may simply not have
-# registered yet.
+# failing check and 8 while one is pending, JSON included); every check must
+# be pass / skipping. With no check registered (stdout empty, stderr "no
+# checks reported", or an empty list) the condition holds only when ALL of:
+#   • GitHub says the repo has no workflow (`gh api repos/<repo>/actions/
+#     workflows --jq .total_count` prints exactly 0; an error or a
+#     non-integer is "checks unavailable");
+#   • the worktree carries no workflow (.github/workflows/*.yml|*.yaml);
+#   • the run said "no CI configured" / "no CI for this PR".
+# Else CI may simply not have registered yet: "checks none". The run's text
+# can only refuse here, never admit on its own.
 _qff_checks_reason() {
-  local repo="$1" pr="$2" wt="$3" text="$4" errf out err="" rc verdict
+  local repo="$1" pr="$2" wt="$3" text="$4" errf out err="" rc verdict count
   errf=$(mktemp "${TMPDIR:-/tmp}/qff-checks.XXXXXX" 2>/dev/null) || { echo "checks unavailable"; return 1; }
   out=$(gh pr checks "$pr" -R "$repo" --json bucket 2>"$errf" </dev/null) && rc=0 || rc=$?
   err=$(<"$errf") || err=""
@@ -795,23 +803,32 @@ _qff_checks_reason() {
   elif [[ $err != *"no checks reported"* ]]; then
     echo "checks unavailable"; return 1
   fi
+  count=$(gh api "repos/$repo/actions/workflows" --jq .total_count 2>/dev/null </dev/null) \
+    || { echo "checks unavailable"; return 1; }
+  if [[ ! $count =~ ^[0-9]+$ ]]; then echo "checks unavailable"; return 1; fi
+  if [[ $count != 0 ]]; then echo "checks none"; return 1; fi
+  if _qff_has_workflows "$wt"; then echo "checks none"; return 1; fi
   if [[ $text != *"no CI configured"* && $text != *"no CI for this PR"* ]]; then
     echo "checks none"; return 1
   fi
-  if _qff_has_workflows "$wt"; then echo "checks none"; return 1; fi
   return 0
 }
 
-# rc 0 and silent when PR <pr> of <owner/repo> may be merged for issue <n>.
-# Else rc 1 and the first failure on stdout, checked in this order:
+# rc 0 and the PR's verified head oid (40 lowercase hex) on stdout when PR
+# <pr> of <owner/repo> may be merged for issue <n>: qff_merge merges exactly
+# that commit, so nothing pushed after this check gets in. Else rc 1 and the
+# first failure on stdout, checked in this order:
 #   no-merge repo          the repo is on QFF_NO_MERGE (decided before any gh call)
 #   bad gate arguments     a non-numeric n / pr / started, a branch that isn't
 #                          the issue's, a worktree that isn't a directory
-#   PR unavailable         gh pr view failed or answered oddly
+#   PR unavailable         gh pr view failed or answered oddly (head oid
+#                          included: 40 lowercase hex)
 #   PR head <head>         the PR's head branch isn't exactly <branch>
 #   PR from fork           isCrossRepository isn't false
 #   PR author <login>      not opened by $QFF_OWNER
 #   PR predates run        created more than 300 s before <started>
+#   base unavailable       the repo's default branch can't be read
+#   base <base>            the PR doesn't go into the default branch
 #   PR not open | draft
 #   head moved             headRefOid isn't the worktree's HEAD (or HEAD unreadable)
 #   checks <bucket> | checks pending | checks unavailable | checks none
@@ -825,7 +842,7 @@ _qff_checks_reason() {
 # view feeds every PR check; null / missing fields fail.
 qff_merge_gate() {
   local repo="${1-}" n="${2-}" pr="${3-}" wt="${4-}" branch="${5-}" started="${6-}" text="${7-}"
-  local raw fields state draft oid head cross author created mergeable local_oid out wait tries
+  local raw fields state draft oid head base cross author created mergeable local_oid out wait tries def
   local -a f
   if ! qff_may_merge "$repo"; then echo "no-merge repo"; return 1; fi
   if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]+$ || ! $pr =~ ^[0-9]+$ || ! $started =~ ^[0-9]+$ ]] \
@@ -834,26 +851,32 @@ qff_merge_gate() {
   fi
 
   raw=$(gh pr view "$pr" -R "$repo" \
-    --json state,isDraft,headRefOid,headRefName,isCrossRepository,author,createdAt,mergeable \
+    --json state,isDraft,headRefOid,headRefName,baseRefName,isCrossRepository,author,createdAt,mergeable \
     2>/dev/null </dev/null) || { echo "PR unavailable"; return 1; }
   # One field per line, then a "." sentinel (so an empty last field survives
   # $(…)); a field holding a line break breaks the count → unavailable.
   fields=$(jq -r 'if type != "object" then error("not an object") else . end
-      | [.state, .isDraft, .headRefOid, .headRefName, .isCrossRepository, .author.login,
+      | [.state, .isDraft, .headRefOid, .headRefName, .baseRefName, .isCrossRepository, .author.login,
          (.createdAt | fromdateiso8601 | floor), .mergeable]
       | map(if . == null then "" else tostring end)
       | (.[], ".")' <<<"$raw" 2>/dev/null) || { echo "PR unavailable"; return 1; }
   mapfile -t f <<<"$fields"
-  if ((${#f[@]} != 9)) || [[ ${f[8]} != . || ! ${f[6]} =~ ^-?[0-9]+$ ]]; then
+  if ((${#f[@]} != 10)) || [[ ${f[9]} != . || ! ${f[7]} =~ ^-?[0-9]+$ || ! ${f[2]} =~ ^[0-9a-f]{40}$ ]]; then
     echo "PR unavailable"; return 1
   fi
-  state=${f[0]} draft=${f[1]} oid=${f[2]} head=${f[3]} cross=${f[4]}
-  author=${f[5]} created=${f[6]} mergeable=${f[7]}
+  state=${f[0]} draft=${f[1]} oid=${f[2]} head=${f[3]} base=${f[4]} cross=${f[5]}
+  author=${f[6]} created=${f[7]} mergeable=${f[8]}
 
   if [[ $head != "$branch" ]]; then echo "PR head ${head:-unknown}"; return 1; fi
   if [[ $cross != false ]]; then echo "PR from fork"; return 1; fi
   if [[ $author != "$QFF_OWNER" ]]; then echo "PR author ${author:-unknown}"; return 1; fi
   if ((created < started - 300)); then echo "PR predates run"; return 1; fi
+
+  # Only into the default branch (a PR into a release branch is not this run's).
+  def=$(gh repo view "$repo" --json defaultBranchRef --jq .defaultBranchRef.name 2>/dev/null </dev/null) \
+    || { echo "base unavailable"; return 1; }
+  if [[ ! $def =~ ^[A-Za-z0-9._/-]+$ || $def == null ]]; then echo "base unavailable"; return 1; fi
+  if [[ $base != "$def" ]]; then echo "base ${base:-unknown}"; return 1; fi
 
   if [[ $state != OPEN ]]; then echo "PR not open"; return 1; fi
   if [[ $draft != false ]]; then echo "draft"; return 1; fi
@@ -879,6 +902,7 @@ qff_merge_gate() {
 
   if ! out=$(qff_comment_reason "$repo" "$n"); then echo "${out:-comments unavailable}"; return 1; fi
   if ! out=$(qff_edit_reason "$repo" "$n"); then echo "${out:-edit check failed}"; return 1; fi
+  printf '%s\n' "$oid"
   return 0
 }
 
@@ -945,7 +969,9 @@ _qff_close_bead() {
 }
 
 # Merge PR <pr> of <owner/repo> (issue <n>) and clean up after it, in order:
-#   1. gh pr merge <pr> -R <owner/repo> --squash. On failure: rc 1 and
+#   1. gh pr merge <pr> -R <owner/repo> --squash --match-head-commit <head_oid>
+#      (<head_oid> = what qff_merge_gate printed: GitHub refuses the merge if
+#      the PR's head moved since). On failure: rc 1 and
 #      "merge failed: <first stderr line>" on stdout, and NOTHING after it
 #      runs (the caller turns this into needs-you);
 #   2. fast-forward the primary <checkout> (clean + on its default branch only);
@@ -959,22 +985,24 @@ _qff_close_bead() {
 # skips both (logged). Steps 2–6 are best-effort: each failure is logged
 # ("cleanup: <step> failed") and one notification says "merged #<pr>,
 # cleanup incomplete: <steps>". rc 0 once the merge happened; nothing on stdout.
-# A no-merge repo or bad arguments → rc 1, "merge failed: …", no gh call.
+# A no-merge repo, bad arguments or a <head_oid> that isn't 40 lowercase hex
+# → rc 1, "merge failed: …" ("merge failed: no verified head"), no gh call.
 qff_merge() {
-  local repo="${1-}" n="${2-}" pr="${3-}" co="${4-}" branch="${5-}" bead="${6-}" err st b list
+  local repo="${1-}" n="${2-}" pr="${3-}" co="${4-}" branch="${5-}" bead="${6-}" oid="${7-}" err st b list
   local -a failed=()
   if ! qff_may_merge "$repo"; then echo "merge failed: no-merge repo"; return 1; fi
   if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]+$ || ! $pr =~ ^[0-9]+$ || -z $co || ! -d $co ]]; then
     echo "merge failed: bad arguments"; return 1
   fi
+  if [[ ! $oid =~ ^[0-9a-f]{40}$ ]]; then echo "merge failed: no verified head"; return 1; fi
 
-  if ! err=$(gh pr merge "$pr" -R "$repo" --squash 2>&1 >/dev/null </dev/null); then
+  if ! err=$(gh pr merge "$pr" -R "$repo" --squash --match-head-commit "$oid" 2>&1 >/dev/null </dev/null); then
     err=${err#"${err%%[![:space:]]*}"}
     err=${err%%$'\n'*}
     echo "merge failed: ${err:-gh pr merge failed}"
     return 1
   fi
-  qff_log "merged $repo#$n PR #$pr"
+  qff_log "merged $repo#$n PR #$pr at $oid"
 
   if ! _qff_ff_primary "$co"; then
     qff_log "cleanup: pull failed ($repo#$n, $co)"; failed+=(pull)

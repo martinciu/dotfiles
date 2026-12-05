@@ -108,7 +108,13 @@ fi
 #        pr checks      → stdout checks.out, stderr checks.err, rc checks.rc; with
 #                          no checks.rc: like the real tool when no check is
 #                          registered (stderr "no checks reported…", rc 1)
-#        pr merge       → rc 0 (pr-merge.fail: rc 1 + a two-line stderr)
+#        pr merge       → rc 0 (pr-merge.fail: rc 1 + a two-line stderr); with
+#                          $SHIM/pr-head, refused (rc 1) unless --match-head-commit
+#                          names exactly that oid, like GitHub when the head moved
+#        repo view --json defaultBranchRef --jq .defaultBranchRef.name
+#                       → $SHIM/default-branch, else main (repo-view.fail)
+#        api repos/<repo>/actions/workflows --jq .total_count
+#                       → $SHIM/workflows-count, else 0 (workflows.fail)
 #        anything else  → exit 99 (extend the shim when a task needs more)
 #   sesh list -c -j     → $SHIM/sesh.json              (sesh.fail)
 #   bd -C <dir> status  → exit 0 unless <dir> is listed in $SHIM/bd.fail
@@ -184,7 +190,28 @@ case "$1 $2" in
                      printf 'X Pull request martinciu/ccpulse#%s is not mergeable: the merge commit cannot be cleanly created.\nTo have the pull request merged after all the requirements have been met, add the `--auto` flag.\n' "$3" >&2
                      exit 1
                    fi
+                   if [ -f "$d/pr-head" ]; then
+                     m="" prev=""
+                     for a in "$@"; do [ "$prev" = --match-head-commit ] && m=$a; prev=$a; done
+                     if [ "$m" != "$(cat "$d/pr-head")" ]; then
+                       echo "GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)" >&2
+                       exit 1
+                     fi
+                   fi
                    echo "✓ Squashed and merged pull request #$3" ;;
+  "repo view")     case $A in
+                     *" --json defaultBranchRef --jq .defaultBranchRef.name "*)
+                       [ -e "$d/repo-view.fail" ] && die "HTTP 502"
+                       if [ -f "$d/default-branch" ]; then cat "$d/default-branch"; else echo main; fi ;;
+                     *) echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
+                   esac ;;
+  "api repos/"*/actions/workflows)
+                   case $A in
+                     *" --jq .total_count "*) ;;
+                     *) echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
+                   esac
+                   [ -e "$d/workflows.fail" ] && die "HTTP 404: Not Found"
+                   if [ -f "$d/workflows-count" ]; then cat "$d/workflows-count"; else echo 0; fi ;;
   "api graphql")   [ -e "$d/graphql.fail" ] && die "HTTP 502"
                    if [ -f "$d/graphql.json" ]; then cat "$d/graphql.json"; else cat "$d/graphql-clean.json"; fi ;;
   "api repos/"*/comments)
@@ -1228,7 +1255,8 @@ flog() { cat "$QFF_LOG_DIR/factory.log" 2>/dev/null; }
 clear_fixtures() {
   rm -f "${SHIM:?}"/*.fail "${SHIM:?}/bd-closed" "${SHIM:?}/bd-prefix" "${SHIM:?}"/issue-state-*.json \
     "${SHIM:?}/prs-merged.json" "${SHIM:?}"/pr-view*.json "${SHIM:?}/mergeable.queue" \
-    "${SHIM:?}"/tmux-clients-* "${SHIM:?}/working.json" "${SHIM:?}"/comments*.json "${SHIM:?}/graphql.json"
+    "${SHIM:?}"/tmux-clients-* "${SHIM:?}/working.json" "${SHIM:?}"/comments*.json "${SHIM:?}/graphql.json" \
+    "${SHIM:?}/pr-head" "${SHIM:?}/default-branch" "${SHIM:?}/workflows-count"
 }
 
 # ─── section: run records ───────────────────
@@ -1540,11 +1568,11 @@ NOW=$(date +%s)
 STARTED=$((NOW - 60))
 iso() { jq -nr --argjson e "$1" '$e | todate'; }
 # set_pr [jq-filter] → the PR as `gh pr view` shows it: open, same-repo, by the
-# owner, created now, mergeable, head = the worktree's HEAD. The filter says
-# what differs.
+# owner, into main (the repo's default), created now, mergeable, head = the
+# worktree's HEAD. The filter says what differs.
 set_pr() {
   jq -nc --arg sha "$GSHA" --arg c "$(iso "$NOW")" \
-    '{state:"OPEN", isDraft:false, headRefOid:$sha, headRefName:"547-fix", isCrossRepository:false,
+    '{state:"OPEN", isDraft:false, headRefOid:$sha, headRefName:"547-fix", baseRefName:"main", isCrossRepository:false,
       author:{login:"martinciu", is_bot:false}, createdAt:$c, mergeable:"MERGEABLE"} | '"${1:-.}" \
     >"$SHIM/pr-view.json"
 }
@@ -1554,11 +1582,12 @@ set_checks() { printf '%s' "$1" >"$SHIM/checks.rc"; printf '%s' "$2" >"$SHIM/che
 no_checks() { rm -f "$SHIM/checks.rc" "$SHIM/checks.out" "$SHIM/checks.err"; }
 GREEN='[{"bucket":"pass"},{"bucket":"skipping"},{"bucket":"pass"}]'
 gate() { qff_merge_gate "${GREPO:-martinciu/ccpulse}" 547 12 "${GWT:-$GW}" 547-fix "$STARTED" "${1-}"; }
-# The CLI's call shape: a merge only ever follows a passing gate.
+# The CLI's call shape: a merge only ever follows a passing gate, and merges
+# exactly the head the gate verified (its stdout).
 gate_then_merge() {
   local r
   if ! r=$(gate "${1-}"); then echo "blocked: $r"; return 1; fi
-  qff_merge "${GREPO:-martinciu/ccpulse}" 547 12 "$GW" 547-fix ccpulse-547 >/dev/null
+  qff_merge "${GREPO:-martinciu/ccpulse}" 547 12 "$GW" 547-fix ccpulse-547 "$r" >/dev/null
   echo merged
 }
 # gate_case <jq-filter> <reason> <desc> — through the call shape: blocked with
@@ -1573,10 +1602,12 @@ gate_case() {
 
 set_pr; set_checks 0 "$GREEN"; reset_logs
 out=$(gate); rc=$?
-assert_eq "$rc:$out" "0:" "gate: all green -> pass (rc 0, silent)"
+assert_eq "$rc:$out" "0:$GSHA" "gate: all green -> pass (rc 0 + the verified head oid)"
 log=$(logf gh.log)
-assert_contains "$log" "pr view 12 -R martinciu/ccpulse --json state,isDraft,headRefOid,headRefName,isCrossRepository,author,createdAt,mergeable" \
+assert_contains "$log" "pr view 12 -R martinciu/ccpulse --json state,isDraft,headRefOid,headRefName,baseRefName,isCrossRepository,author,createdAt,mergeable" \
   "gate: one 'gh pr view' with every field the PR checks need"
+assert_contains "$log" "repo view martinciu/ccpulse --json defaultBranchRef --jq .defaultBranchRef.name" \
+  "gate: the repo's default branch from 'gh repo view'"
 assert_eq "$(grep -c '^pr view' "$SHIM/gh.log")" "1" "gate: ... and only one PR read while mergeable is known"
 assert_contains "$log" "pr checks 12 -R martinciu/ccpulse --json bucket" "gate: checks via 'gh pr checks <pr> -R <repo> --json bucket'"
 assert_contains "$log" "api repos/martinciu/ccpulse/issues/547/comments --paginate" "gate: re-reads the issue's comments"
@@ -1603,9 +1634,34 @@ gate_case '.headRefName = "x" | .isCrossRepository = true | .author.login = "m" 
 gate_case '.isCrossRepository = true | .author.login = "m" | .createdAt = "2020-01-01T00:00:00Z"' "PR from fork" "fork before author"
 gate_case '.author.login = "m" | .createdAt = "2020-01-01T00:00:00Z" | .state = "CLOSED"' "PR author m" "author before age"
 gate_case '.createdAt = "2020-01-01T00:00:00Z" | .state = "CLOSED"' "PR predates run" "identity before state"
+
+# The PR must merge into the repo's default branch.
+gate_case '.baseRefName = "release"' "base release" "a PR into another branch than the default"
+gate_case '.baseRefName = null' "base unknown" "a PR without a base"
+gate_case '.createdAt = "2020-01-01T00:00:00Z" | .baseRefName = "release"' "PR predates run" "identity before base"
+gate_case '.baseRefName = "release" | .state = "CLOSED"' "base release" "base before state"
+printf 'trunk\n' >"$SHIM/default-branch"
+gate_case '.' "base main" "the repo's default is trunk, the PR goes into main"
+set_pr '.baseRefName = "trunk"'; reset_logs
+out=$(gate "no CI configured"); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: a PR into the default (trunk) -> pass"
+for bad in '' 'null' $'main\nx' 'ma in'; do
+  printf '%s' "$bad" >"$SHIM/default-branch"
+  set_pr; reset_logs
+  out=$(gate_then_merge "no CI configured"); rc=$?
+  assert_eq "$rc:$out" "1:blocked: base unavailable" "gate: default branch answer '${bad:-<empty>}' -> 'base unavailable'"
+  assert_not_contains "$(logf gh.log)" "pr merge" "gate: ... ('${bad:-<empty>}') -> no pr merge"
+done
+rm -f "$SHIM/default-branch"
+touch "$SHIM/repo-view.fail"; set_pr; reset_logs
+out=$(gate_then_merge "no CI configured"); rc=$?
+assert_eq "$rc:$out" "1:blocked: base unavailable" "gate: gh repo view fails -> 'base unavailable'"
+assert_not_contains "$(logf gh.log)" "pr merge" "gate: gh repo view fails -> no pr merge"
+assert_not_contains "$(logf gh.log)" "pr checks" "gate: ... decided before the checks are read"
+rm -f "$SHIM/repo-view.fail"
 set_pr ".createdAt = \"$(iso $((STARTED - 299)))\""; reset_logs
 out=$(gate "no CI configured"); rc=$?
-assert_eq "$rc:$out" "0:" "gate: created within the 300 s clock-skew slack -> pass"
+assert_eq "$rc:$out" "0:$GSHA" "gate: created within the 300 s clock-skew slack -> pass"
 
 gate_case '.state = "MERGED"' "PR not open" "a merged PR"
 gate_case '.state = "CLOSED"' "PR not open" "a closed PR"
@@ -1617,6 +1673,12 @@ gate_case '.isDraft = true | .headRefOid = "000000000000000000000000000000000000
 set_pr; reset_logs
 out=$(GWT="$T/notarepo" gate "no CI configured"); rc=$?
 assert_eq "$rc:$out" "1:head moved" "gate: the worktree's HEAD can't be read -> 'head moved'"
+for shape in '.headRefOid = null' '.headRefOid = "'"${GSHA^^}"'"' '.headRefOid = "'"${GSHA:0:39}"'"' '.headRefOid = "'"$GSHA$GSHA"'"'; do
+  set_pr "$shape"
+  out=$(gate "no CI configured"); rc=$?
+  assert_eq "$rc:$out" "1:PR unavailable" "gate: a head oid that isn't 40 lowercase hex ($shape) -> 'PR unavailable'"
+done
+set_pr
 
 set_pr
 for c in \
@@ -1642,12 +1704,12 @@ set_checks 0 '[]'
 out=$(gate ""); rc=$?
 assert_eq "$rc:$out" "1:checks none" "gate: an empty check list and a silent result -> 'checks none'"
 out=$(gate "no CI configured"); rc=$?
-assert_eq "$rc:$out" "0:" "gate: an empty check list + 'no CI configured' -> pass"
+assert_eq "$rc:$out" "0:$GSHA" "gate: an empty check list + 'no CI configured' -> pass"
 no_checks
 out=$(gate $'## Autopilot finished\n- CI: no CI configured\nFACTORY: merge-ready PR #12'); rc=$?
-assert_eq "$rc:$out" "0:" "gate: no checks + 'no CI configured' in the result -> pass"
+assert_eq "$rc:$out" "0:$GSHA" "gate: no checks + 'no CI configured' in the result -> pass"
 out=$(gate "CI: no CI for this PR"); rc=$?
-assert_eq "$rc:$out" "0:" "gate: no checks + 'no CI for this PR' -> pass"
+assert_eq "$rc:$out" "0:$GSHA" "gate: no checks + 'no CI for this PR' -> pass"
 out=$(gate ""); rc=$?
 assert_eq "$rc:$out" "1:checks none" "gate: no checks, result silent -> 'checks none'"
 out=$(gate "all good, CI green"); rc=$?
@@ -1661,8 +1723,39 @@ out=$(gate "no CI configured"); rc=$?
 assert_eq "$rc:$out" "1:checks none" "gate: ... also for a .yaml workflow"
 mv "$GW/.github/workflows/ci.yaml" "$GW/.github/workflows/notes.txt"
 out=$(gate "no CI configured"); rc=$?
-assert_eq "$rc:$out" "0:" "gate: a non-workflow file under .github/workflows doesn't count"
+assert_eq "$rc:$out" "0:$GSHA" "gate: a non-workflow file under .github/workflows doesn't count"
 rm -rf "${GW:?}/.github"
+assert_contains "$(logf gh.log)" "api repos/martinciu/ccpulse/actions/workflows --jq .total_count" \
+  "gate: no checks -> asks the API how many workflows the repo has"
+# The run's text can only refuse: the repo must have no workflow on GitHub.
+for c in "9|checks none|the repo has 9 workflows" "1|checks none|the repo has 1 workflow" \
+         "00|checks none|a count that isn't exactly 0" \
+         "|checks unavailable|an empty count" "null|checks unavailable|a null count" \
+         "abc|checks unavailable|a non-numeric count" "-1|checks unavailable|a negative count" \
+         "0 0|checks unavailable|two counts"; do
+  IFS='|' read -r cnt want desc <<<"$c"
+  printf '%s' "$cnt" >"$SHIM/workflows-count"; reset_logs
+  out=$(gate_then_merge "no CI configured"); rc=$?
+  assert_eq "$rc:$out" "1:blocked: $want" "gate: no checks + 'no CI configured', $desc -> '$want'"
+  assert_not_contains "$(logf gh.log)" "pr merge" "gate: ... ($desc) -> no pr merge"
+done
+printf '9' >"$SHIM/workflows-count"
+set_checks 0 '[]'
+out=$(gate "no CI configured"); rc=$?
+assert_eq "$rc:$out" "1:checks none" "gate: an empty check list + 'no CI configured', 9 workflows -> 'checks none'"
+no_checks
+rm -f "$SHIM/workflows-count"
+touch "$SHIM/workflows.fail"; reset_logs
+out=$(gate_then_merge "no CI configured"); rc=$?
+assert_eq "$rc:$out" "1:blocked: checks unavailable" "gate: no checks, the workflows API fails -> 'checks unavailable'"
+assert_not_contains "$(logf gh.log)" "pr merge" "gate: ... -> no pr merge"
+rm -f "$SHIM/workflows.fail"
+printf '0' >"$SHIM/workflows-count"
+out=$(gate "no CI configured"); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: no checks, 0 workflows, no workflow file, 'no CI configured' -> pass"
+out=$(gate "CI passed"); rc=$?
+assert_eq "$rc:$out" "1:checks none" "gate: no checks, 0 workflows, but the run doesn't say 'no CI configured' -> 'checks none'"
+rm -f "$SHIM/workflows-count"
 # A workflow committed at the PR's head but missing from the working tree still counts.
 GWW=$(mk_repo "$T/gatewf" martinciu/ccpulse)
 git -C "$GWW" switch -q -c 547-fix
@@ -1684,7 +1777,7 @@ set_pr '.mergeable = null'; out=$(gate); rc=$?
 assert_eq "$rc:$out" "1:mergeable unknown" "gate: mergeable missing -> fails"
 set_pr '.mergeable = "UNKNOWN"'; printf 'UNKNOWN\nMERGEABLE\n' >"$SHIM/mergeable.queue"; reset_logs
 out=$(gate); rc=$?
-assert_eq "$rc:$out" "0:" "gate: mergeable UNKNOWN, then MERGEABLE on a re-query -> pass"
+assert_eq "$rc:$out" "0:$GSHA" "gate: mergeable UNKNOWN, then MERGEABLE on a re-query -> pass"
 assert_eq "$(grep -c -- '--json mergeable$' "$SHIM/gh.log")" "2" "gate: ... re-queried until known"
 printf 'UNKNOWN\nUNKNOWN\nUNKNOWN\nUNKNOWN\nUNKNOWN\n' >"$SHIM/mergeable.queue"; reset_logs
 out=$(gate); rc=$?
@@ -1700,7 +1793,7 @@ set_pr; set_checks 0 "$GREEN"
 
 set_comments 547 martinciu "claude[bot]"
 out=$(gate); rc=$?
-assert_eq "$rc:$out" "0:" "gate: claude[bot] comment -> not a failure"
+assert_eq "$rc:$out" "0:$GSHA" "gate: claude[bot] comment -> not a failure"
 set_comments 547 martinciu bob; reset_logs
 out=$(gate_then_merge); rc=$?
 assert_eq "$rc:$out" "1:blocked: comment by bob" "gate: bob comment -> 'comment by bob'"
@@ -1774,6 +1867,7 @@ fresh_primary() {
   git -C "$PCO" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
   git -C "$PCO" branch -q 547-fix
   git -C "$PCO" push -q origin 547-fix
+  MOID=$(git -C "$PCO" rev-parse 547-fix)   # the head the gate verified
 }
 # advance_origin → origin/main gains a commit the primary doesn't have yet.
 advance_origin() {
@@ -1784,14 +1878,14 @@ advance_origin() {
   ORIGIN_MAIN=$(git -C "$other" rev-parse HEAD)
 }
 remote_branch() { git --git-dir="$PORIGIN" for-each-ref --format='%(refname:short)' refs/heads/547-fix; }
-merge() { qff_merge martinciu/ccpulse 547 12 "$PCO" "${1-547-fix}" "${2-ccpulse-547}"; }
+merge() { qff_merge martinciu/ccpulse 547 12 "$PCO" "${1-547-fix}" "${2-ccpulse-547}" "${3-$MOID}"; }
 note_text() { sed -n 2p "$SHIM/osascript.args" 2>/dev/null; }
 
 fresh_primary; advance_origin; reset_logs
 out=$(merge); rc=$?
 assert_eq "$rc:$out" "0:" "merge: success -> rc 0, nothing on stdout"
-assert_order "merge: order — pr merge --squash, pull --ff-only, bd close, wt remove, push --delete, issue close" \
-  "gh pr merge 12 -R martinciu/ccpulse --squash" "git -C $PCO pull --ff-only" "bd -C $PCO close ccpulse-547" \
+assert_order "merge: order — pr merge --squash --match-head-commit, pull --ff-only, bd close, wt remove, push --delete, issue close" \
+  "gh pr merge 12 -R martinciu/ccpulse --squash --match-head-commit $MOID" "git -C $PCO pull --ff-only" "bd -C $PCO close ccpulse-547" \
   "wt -C $PCO remove --yes --force-delete 547-fix" "git -C $PCO push origin --delete 547-fix" \
   "gh issue close 547 -R martinciu/ccpulse"
 assert_eq "$(git -C "$PCO" rev-parse HEAD)" "$ORIGIN_MAIN" "merge: the primary checkout is fast-forwarded to origin/main"
@@ -1848,6 +1942,29 @@ assert_not_contains "$(logf gh.log)" "issue close" "merge: gh pr merge fails -> 
 assert_eq "$(grep -vc '^pr merge' "$SHIM/gh.log")" "0" "merge: gh pr merge fails -> no gh call after it"
 assert_eq "$(remote_branch):$(git -C "$PCO" rev-parse HEAD)" "547-fix:$head_before" "merge: ... remote branch and primary untouched"
 assert_eq "$(logf osascript.argv)" "" "merge: ... and no notification (the caller turns it into needs-you)"
+
+# Only the gate-verified head is merged: GitHub refuses once the head moved.
+fresh_primary; advance_origin; printf '%s\n' "$MOID" >"$SHIM/pr-head"; reset_logs
+out=$(merge); rc=$?
+assert_eq "$rc:$out" "0:" "merge: the PR head is still the verified one -> merged"
+fresh_primary; advance_origin; printf '%s\n' 0123456789abcdef0123456789abcdef01234567 >"$SHIM/pr-head"
+head_before=$(git -C "$PCO" rev-parse HEAD); reset_logs
+out=$(merge); rc=$?
+assert_eq "$rc:$out" "1:merge failed: GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)" \
+  "merge: the PR head moved after the gate -> GitHub refuses, rc 1 'merge failed: …'"
+assert_eq "$(logf bd.log):$(logf wt.log)" ":" "merge: ... no bd / wt call"
+assert_not_contains "$(logf calls.log)" " pull" "merge: ... no pull"
+assert_not_contains "$(logf calls.log)" "push origin --delete" "merge: ... no remote branch delete"
+assert_eq "$(grep -vc '^pr merge' "$SHIM/gh.log")" "0" "merge: ... no gh call after it"
+assert_eq "$(remote_branch):$(git -C "$PCO" rev-parse HEAD):$(logf osascript.argv)" "547-fix:$head_before:" \
+  "merge: ... remote branch and primary untouched, no notification"
+rm -f "$SHIM/pr-head"
+for oid in "" - "${MOID^^}" "${MOID:0:39}" "${MOID}0" "$MOID$MOID" "$MOID"$'\n' "g${MOID:1}" " $MOID"; do
+  fresh_primary; reset_logs
+  out=$(merge 547-fix ccpulse-547 "$oid"); rc=$?
+  assert_eq "$rc:$out:$(logf gh.log)" "1:merge failed: no verified head:" "merge: head oid '${oid:-<empty>}' -> refused before any gh call"
+done
+assert_eq "$(logf calls.log)" "" "merge: ... and nothing else runs"
 
 for b in - "" 999-other main; do
   fresh_primary; reset_logs
@@ -1906,11 +2023,11 @@ assert_not_contains "$(logf bd.log)" " close" "merge: bead already closed -> lef
 assert_eq "$(logf osascript.argv)" "" "merge: ... and that is not a failure"
 
 fresh_primary; reset_logs
-out=$(qff_merge martinciu/dotfiles 547 12 "$PCO" 547-fix ccpulse-547); rc=$?
+out=$(qff_merge martinciu/dotfiles 547 12 "$PCO" 547-fix ccpulse-547 "$MOID"); rc=$?
 assert_eq "$rc:$out:$(logf gh.log)" "1:merge failed: no-merge repo:" "merge: a no-merge repo is refused before any gh call"
-out=$(qff_merge martinciu/ccpulse 547 12x "$PCO" 547-fix ccpulse-547); rc=$?
+out=$(qff_merge martinciu/ccpulse 547 12x "$PCO" 547-fix ccpulse-547 "$MOID"); rc=$?
 assert_eq "$rc:$out:$(logf gh.log)" "1:merge failed: bad arguments:" "merge: a non-numeric PR is refused before any gh call"
-out=$(qff_merge martinciu/ccpulse 547 12 "$T/nonexistent" 547-fix ccpulse-547); rc=$?
+out=$(qff_merge martinciu/ccpulse 547 12 "$T/nonexistent" 547-fix ccpulse-547 "$MOID"); rc=$?
 assert_eq "$rc:$out:$(logf gh.log)" "1:merge failed: bad arguments:" "merge: a missing checkout is refused before any gh call"
 
 # ─── section: qff_janitor ───────────────────
@@ -2115,12 +2232,13 @@ echo "strict mode / call shapes (gate, merge, outcomes, janitor)"
 cat >"$T/strict-ops.sh" <<'CHILD'
 set -euo pipefail
 source "$1"
-gw=$2 co=$3 sid=$4 started=$5 mode=$6
+gw=$2 co=$3 sid=$4 started=$5 mode=$6 oid=${7-}
 case $mode in
   gate)
     # `gh pr checks` exits 1 inside (no check registered): a plain call survives and passes.
-    qff_merge_gate martinciu/ccpulse 547 12 "$gw" 547-fix "$started" "no CI configured"
+    qff_merge_gate martinciu/ccpulse 547 12 "$gw" 547-fix "$started" "no CI configured" >/dev/null
     echo "gate-plain=pass"
+    r=$(qff_merge_gate martinciu/ccpulse 547 12 "$gw" 547-fix "$started" "no CI configured") && echo "gate-oid=$r"
     if r=$(qff_merge_gate martinciu/ccpulse 547 12 "$gw" 547-fix "$started" ""); then echo "gate=pass"; else echo "gate=$r"; fi
     r=$(qff_merge_gate martinciu/gruppo 547 12 "$gw" 547-fix "$started" "") || echo "gate-or=$r"
     ;;
@@ -2132,11 +2250,12 @@ case $mode in
     qff_notify t x; echo "notify=ok"
     qff_needs_you martinciu/ccpulse 547 factory:needs-you r "$co" 547-fix "$sid" 12; echo "ny-plain=ok"
     r=0; qff_needs_you martinciu/ccpulse 547 factory:bogus r "$co" 547-fix "$sid" 12 2>/dev/null || r=$?; echo "ny-bad=rc$r"
-    m=$(qff_merge martinciu/ccpulse 547 12 "$co" 547-fix ccpulse-547) && echo "merge=ok" || echo "merge=rc$?:$m"
+    m=$(qff_merge martinciu/ccpulse 547 12 "$co" 547-fix ccpulse-547 "$oid") && echo "merge=ok" || echo "merge=rc$?:$m"
+    m=$(qff_merge martinciu/ccpulse 547 12 "$co" 547-fix ccpulse-547 "") && echo "merge-nooid=ok" || echo "merge-nooid=rc$?:$m"
     qff_recover_orphans && echo "orphans=ok" || echo "orphans=rc$?"
     ;;
   cleanup)
-    qff_merge martinciu/ccpulse 547 12 "$co" 547-fix ccpulse-547; echo "merge-plain=ok"
+    qff_merge martinciu/ccpulse 547 12 "$co" 547-fix ccpulse-547 "$oid"; echo "merge-plain=ok"
     qff_janitor; echo "janitor-plain=ok"
     ;;
 esac
@@ -2154,11 +2273,12 @@ set_sesh ccpulse "$SCO"
 set_pr
 run_strict_ops() {
   PATH="$SHIM:$ORIG_PATH" QFF_BIN_DIR="$SHIM/bin" QFF_MERGEABLE_WAIT=0 \
-    "$BASH" "$T/strict-ops.sh" "$LIB" "$SW" "$SCO" "$SID" "$STARTED" "$1" 2>&1
+    "$BASH" "$T/strict-ops.sh" "$LIB" "$SW" "$SCO" "$SID" "$STARTED" "$1" "$GSHA" 2>&1
 }
 
 out=$(run_strict_ops gate)
 assert_contains "$out" "gate-plain=pass" "strict: gate passes in a plain call although gh pr checks exits 1 inside"
+assert_contains "$out" "gate-oid=$GSHA" "strict: a passing gate prints the verified head oid via \$(…) && …"
 assert_contains "$out" "gate=checks none" "strict: gate failure under 'if r=\$(…)' -> reason"
 assert_contains "$out" "gate-or=no-merge repo" "strict: gate failure under '\$(…) || …' -> reason"
 assert_contains "$out" "end" "strict: gate — the script survives"
@@ -2172,6 +2292,7 @@ assert_contains "$out" "notify=ok" "strict: notify survives osascript failing"
 assert_contains "$out" "ny-plain=ok" "strict: needs-you survives s / comment / osascript failing in a plain call"
 assert_contains "$out" "ny-bad=rc1" "strict: needs-you with a bad label -> rc 1, catchable"
 assert_contains "$out" "merge=rc1:merge failed: X Pull request" "strict: a failed merge -> rc 1 + message via \$(…) && … || …"
+assert_contains "$out" "merge-nooid=rc1:merge failed: no verified head" "strict: a merge without a verified head -> rc 1, catchable"
 assert_contains "$out" "orphans=rc2" "strict: orphan search failing -> rc 2, catchable"
 assert_contains "$out" "end" "strict: outcomes — the script survives"
 clear_fixtures
