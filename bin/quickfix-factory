@@ -3,23 +3,28 @@
 # headless, then merge it through the gate or hand it to the owner.
 #
 #   quickfix-factory [--no-merge] [--issue <owner/repo>#<n>]
-#       One pass (launchd starts one every 10 min):
-#         1. brakes: the pause file, the daily cap, the pass lock;
+#       One pass (launchd starts one every 10 min), on the Studio only:
+#         1. brakes: the pause file, the daily cap, the pass lock; then every
+#            tool the pass needs must be on PATH;
 #         2. orphan recovery, then the janitor;
 #         3. the oldest eligible issue (or the one --issue names: the search
 #            is skipped, the skip reasons are not);
 #         4. claim it (factory:working), then bead + branch (issue_prepare)
 #            and its worktree;
 #         5. claude -p "/mc:factory <n>" in the worktree, under an alarm;
-#         6. merge-ready → the merge gate, then the merge; merge-ready in a
-#            no-merge repo (or with --no-merge) → factory:ready; anything
-#            else → factory:needs-you. Both hand-offs open a tmux session
-#            resuming the run and notify;
-#         7. factory:working comes off, and one summary line goes to
+#         6. the issue's comments and edit history are checked again: input
+#            from anyone untrusted since the claim → factory:needs-you,
+#            whatever the run said;
+#         7. merge-ready → the merge gate, then (unless paused meanwhile) the
+#            merge; merge-ready in a no-merge repo (or with --no-merge, or
+#            paused) → factory:ready; anything else → factory:needs-you.
+#            Both hand-offs open a tmux session resuming the run and notify;
+#         8. factory:working comes off, and one summary line goes to
 #            factory.log.
 #   quickfix-factory install
 #       Renders launchd/com.martinciu.quickfix-factory.plist into
-#       ~/Library/LaunchAgents and (re)loads it. Studio only.
+#       ~/Library/LaunchAgents and (re)loads it. Studio only, and only once
+#       bootstrap has linked ~/.local/bin/quickfix-factory (what it runs).
 #
 # Exit: 0 ok (paused, capped, locked, nothing to do, merged, handed to the
 # owner); 142 the run hit the alarm; 1 the factory itself failed; 2 usage.
@@ -54,21 +59,37 @@ EOF
   exit "${1:-2}"
 }
 
+# rc 0 on the Studio, the one Mac the daemon belongs to. Else rc 1 and the
+# LocalHostName found (empty when scutil failed). scutil lives in /usr/sbin,
+# off launchd's PATH: PATH first, then the absolute path.
+on_studio() {
+  local scutil=scutil host
+  command -v scutil >/dev/null 2>&1 || scutil=/usr/sbin/scutil
+  host=$("$scutil" --get LocalHostName 2>/dev/null </dev/null) || host=""
+  if [[ $host == Studio ]]; then return 0; fi
+  echo "${host//[$'\n\r']/ }"
+  return 1
+}
+
 # ─── install ─────────────────────────────────────
 
 # Render the tracked plist (__HOME__ → $HOME) into ~/Library/LaunchAgents and
 # load it, booting out a loaded copy first. Refuses (nothing written, no
-# launchctl) anywhere but the Studio.
+# launchctl) anywhere but the Studio, and until bootstrap has linked the CLI
+# the plist runs.
 install_agent() {
   local host tpl dir plist tmp content uid
-  host=$(scutil --get LocalHostName 2>/dev/null) || host=""
-  if [[ $host != Studio ]]; then
+  if ! host=$(on_studio); then
     echo "quickfix-factory: install runs only on the Studio (LocalHostName: ${host:-unknown})" >&2
     return 1
   fi
   # $HOME goes into XML and paths verbatim: plain characters only.
   if [[ ! $HOME =~ ^/[A-Za-z0-9._/-]+$ ]]; then
     echo "quickfix-factory: unusual HOME ($HOME), not rendering the plist" >&2
+    return 1
+  fi
+  if [[ ! -x $HOME/.local/bin/quickfix-factory ]]; then
+    echo "quickfix-factory: $HOME/.local/bin/quickfix-factory is missing — run bootstrap.sh first, then quickfix-factory install" >&2
     return 1
   fi
   tpl="$HERE/../launchd/$AGENT.plist"
@@ -105,10 +126,12 @@ install_agent() {
 
 # ─── brakes ──────────────────────────────────────
 
-# rc 0 when today's (local date) `start` lines in runs.log reach the cap;
-# rc 1 below it; rc 2 when runs.log exists but can't be read.
+# rc 0 when today's (local date) `start` lines in runs.log reach the cap (a
+# cap of 0 is always reached); rc 1 below it; rc 2 when runs.log exists but
+# can't be read.
 cap_reached() {
   local f="$QFF_LOG_DIR/runs.log" count
+  if ((QFF_DAILY_CAP == 0)); then return 0; fi
   if [[ ! -e $f ]]; then return 1; fi
   count=$(awk -v d="$(date +%F)" '$1 == d && $3 == "start" { c++ } END { print c + 0 }' "$f" 2>/dev/null) \
     || return 2
@@ -212,12 +235,47 @@ pr_is_ours() {
   return 1
 }
 
+# The headless run's verdict, from crc and $runbase.json (work_issue's
+# locals): sets verdict (empty when the run itself failed), result, cand (the
+# PR number it named) and reason.
+read_run() {
+  local rest
+  verdict="" result="" cand=""
+  if ((crc == 142)); then timed_out=1; reason="run timed out"; return 0; fi
+  if ((crc != 0)); then reason="run failed: rc $crc"; return 0; fi
+  if [[ ! -s $runbase.json ]]; then reason="run failed: no output"; return 0; fi
+  # Exactly one JSON object; anything else is garbage, not a verdict.
+  if ! jq -e -s 'length == 1 and (.[0] | type) == "object"' "$runbase.json" >/dev/null 2>&1; then
+    reason="run failed: invalid JSON"; return 0
+  fi
+  if jq -e '.is_error == true' "$runbase.json" >/dev/null 2>&1; then
+    reason="run failed: error result"; return 0
+  fi
+  if ! result=$(jq -r '.result // "" | if type == "string" then . else error("not text") end' \
+    "$runbase.json" 2>/dev/null); then
+    result=""
+    reason="run failed: invalid JSON"; return 0
+  fi
+
+  verdict=$(qff_classify "$result")
+  case $verdict in
+    "merge-ready "*) cand=${verdict#merge-ready } ;;
+    "needs-you "*)
+      rest=${verdict#needs-you }
+      cand=${rest%% *}
+      reason="needs-you — ${rest#* }" ;;
+    "stopped "*) reason="stopped — ${verdict#stopped }" ;;
+    *) reason="no FACTORY line" ;;
+  esac
+  return 0
+}
+
 # Bead + branch, worktree, the headless run and its verdict. Sets outcome
 # (merged / ready / needs-you) and reason; every early return is a needs-you
 # whose reason says which step failed.
 work_issue() {
-  local runbase prep_err last re_closed='aborted — bead ([^ ]+) left closed' wt_err json result verdict
-  local cand="" note="" out oid rest
+  local runbase prep_err last re_closed='aborted — bead ([^ ]+) left closed' wt_err json result="" verdict=""
+  local cand="" note="" out oid
   outcome=needs-you
   runbase="$QFF_LOG_DIR/runs/$(date +%F)-${repo%%/*}__${repo#*/}-$n"
 
@@ -272,31 +330,7 @@ work_issue() {
   (cd "$worktree" &&
     perl -e 'alarm shift; exec @ARGV' "$QFF_TIMEOUT" claude -p "/mc:factory $n" --session-id "$sid" --permission-mode auto --output-format json </dev/null) \
     >"$runbase.json" 2>"$runbase.err" || crc=$?
-
-  if ((crc == 142)); then timed_out=1; reason="run timed out"; return 0; fi
-  if ((crc != 0)); then reason="run failed: rc $crc"; return 0; fi
-  # Exactly one JSON object; anything else is garbage, not a verdict.
-  if ! jq -e -s 'length == 1 and (.[0] | type) == "object"' "$runbase.json" >/dev/null 2>&1; then
-    reason="run failed: invalid JSON"; return 0
-  fi
-  if jq -e '.is_error == true' "$runbase.json" >/dev/null 2>&1; then
-    reason="run failed: error result"; return 0
-  fi
-  if ! result=$(jq -r '.result // "" | if type == "string" then . else error("not text") end' \
-    "$runbase.json" 2>/dev/null); then
-    reason="run failed: invalid JSON"; return 0
-  fi
-
-  verdict=$(qff_classify "$result")
-  case $verdict in
-    "merge-ready "*) cand=${verdict#merge-ready } ;;
-    "needs-you "*)
-      rest=${verdict#needs-you }
-      cand=${rest%% *}
-      reason="needs-you — ${rest#* }" ;;
-    "stopped "*) reason="stopped — ${verdict#stopped }" ;;
-    *) reason="no FACTORY line" ;;
-  esac
+  read_run
 
   # The run's PR number is untrusted: it is used only once gh shows the PR
   # is this run's.
@@ -308,6 +342,16 @@ work_issue() {
       qff_log "pr #$cand ignored: $note"
     fi
   fi
+
+  # The run read the issue: anyone untrusted who commented on or edited it
+  # since the claim may have steered it. Whatever the run said, the owner
+  # takes over.
+  if ! out=$(qff_comment_reason "$repo" "$n"); then
+    reason="untrusted input since claim: ${out:-comments unavailable}"; return 0
+  fi
+  if ! out=$(qff_edit_reason "$repo" "$n"); then
+    reason="untrusted input since claim: ${out:-edit check failed}"; return 0
+  fi
   if [[ $verdict != "merge-ready "* ]]; then return 0; fi
 
   if [[ -z $pr ]]; then
@@ -316,6 +360,9 @@ work_issue() {
     outcome=ready reason="ready to merge"
   elif ! oid=$(qff_merge_gate "$repo" "$n" "$pr" "$worktree" "$branch" "$started" "$result"); then
     reason="gate: ${oid:-unknown}"
+  elif [[ -e $QFF_STATE_DIR/pause ]]; then
+    # Paused while the gate ran: the owner merges it by hand.
+    outcome=ready reason="paused before merge"
   elif ! out=$(qff_merge "$repo" "$n" "$pr" "$checkout" "$branch" "${bead:--}" "$oid"); then
     reason=${out:-merge failed}
   else
@@ -346,6 +393,12 @@ done
 re_issue='^[^/#[:space:]]+/[^/#[:space:]]+#[0-9]+$'
 if [[ -n $only && ! $only =~ $re_issue ]]; then usage; fi
 
+if ! host=$(on_studio); then
+  qff_log "pass: not the Studio: ${host:-unknown}"
+  echo "quickfix-factory: not the Studio: ${host:-unknown}" >&2
+  exit 1
+fi
+
 # Brakes: none of them asks GitHub anything.
 if [[ -e $QFF_STATE_DIR/pause ]]; then qff_log "pass: paused"; exit 0; fi
 if [[ ! $QFF_DAILY_CAP =~ ^(0|[1-9][0-9]*)$ || ! $QFF_TIMEOUT =~ ^[1-9][0-9]*$ ]]; then
@@ -366,6 +419,16 @@ case $rc in
   1) qff_log "pass: another pass holds the lock"; exit 0 ;;
   *) qff_log "pass: can't take the lock in $QFF_STATE_DIR"; exit 1 ;;
 esac
+# A missing tool is the factory failing, not an issue failing: no claim.
+missing=()
+for tool in claude gh jq bd wt tmux sesh git perl uuidgen osascript; do
+  command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+done
+if ((${#missing[@]})); then
+  qff_log "pass: missing tool: ${missing[*]}"
+  echo "quickfix-factory: missing tool: ${missing[*]}" >&2
+  exit 1
+fi
 if ! mkdir -p "$QFF_LOG_DIR/runs" 2>/dev/null; then
   qff_log "pass: can't create $QFF_LOG_DIR/runs"
   exit 1

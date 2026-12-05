@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Template: `quickfix-factory install` (Studio only) replaces __HOME__ and
-     loads the result from ~/Library/LaunchAgents. Don't load this file. -->
+     loads the result from ~/Library/LaunchAgents. Don't load this file.
+     The alarm (6300 s) bounds a whole pass, above the run's own 5400 s:
+     a pass that hangs anywhere else still ends. -->
 <plist version="1.0">
 <dict>
 	<key>Label</key>
@@ -10,7 +12,7 @@
 	<array>
 		<string>/bin/sh</string>
 		<string>-c</string>
-		<string>PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/bin:/bin" exec "$HOME/.local/bin/quickfix-factory"</string>
+		<string>PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/bin:/bin" exec /usr/bin/perl -e 'alarm shift; exec @ARGV' 6300 "$HOME/.local/bin/quickfix-factory"</string>
 	</array>
 	<key>StartInterval</key>
 	<integer>600</integer>

@@ -192,8 +192,9 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   (`QFF_NO_MERGE`) — they change the factory itself. Pause: `touch
   ~/.config/quickfix-factory/pause`. Env `QFF_*` overrides the defaults (cap
   5/day, timeout 5400 s, owner, trusted commenters, state/log dirs). After a
-  merge to `main`, the owner runs `quickfix-factory install` (refuses off the
-  Studio). **Out of sandbox scope.** Smoke: `scripts/test-quickfix-factory.sh`.
+  merge to `main`, the owner runs bootstrap, then `quickfix-factory install`
+  (refuses off the Studio, or before bootstrap linked `~/.local/bin/quickfix-factory`).
+  **Out of sandbox scope.** Smoke: `scripts/test-quickfix-factory.sh`.
 - **`vim`/`vimdiff` alias to nvim; `vi` is `command vim`** (legacy minimal vim,
   `.vimrc` + `solarized8`). All guarded on `command -v nvim`. Don't add
   vim-plug / LSP to minimal vim.

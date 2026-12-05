@@ -29,7 +29,8 @@
 #   qff_skip_reason <owner/repo> <n> <checkout> <issue_json>
 #                                  rc 0, silent: eligible; else rc 1 + reason
 #   qff_next_issue [--issue <owner/repo>#<n>]
-#                                  the oldest eligible issue, or nothing
+#                                  the oldest eligible issue (re-read live and
+#                                  filtered again), or nothing
 #   qff_record_write <owner/repo> <n> <key=value>…
 #   qff_record_get <owner/repo> <n> <key>
 #   qff_record_delete <owner/repo> <n>
@@ -46,6 +47,8 @@
 #   qff_merge_gate <owner/repo> <n> <pr> <worktree> <branch> <started> <result_text>
 #                                  rc 0 + the verified head oid on stdout (pass
 #                                  it to qff_merge); else rc 1 + the first failure
+#                                  (the issue itself is re-read first: still open,
+#                                  a claimed quick-fix, not handed off)
 #   qff_merge <owner/repo> <n> <pr> <checkout> <branch> <bead_id> <head_oid>
 #                                  squash-merge exactly <head_oid>, then
 #                                  best-effort cleanup; rc 1 + "merge failed: …"
@@ -340,6 +343,9 @@ qff_edit_reason() {
 #   label <factory:x>         the factory already touched it
 #   no checkout               the checkout argument is empty / not a directory
 #   no beads                  the checkout has no beads database
+#   repo mismatch: <x>        gh, run inside the checkout, resolves another repo
+#                             (case-insensitive) — the one issue_prepare and the
+#                             headless run would act on
 #   comment by <login>        someone but the owner / a trusted bot commented
 #   edited by <login> | comment edited by <login> | too many edits |
 #   edit check failed         see qff_edit_reason
@@ -347,8 +353,10 @@ qff_edit_reason() {
 #   remote branch <b>         origin has refs/heads/<n>-* (e.g. the CI router)
 #   open PR #<m>              an open PR whose head is <n> / <n>-*
 # A failing check never means "eligible": it is a skip whose reason names the
-# check (issue unreadable, comments unavailable, edit check failed, local
-# branch check failed, remote check failed, PR check failed).
+# check (issue unreadable, repo check failed, comments unavailable, edit check
+# failed, local branch check failed, remote check failed, PR check failed — the
+# last one also when the open-PR list fills its 200-entry page, which may hide
+# the issue's own PR).
 qff_skip_reason() {
   local repo="${1-}" n="${2-}" checkout="${3-}" json="${4-}"
   local login label out b m
@@ -372,6 +380,11 @@ qff_skip_reason() {
   if ! bd -C "$checkout" status >/dev/null 2>&1 </dev/null; then
     echo "no beads"; return 1
   fi
+
+  out=$(cd "$checkout" && gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null </dev/null) \
+    || { echo "repo check failed"; return 1; }
+  if [[ -z $out ]]; then echo "repo check failed"; return 1; fi
+  if [[ ${out,,} != "${repo,,}" ]]; then echo "repo mismatch: ${out//[$'\n\r']/ }"; return 1; fi
 
   if ! out=$(qff_comment_reason "$repo" "$n"); then
     echo "${out:-comments unavailable}"; return 1
@@ -400,7 +413,9 @@ qff_skip_reason() {
   out=$(gh pr list -R "$repo" --state open --json number,headRefName --limit 200 2>/dev/null) \
     || { echo "PR check failed"; return 1; }
   m=$(printf '%s' "$out" | jq -r -e --arg n "$n" \
-    'if type != "array" then error("not a list") else
+    'if type != "array" then error("not a list")
+     elif length >= 200 then error("a full page: the list may be cut")
+     else
        ([.[] | select((.headRefName // "") as $h | $h == $n or ($h | startswith($n + "-")))][0].number // "") end' \
     2>/dev/null) || { echo "PR check failed"; return 1; }
   if [[ -n $m ]]; then echo "open PR #$m"; return 1; fi
@@ -413,12 +428,18 @@ qff_skip_reason() {
 # "skip: <owner/repo>#<n> — <reason>", including "no checkout" (no sesh entry
 # for its repo). Stops at the first eligible issue.
 #
+# The search index lags, so each search candidate with a checkout is re-read
+# live (`gh issue view … --json number,author,labels,createdAt,state`) and the
+# skip reasons run on that answer, not on the search's copy. A live state
+# other than OPEN is a skip "issue <state>" ("issue unreadable" when there is
+# none); the re-read failing is rc 2.
+#
 #   --issue <owner/repo>#<n>   skip the search and its open-state / quick-fix
 #                              label filtering (the issue is read with
-#                              `gh issue view`), but still apply the skip
+#                              `gh issue view`, once), but still apply the skip
 #                              reasons above — for trying one named issue.
 qff_next_issue() {
-  local only="" raw sorted line repo n json checkout reason
+  local only="" raw sorted line repo n json checkout reason state
   local re_issue='^([^/#[:space:]]+/[^/#[:space:]]+)#([0-9]+)$'
   local -a lines
   while (($#)); do
@@ -469,6 +490,17 @@ qff_next_issue() {
       if (($? >= 2)); then qff_log "sesh list failed"; return 2; fi
       qff_log "skip: $repo#$n — no checkout"
       continue
+    fi
+    if [[ -z $only ]]; then
+      json=$(gh issue view "$n" -R "$repo" --json number,author,labels,createdAt,state 2>/dev/null </dev/null) \
+        || { qff_log "issue view failed: $repo#$n"; return 2; }
+      state=$(printf '%s' "$json" | jq -r 'if type == "object" then (.state // "" | tostring) else "" end' \
+        2>/dev/null) || state=""
+      if [[ $state != OPEN ]]; then
+        state=${state//[$'\n\r']/ }
+        qff_log "skip: $repo#$n — issue ${state:-unreadable}"
+        continue
+      fi
     fi
     if reason=$(qff_skip_reason "$repo" "$n" "$checkout" "$json"); then
       printf '%s\t%s\t%s\n' "$repo" "$n" "$checkout"
@@ -866,6 +898,13 @@ _qff_ci_config_reason() {
 #   bad gate arguments     a non-numeric n / pr, a <started> that isn't a
 #                          positive epoch without leading zeros, a branch that
 #                          isn't the issue's, a worktree that isn't a directory
+#   issue <state>          the issue, read live, isn't OPEN
+#   issue not quick-fix    … has lost its quick-fix label
+#   issue not claimed      … has lost factory:working
+#   issue labelled factory:needs-you | factory:ready
+#                          … was handed off meanwhile
+#   issue unavailable      gh issue view failed or answered without a string
+#                          state / a labels list
 #   PR unavailable         gh pr view failed or answered oddly (head oid
 #                          included: 40 lowercase hex)
 #   PR head <head>         the PR's head branch isn't exactly <branch>
@@ -902,6 +941,22 @@ qff_merge_gate() {
     || ! _qff_issue_branch_ok "$n" "$branch" || [[ -z $wt || ! -d $wt ]]; then
     echo "bad gate arguments"; return 1
   fi
+
+  # The issue first: the owner may have closed, relabelled or taken it over
+  # while the run went on.
+  raw=$(gh issue view "$n" -R "$repo" --json state,labels 2>/dev/null </dev/null) \
+    || { echo "issue unavailable"; return 1; }
+  out=$(printf '%s' "$raw" | jq -r -e '
+    if type != "object" or (.state | type) != "string" or (.labels | type) != "array"
+    then error("unreadable") else
+      [.labels[] | (.name? // "") | tostring] as $l
+      | if .state != "OPEN" then "issue " + .state
+        elif ($l | any(. == "quick-fix")) | not then "issue not quick-fix"
+        elif ($l | any(. == "factory:working")) | not then "issue not claimed"
+        elif $l | any(. == "factory:needs-you") then "issue labelled factory:needs-you"
+        elif $l | any(. == "factory:ready") then "issue labelled factory:ready"
+        else "" end end' 2>/dev/null) || { echo "issue unavailable"; return 1; }
+  if [[ -n $out ]]; then echo "${out//[$'\n\r']/ }"; return 1; fi
 
   raw=$(gh pr view "$pr" -R "$repo" \
     --json state,isDraft,headRefOid,headRefName,baseRefName,isCrossRepository,author,createdAt,mergeable \
