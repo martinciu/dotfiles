@@ -2943,14 +2943,27 @@ assert_contains "$(flog)" "not the Studio: Laptop" "pass: not the Studio -> logg
 assert_true "pass: not the Studio -> no lock taken" test ! -e "$QFF_STATE_DIR/lock"
 
 # A tool missing from PATH is the factory failing, never an issue failing.
+# The PATH is the shims plus a farm of links to named system tools, never a
+# system directory: a real claude installed there must not be reachable.
 cli_reset
+NOCLAUDE="$T/no-claude-bin"
+rm -rf "$NOCLAUDE"; mkdir -p "$NOCLAUDE"
+for tool in jq git perl uuidgen readlink dirname mkdir rm date awk cat mktemp stat tr head tail grep sed sleep id; do
+  if p=$(PATH="$ORIG_PATH" command -v "$tool"); then ln -s "$p" "$NOCLAUDE/$tool"; fi
+done
 mv "$SHIM/claude" "$SHIM/claude.off"
-CLI_ENV=(PATH="$SHIM:/opt/homebrew/bin:/usr/bin:/bin")
-run_cli
+if PATH="$SHIM:$NOCLAUDE" command -v claude >/dev/null 2>&1; then
+  rc=refused; echo "  (a claude is reachable without the shim; the CLI was not run)"
+else
+  CLI_ENV=(PATH="$SHIM:$NOCLAUDE")
+  run_cli
+fi
 mv "$SHIM/claude.off" "$SHIM/claude"
 assert_eq "$rc" "1" "pass: claude missing from PATH -> exit 1"
 assert_eq "$(logf gh.log)" "" "pass: claude missing -> no gh call, no claim"
 assert_contains "$(flog)" "missing tool: claude" "pass: claude missing -> logged 'missing tool: <names>'"
+assert_eq "$(flog | grep -c 'missing tool:')" "1" "pass: claude missing -> one missing-tool line"
+assert_not_contains "$(flog)" "missing tool: claude " "pass: claude missing -> claude is the only tool missing"
 assert_true "pass: claude missing -> the lock is released" test ! -e "$QFF_STATE_DIR/lock"
 
 cli_reset
