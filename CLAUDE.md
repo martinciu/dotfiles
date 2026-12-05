@@ -545,6 +545,7 @@ derivatives, re-run after swapping a source.
 - nvimpager smoke: `scripts/test-nvimpager.sh`
 - slm smoke: `scripts/test-slm.sh`
 - quickfix-factory: `scripts/test-quickfix-factory.sh`
+- Shell CI (every PR): `bash -n` on all bash scripts + `shellcheck -S warning` on `bin/` (`.github/workflows/shell.yml`)
 
 ## First-time setup on a new machine
 
