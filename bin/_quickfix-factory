@@ -94,7 +94,7 @@
 : "${QFF_OWNER:=martinciu}"
 : "${QFF_NO_MERGE:=gruppo dotfiles}"
 : "${QFF_DAILY_CAP:=5}"
-: "${QFF_TIMEOUT:=5400}"
+: "${QFF_TIMEOUT:=7200}"
 : "${QFF_STATE_DIR:=$HOME/.config/quickfix-factory}"
 : "${QFF_LOG_DIR:=$HOME/Library/Logs/quickfix-factory}"
 : "${QFF_TRUSTED_COMMENTERS=claude[bot]}"   # no colon: set-but-empty stays empty
