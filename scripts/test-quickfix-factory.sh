@@ -4086,6 +4086,19 @@ CLI_ENV=(QFF_DAILY_CAP=abc); run_cli status --json
 assert_eq "$rc:$(sj '.today.cap')" "0:null" "status: a non-numeric QFF_DAILY_CAP -> cap null"
 CLI_ENV=(QFF_DAILY_CAP=0); run_cli status --json
 assert_eq "$rc:$(sj '.today.cap')" "0:0" "status: QFF_DAILY_CAP=0 -> cap 0"
+CLI_ENV=(); run_cli status --json
+assert_eq "$rc:$(sj '.today.cap'):$(sj '.today.started')" "0:null:2" \
+  "status: no QFF_DAILY_CAP (default) -> cap null, today's starts still counted"
+CLI_ENV=(QFF_DAILY_CAP=); run_cli status --json
+assert_eq "$rc:$(sj '.today.cap')" "0:null" "status: QFF_DAILY_CAP= (set, empty) -> cap null"
+CLI_ENV=(); run_cli status
+assert_contains "$out" "Today:    2 runs started (no daily cap)" "status text: no cap -> (no daily cap)"
+CLI_ENV=(QFF_DAILY_CAP=abc); run_cli status
+assert_contains "$out" "Today:    2 runs started (no valid cap)" "status text: a non-numeric cap -> (no valid cap)"
+CLI_ENV=(QFF_DAILY_CAP=2); run_cli status
+assert_contains "$out" "Today:    2 of 2 runs started" "status text: a numeric cap -> <n> of <cap>"
+CLI_ENV=(QFF_DAILY_CAP=0); run_cli status
+assert_contains "$out" "Today:    2 of 0 runs started" "status text: QFF_DAILY_CAP=0 -> 2 of 0"
 CLI_ENV=()
 
 # A hostile title stays data: waiting and queue.
