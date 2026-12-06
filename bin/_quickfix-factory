@@ -85,8 +85,9 @@
 #                                  couldn't be added
 #   qff_recover_orphans            factory:working issues of a dead pass →
 #                                  needs-you (already factory:merged: only
-#                                  factory:working comes off); rc 2 when the
-#                                  search failed
+#                                  factory:working comes off); the factory's own
+#                                  lock comes off first; rc 2 when the search
+#                                  failed
 #   qff_merge_gate <owner/repo> <n> <pr> <worktree> <branch> <started> <result_text>
 #                                  rc 0 + the verified head oid on stdout (pass
 #                                  it to qff_merge); else rc 1 + the first failure
@@ -99,7 +100,8 @@
 #                                  only when the merge itself failed (nothing
 #                                  else ran)
 #   qff_janitor                    clean up after issues the owner took over
-#                                  once their PR is merged; always rc 0
+#                                  once their PR is merged (the factory's own lock
+#                                  comes off first); always rc 0
 #   qff_status_json                the factory's state right now as one JSON object
 #                                  {now, paused, agent, running, today, quota,
 #                                  waiting, queue, last_pass}; read-only (QFF_NO_LOG
@@ -1158,6 +1160,11 @@ qff_needs_you() {
 # An issue that already carries factory:merged was merged by the factory (the
 # pass died, or failed to remove the label, after the merge): only
 # factory:working is removed and its run record deleted — no needs-you.
+# The factory's own lock (the record says locked=1) comes off with the label:
+# once the hand-off label is on and before factory:working is removed — a
+# failed unlock keeps factory:working, so the next pass retries it (the owner
+# is not told again) — and, for an already merged issue, before the label and
+# the record go (a failed unlock is only logged there).
 _qff_recover_one() {
   local repo="$1" n="$2" raw live outcome checkout branch sid pr labelled
   local -a extra=()
@@ -1170,6 +1177,9 @@ _qff_recover_one() {
   case $live in
     yes) ;;
     merged)
+      if ! qff_issue_unlock "$repo" "$n"; then
+        qff_log "orphan $repo#$n: already merged — unlock failed"
+      fi
       if ! gh issue edit "$n" -R "$repo" --remove-label factory:working >/dev/null 2>&1 </dev/null; then
         qff_log "orphan $repo#$n: already merged — removing factory:working failed"; return 0
       fi
@@ -1205,6 +1215,10 @@ _qff_recover_one() {
     qff_log "orphan $repo#$n: needs-you label failed — factory:working kept, retried next pass"
     return 0
   fi
+  if ! qff_issue_unlock "$repo" "$n"; then
+    qff_log "orphan $repo#$n: unlock failed — factory:working kept, retried next pass"
+    return 0
+  fi
   if ! gh issue edit "$n" -R "$repo" --remove-label factory:working >/dev/null 2>&1 </dev/null; then
     qff_log "orphan $repo#$n: removing factory:working failed"
   fi
@@ -1217,8 +1231,9 @@ _qff_recover_one() {
 # from its run record, "-" when unknown), its record's outcome becomes
 # needs-you (a record is written when there is none), then factory:working is
 # removed; one already labelled factory:merged only loses factory:working
-# (and its record). rc 0 (per-issue trouble is logged); rc 2 when the search itself
-# failed or its answer is unreadable — the caller logs and goes on.
+# (and its record). The factory's own lock is removed first (see
+# _qff_recover_one). rc 0 (per-issue trouble is logged); rc 2 when the search
+# itself failed or its answer is unreadable — the caller logs and goes on.
 qff_recover_orphans() {
   local raw listed line
   local -a lines
@@ -2260,6 +2275,9 @@ _qff_janitor_one() {
   case " ${failed[*]} " in
     *" wt remove "*) return 0 ;;
   esac
+  if ! qff_issue_unlock "$repo" "$n"; then
+    qff_log "janitor: $repo#$n — unlock failed"
+  fi
   qff_record_delete "$repo" "$n" || qff_log "janitor: $repo#$n — record delete failed"
   qff_log "janitor: $repo#$n — cleaned up after PR #$merged"
   return 0
@@ -2280,7 +2298,9 @@ _qff_janitor_one() {
 # --foreground --force-delete <branch> (when the branch still exists), bd
 # close (the record's
 # bead, else <issue_prefix>-<n>), the primary fast-forward, and the record is
-# deleted, unless wt remove failed (then it stays for the next pass). A record
+# deleted, unless wt remove failed (then it stays for the next pass). Before the
+# record goes the factory's own lock comes off (the record says locked=1; a
+# failed unlock is logged and the record is deleted all the same). A record
 # without the issue's branch is never touched (logged each pass). Always rc 0;
 # problems are logged.
 qff_janitor() {

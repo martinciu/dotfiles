@@ -1968,6 +1968,54 @@ printf '[]' >"$SHIM/working.json"; reset_logs
 out=$(qff_recover_orphans); rc=$?
 assert_eq "$rc:$(grep -vc '^search issues' "$SHIM/gh.log")" "0:0" "orphans: none -> rc 0, nothing else asked"
 
+# The factory's lock comes off with factory:working.
+orphan_lock() {   # orphan_lock <record outcome> → a dead pass that had locked #547
+  clear_fixtures; rm -rf "${QFF_STATE_DIR:?}"; orphan_547; echo true >"$SHIM/locked-547"
+  qff_record_write martinciu/ccpulse 547 checkout="$OCO" project=ccpulse branch=547-fix \
+    session_id="$SID" pr=12 started=1764800000 outcome="$1" locked=1
+  reset_logs
+}
+ODEL="api repos/martinciu/ccpulse/issues/547/lock -X DELETE"
+
+orphan_lock running; qff_recover_orphans >/dev/null
+assert_eq "$(cat "$SHIM/locked-547")" "false" "orphans: a dead pass's lock is removed"
+assert_order "orphans: told first, then unlocked, then factory:working off" \
+  "--add-label factory:needs-you" "$ODEL" "--remove-label factory:working"
+assert_eq "$(qff_record_get martinciu/ccpulse 547 locked)" "" "orphans: ... locked is cleared in the record"
+
+orphan_lock running; touch "$SHIM/unlock.fail"; qff_recover_orphans >/dev/null
+assert_not_contains "$(logf gh.log)" "--remove-label factory:working" "orphans: the unlock fails -> factory:working stays"
+assert_contains "$(flog)" "orphan martinciu/ccpulse#547: unlock failed — factory:working kept, retried next pass" "orphans: ... logged"
+rm -f "$SHIM/unlock.fail"; reset_logs; qff_recover_orphans >/dev/null
+assert_eq "$(comment_line)" "" "orphans: the retry doesn't tell the owner twice"
+assert_eq "$(cat "$SHIM/locked-547")" "false" "orphans: ... it unlocks"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "orphans: ... and factory:working comes off"
+
+# The pass died after writing locked=1, before the lock landed.
+orphan_lock running; echo false >"$SHIM/locked-547"; qff_recover_orphans >/dev/null
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "orphans: locked=1 on an issue that was never locked -> handed off all the same"
+assert_eq "$(qff_record_get martinciu/ccpulse 547 locked)" "" "orphans: ... locked cleared"
+
+# A lock that isn't the factory's.
+orphan_lock running; qff_record_write martinciu/ccpulse 547 locked=; reset_logs; qff_recover_orphans >/dev/null
+assert_not_contains "$(logf gh.log)" "/lock" "orphans: a record without locked=1 -> the issue's lock is left alone"
+assert_eq "$(cat "$SHIM/locked-547")" "true" "orphans: ... it stays locked"
+clear_fixtures; rm -rf "${QFF_STATE_DIR:?}"; orphan_547; echo true >"$SHIM/locked-547"; reset_logs
+qff_recover_orphans >/dev/null
+assert_not_contains "$(logf gh.log)" "/lock" "orphans: no record at all -> the lock is left alone"
+
+# Already merged: unlock, then the label and the record go.
+orphan_lock running
+printf '%s' '{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:working"},{"name":"factory:merged"}]}' >"$SHIM/issue-state-547.json"
+qff_recover_orphans >/dev/null
+assert_order "orphans: already merged -> unlocked before factory:working is removed" "$ODEL" "--remove-label factory:working"
+assert_eq "$(cat "$SHIM/locked-547")" "false" "orphans: ... unlocked"
+orphan_lock running; touch "$SHIM/unlock.fail"
+printf '%s' '{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:working"},{"name":"factory:merged"}]}' >"$SHIM/issue-state-547.json"
+qff_recover_orphans >/dev/null
+assert_contains "$(flog)" "orphan martinciu/ccpulse#547: already merged — unlock failed" "orphans: already merged + a failed unlock -> logged"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "orphans: ... the label comes off anyway"
+
 # ─── section: qff_merge_gate ────────────────
 echo
 echo "qff_merge_gate"
@@ -2883,6 +2931,19 @@ qff_janitor >/dev/null; rc=$?
 assert_eq "$rc" "0" "janitor: several records, one unreadable -> rc 0"
 assert_true "janitor: ... the merged one is cleaned up" [ ! -e "$JREC" ]
 assert_contains "$(flog)" "unreadable record" "janitor: ... the unreadable one is logged"
+
+# The factory's own lock comes off before the record goes.
+JDEL="api repos/martinciu/ccpulse/issues/547/lock -X DELETE"
+fresh_jan; qff_janitor
+assert_not_contains "$(logf gh.log)" "/lock" "janitor: a record without locked=1 -> no unlock"
+fresh_jan; qff_record_write martinciu/ccpulse 547 locked=1; echo true >"$SHIM/locked-547"; reset_logs; qff_janitor
+assert_contains "$(logf gh.log)" "$JDEL" "janitor: a record that still says locked=1 -> unlocked before it is deleted"
+assert_eq "$(cat "$SHIM/locked-547")" "false" "janitor: ... the issue is unlocked"
+assert_true "janitor: ... and the record is gone" test ! -e "$JREC"
+# The unlock keeps failing.
+fresh_jan; qff_record_write martinciu/ccpulse 547 locked=1; echo true >"$SHIM/locked-547"; touch "$SHIM/unlock.fail"; reset_logs; qff_janitor
+assert_contains "$(flog)" "janitor: martinciu/ccpulse#547 — unlock failed" "janitor: the unlock fails -> logged"
+assert_true "janitor: ... the record is deleted all the same (never stuck)" test ! -e "$JREC"
 
 # ─── section: strict mode for the outcome functions ──
 echo

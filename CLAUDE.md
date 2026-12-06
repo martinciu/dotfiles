@@ -193,7 +193,11 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   every 10 min). A pass takes the oldest open owner-authored `quick-fix` issue,
   runs `claude -p "/mc:factory <n>"` in its own worktree, then merges only
   through the gate (→ `factory:merged`), else `factory:needs-you`/`factory:ready` +
-  a tmux session resuming the run + a notification. Every repo merges only through
+  a tmux session resuming the run + a notification. A claimed issue's conversation
+  is locked for the run (lock → comments and edits re-checked → run; unlocked where
+  `factory:working` comes off, also by orphan recovery and the janitor; a lock the
+  owner set is left alone), so a comment can't be posted, read and deleted between
+  two checks (#486; the PR's thread is not locked, #492). Every repo merges only through
   the gate; `QFF_NO_MERGE="<repo> …"` keeps a repo out (empty by default). Pause: `touch
   ~/.config/quickfix-factory/pause`. Env `QFF_*` overrides the defaults (timeout
   7200 s, owner, trusted commenters, state/log dirs); no daily cap by default
