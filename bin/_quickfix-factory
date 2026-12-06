@@ -281,8 +281,8 @@ qff_classify() {
 # The run JSON's permission denials: "<k>\t<names>". <mode> all counts every
 # entry; undecided only those whose JSON text holds a marker of auto mode
 # having been unable to check (auto_mode_unchecked, "Classifier unavailable",
-# "Auto mode could not evaluate"), outside the entry's tool_input: that is
-# text the model wrote, so a marker in a command never counts (a run steered
+# "Auto mode could not evaluate"), outside the entry's tool_input and tool_name:
+# both are text the model chose, so a marker in either never counts (a run steered
 # by issue text could otherwise turn a stop into a retry, or a merge-ready
 # into ready). <names> = the unique string tool_names, sorted, "?" for an
 # entry without one, control characters → spaces. rc 0 always: an unreadable
@@ -293,7 +293,7 @@ qff_denials() {
       .permission_denials
       | if type == "array" then
           [.[] | select($mode != "undecided"
-                  or ((if type == "object" then del(.tool_input) else . end) | tojson
+                  or ((if type == "object" then del(.tool_input, .tool_name) else . end) | tojson
                       | (contains("auto_mode_unchecked") or contains("Classifier unavailable")
                          or contains("Auto mode could not evaluate"))))] as $d
           | "\($d | length)\t\([$d[] | ((objects | .tool_name | strings) // "?")
@@ -1785,9 +1785,13 @@ _qff_agent_json() {
 # of the run records saying `running`, the one with the newest `started`. `null`
 # without a live lock or a running record. Records that are unreadable, not a
 # JSON object or without a numeric issue and `started` are skipped. An empty
-# field is null.
+# field is null. A record whose `attempts` is a positive integer is a resumed
+# run: its `started` and elapsed minutes count from the claim's latest
+# `resume <repo>#<n>` line of runs.log, when that stamp is readable and not
+# older than the record's `started`, else from the record's `started`. Records
+# are never written.
 _qff_running_json() {
-  local now="${1-}" f line best started iso
+  local now="${1-}" f line best started iso resumed repo n stamp ep
   local -a found=()
   if ! qff_lock_live; then echo null; return 0; fi
   for f in "$QFF_STATE_DIR"/runs/*.json; do
@@ -1799,6 +1803,7 @@ _qff_running_json() {
          and ((.n // "" | tostring) | test("^[0-9]+\\z"))
          and ((.repo | field) != null)
       then {repo: (.repo | tostring), issue: (.n | tostring | tonumber), started: (.started | tostring | tonumber),
+            resumed: (((.attempts // "" | tostring) | test("^[0-9]+\\z")) and ((.attempts | tostring | tonumber) > 0)),
             session_id: (.session_id | field), branch: (.branch | field), worktree: (.worktree | field)}
       else empty end' "$f" 2>/dev/null </dev/null) || continue
     if [[ -n $line ]]; then found+=("$line"); fi
@@ -1806,10 +1811,18 @@ _qff_running_json() {
   if ((${#found[@]} == 0)); then echo null; return 0; fi
   best=$(printf '%s\n' "${found[@]}" | jq -sc 'max_by([.started, .repo, .issue])') || return 1
   started=$(jq -r '.started' <<<"$best") || return 1
+  resumed=$(jq -r '.resumed' <<<"$best") || return 1
+  if [[ $resumed == true ]]; then
+    repo=$(jq -r '.repo' <<<"$best") || return 1
+    n=$(jq -r '.issue' <<<"$best") || return 1
+    stamp=$(awk -v id="$repo#$n" '$3 == "resume" && $4 == id { s = $1 " " $2 } END { print s }' \
+      "$QFF_LOG_DIR/runs.log" 2>/dev/null) || stamp=""
+    if [[ -n $stamp ]] && ep=$(_qff_stamp_epoch "$stamp") && ((ep >= started)); then started=$ep; fi
+  fi
   iso=$(_qff_iso "$started") || iso=""
-  jq -c --argjson now "$now" --arg iso "$iso" \
+  jq -c --argjson now "$now" --argjson started "$started" --arg iso "$iso" \
     '{repo, issue, started: (if $iso == "" then null else $iso end),
-      elapsed_minutes: ((($now - .started) / 60) | floor), session_id, branch, worktree}' <<<"$best"
+      elapsed_minutes: ((($now - $started) / 60) | floor), session_id, branch, worktree}' <<<"$best"
 }
 
 # The issues waiting for the owner, a JSON array: the open ones labelled
@@ -1975,6 +1988,7 @@ qff_status_json() {
 # tells them apart.
 qff_status_text() {
   jq -r --arg cap_knob "$QFF_DAILY_CAP" '
+    . as $top |
     def clean: tostring | gsub("[[:cntrl:]]"; " ");
     def issue: "\(.repo | clean)#\(.issue)";
     "quickfix-factory status, \(.now)",
@@ -2000,7 +2014,7 @@ qff_status_text() {
     "",
     "Retrying: " + (if .retry == null then "nothing" else
                       (.retry | "\(issue) "
-                       + (if .after_unpause then "after you unpause"
+                       + (if .after_unpause and $top.paused then "after you unpause"
                           elif .retry_at == null then "next pass (record unreadable)"
                           elif .due then "next pass (due since \(.retry_at[11:16]))"
                           else "at \(.retry_at[11:16])" end)
@@ -2012,7 +2026,7 @@ qff_status_text() {
        .waiting[] | "  \(.label | clean)  \(issue)  \(.title | clean)"
                     + (if .tmux_session == null then "" else "  [tmux \(.tmux_session | clean)]" end) end),
     "",
-    "Queue (\(.queue | length)):",
+    "Queue (\(.queue | length))\(if .retry == null then "" else " — on hold while a retry waits" end):",
     (if (.queue | length) == 0 then "  empty" else
        .queue[] | "  \(if .eligible then "eligible" else "skipped " end)  \(issue)  \((.created | clean)[0:10])  \(.title | clean)"
                   + (if .eligible then "" else " (\(.reason | clean))" end) end),

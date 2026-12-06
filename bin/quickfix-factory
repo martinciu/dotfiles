@@ -22,9 +22,10 @@
 #            before its time → one cooldown line, exit 0; then the quota check
 #            (step 5) and the trust checks of step 8, the PR an earlier
 #            attempt recorded included (untrusted → factory:needs-you), the
-#            re-claim (factory:working on, factory:retry off, a runs.log
-#            `resume` line, never a cap slot; factory:working can't be
-#            added → exit 1) and claude -p --resume <session>
+#            re-claim (the labels checked first, as for a fresh claim:
+#            unavailable → exit 1; factory:working on, factory:retry off, a
+#            runs.log `resume` line, never a cap slot; factory:working can't
+#            be added → exit 1) and claude -p --resume <session>
 #            "/mc:factory <n> resume" in the claim's worktree, under the
 #            alarm, judged and handed off as in steps 8-10. Every way through
 #            ends the pass but a drop;
@@ -254,9 +255,9 @@ repo="" n="" checkout="" project="" started="" branch="" bead="" worktree="" sid
 outcome="" reason="" crc=- timed_out=0 internal=0 no_merge=0
 runbase=""  # the run files' common path (set_runbase)
 denied=""   # a successful run's permission denials, appended to the final reason
-und_k=0 und_names=""   # the run's denials auto mode couldn't check (read_run)
+und_k=0   # how many of the run's denials auto mode couldn't check (read_run)
 held=factory:working   # the label the pass holds on the issue (factory:retry: a waiting retry not re-claimed)
-keep_held=0 summary_tail=""   # finish_pass / retry_handoff
+keep_held=0 summary_tail="" kept_why=""   # finish_pass / retry_handoff
 
 # Update the run record; a failure is the factory's (exit 1), not the issue's.
 record() {
@@ -318,11 +319,11 @@ pr_is_ours() {
 # the PR its FACTORY line names becomes cand, for the record only (verdict
 # stays empty: never the gate). A successful run's denials go to the pass
 # global denied, which the pass appends to the final reason. The pass globals
-# und_k / und_names count and name the denials auto mode couldn't check (0 /
-# "" when there is no usable JSON).
+# und_k counts the denials auto mode couldn't check (0 when there is no usable
+# JSON).
 read_run() {
   local json="$1" rest fail="" k=0 names="" text v
-  verdict="" result="" cand="" denied="" und_k=0 und_names=""
+  verdict="" result="" cand="" denied="" und_k=0
   if ((crc == 142)); then timed_out=1; reason="run timed out"; return 0; fi
   if ((crc != 0)); then fail="run failed: rc $crc"; fi
   if [[ ! -s $json ]]; then reason=${fail:-run failed: no output}; return 0; fi
@@ -338,8 +339,7 @@ read_run() {
   # and the same for those auto mode couldn't check (one marker set, shared
   # with qff_infra_reason: qff_denials).
   IFS=$'\t' read -r k names <<<"$(qff_denials "$json" all)" || true
-  # shellcheck disable=SC2034  # und_names: a pass global, part of read_run's output
-  IFS=$'\t' read -r und_k und_names <<<"$(qff_denials "$json" undecided)" || true
+  IFS=$'\t' read -r und_k _ <<<"$(qff_denials "$json" undecided)" || true
   if [[ ! $k =~ ^[0-9]+$ ]]; then k=0; fi
   if [[ ! $und_k =~ ^[0-9]+$ ]]; then und_k=0; fi
 
@@ -412,7 +412,7 @@ untrusted_reason() {
 # and the hand-off's link, never the gate).
 # Sets outcome (merged / ready / needs-you / retry), reason, pr (once gh shows
 # the run's PR is this run's; recorded) and, through read_run, timed_out
-# denied und_k und_names. Its own state (verdict, result, cand, note, ours) is
+# denied und_k. Its own state (verdict, result, cand, note, ours) is
 # local.
 judge_run() {
   local json="$1" verdict="" result="" cand="" note="" out oid ours=0
@@ -549,8 +549,10 @@ work_issue() {
 # "; factory paused (attempt k of L)") and keep_held: 1 when the record or
 # the label failed, so factory:working stays and the next pass's orphan
 # recovery hands the issue over as today (then neither the summary nor the
-# notification promises a resume). The caller removes factory:working and
-# writes the summary.
+# notification promises a resume). When it is the record that failed,
+# kept_why says so for finish_pass's log line, and summary_tail is
+# "; retry not recorded — the next pass hands it over". The caller removes
+# factory:working and writes the summary.
 retry_handoff() {
   local prev k max delay now at pause="$QFF_STATE_DIR/pause"
   prev=$(qff_record_get "$repo" "$n" attempts) || prev=""
@@ -563,6 +565,8 @@ retry_handoff() {
   if ! qff_record_write "$repo" "$n" outcome=retry attempts="$k" retry_at="$at" infra="$reason"; then
     qff_log "pass: $repo#$n — run record update failed"
     internal=1 keep_held=1
+    kept_why="retry not recorded"
+    summary_tail="; retry not recorded — the next pass hands it over"
     return 0
   fi
   if ! gh issue edit "$n" -R "$repo" --add-label factory:retry >/dev/null 2>&1 </dev/null; then
@@ -619,7 +623,7 @@ quota_or_exit() {
 # alarm, 1 when the factory itself failed (internal), else 0.
 finish_pass() {
   local summary
-  keep_held=0 summary_tail=""
+  keep_held=0 summary_tail="" kept_why=""
   if [[ $outcome == merged ]]; then
     qff_record_delete "$repo" "$n" || { qff_log "pass: $repo#$n — run record delete failed"; internal=1; }
   elif [[ $outcome == retry ]]; then
@@ -633,9 +637,9 @@ finish_pass() {
   fi
   if ((keep_held)); then
     if [[ $held == factory:working ]]; then
-      qff_log "pass: $repo#$n — factory:$outcome not added; factory:working kept for the next pass"
+      qff_log "pass: $repo#$n — ${kept_why:-factory:$outcome not added}; factory:working kept for the next pass"
     else
-      qff_log "pass: $repo#$n — factory:$outcome not added; $held kept"
+      qff_log "pass: $repo#$n — ${kept_why:-factory:$outcome not added}; $held kept"
     fi
   elif ! gh issue edit "$n" -R "$repo" --remove-label "$held" >/dev/null 2>&1 </dev/null; then
     qff_log "pass: $repo#$n — removing $held failed"
@@ -671,9 +675,11 @@ finish_pass() {
 #      (untrusted_reason: the issue, and the record's PR when it has one, a
 #      comment or review on it during the cooldown included): untrusted
 #      input → needs-you;
-#   6. the re-claim: factory:working on (fails → exit 1, nothing claimed),
-#      then factory:retry off, a `resume` line in runs.log (never a cap
-#      slot), record running (can't → needs-you, as for a fresh claim);
+#   6. the re-claim: the labels checked first (ensure_labels, as for a fresh
+#      claim; unavailable → exit 1, the retry keeps waiting), factory:working
+#      on (fails → exit 1, nothing claimed), then factory:retry off, a
+#      `resume` line in runs.log (never a cap slot), record running (can't →
+#      needs-you, as for a fresh claim);
 #   7. claude -p --resume <session> "/mc:factory <n> resume" in the record's
 #      worktree, under the alarm, into <runbase>.r<k>.json / .err (k: this
 #      claim's resume lines in runs.log, this one included); a different UUID
@@ -761,8 +767,13 @@ resume_retry() {
     finish_pass
   fi
 
-  # The re-claim: factory:working first, so a pass dying in between leaves
-  # the issue to orphan recovery as any run would.
+  # The re-claim: labels first (as for a fresh claim), then factory:working,
+  # so a pass dying in between leaves the issue to orphan recovery as any run
+  # would.
+  if ! ensure_labels "$repo"; then
+    qff_log "pass: $id — labels unavailable, the retry keeps waiting"
+    exit 1
+  fi
   if ! gh issue edit "$n" -R "$repo" --add-label factory:working >/dev/null 2>&1 </dev/null; then
     qff_log "pass: $id — re-claim failed, the retry keeps waiting"
     exit 1
@@ -913,9 +924,11 @@ fi
 
 # A waiting retry comes before the queue: nothing new is claimed while one
 # waits (the cooldown is the factory's, not the issue's). Every way through
-# resume_retry ends the pass, but a dropped retry: then the queue as usual.
-pending=$(qff_retry_pending) || pending=""
-if [[ -n $pending ]]; then resume_retry "$pending"; fi
+# resume_retry returns only after a drop; then the next waiting retry is looked
+# at, and the queue is read only once none waits.
+while pending=$(qff_retry_pending) || pending=""; [[ -n $pending ]]; do
+  resume_retry "$pending"
+done
 
 args=()
 if [[ -n $only ]]; then args=(--issue "$only"); fi

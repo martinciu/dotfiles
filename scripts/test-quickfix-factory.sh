@@ -804,6 +804,11 @@ assert_eq "$(ir 1 '')" "0|" "infra: a marker only inside tool_input -> not infra
 irj "$OK + {permission_denials:[{tool_name:\"Bash\", tool_input:{command:\"Classifier unavailable\"}, reason:\"Auto mode could not evaluate\"}]}"
 assert_eq "$(qff_denials "$T/ir.json" undecided)" $'1\tBash' "qff_denials: a marker outside tool_input still counts beside one inside"
 assert_eq "$(qff_denials "$T/none.json" all)" $'0\t' "qff_denials: missing file -> 0"
+# A marker in tool_name is text the model chose too: never an undecided denial.
+irj "$OK + {permission_denials:[{tool_name:\"mcp__x__auto_mode_unchecked\", tool_input:{}}]}"
+assert_eq "$(qff_denials "$T/ir.json" undecided)" $'0\t' "qff_denials: a marker only in tool_name doesn't count"
+assert_eq "$(qff_denials "$T/ir.json" all)" $'1\tmcp__x__auto_mode_unchecked' "qff_denials: ... the entry is still a denial, tool named"
+assert_eq "$(ir 0 'stopped Step 3: x')" "0|" "infra: a marker only in tool_name -> not infra"
 assert_eq "$(QFF_RETRY_DELAYS='1800 7200' qff_retry_max)" "3" "ladder: default length 3"
 assert_eq "$(QFF_RETRY_DELAYS='' qff_retry_max)" "1" "ladder: empty -> 1"
 assert_eq "$(qff_retry_next 1)|$(qff_retry_next 2)|$(qff_retry_next 3)|$(qff_retry_next 4)" "1800|7200|pause|pause" "ladder: delays then pause"
@@ -4158,6 +4163,10 @@ assert_not_contains "$(logf gh.log)" "--add-label factory:retry" "retry: record 
 assert_not_contains "$(logf gh.log)" "--remove-label factory:working" "retry: record failed -> factory:working kept"
 assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM run record update failed" "retry: record failed -> logged"
 assert_eq "$(logf osascript.args)" "" "retry: record failed -> no notification"
+assert_eq "$(summary)" "$P outcome=retry rc=1 reason=$IR; retry not recorded $EM the next pass hands it over" \
+  "retry: record failed -> the summary says the retry wasn't recorded"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM retry not recorded; factory:working kept for the next pass" \
+  "retry: record failed -> the kept line names the record, not a label"
 
 # Ladder end on a first run: an empty QFF_RETRY_DELAYS makes the ladder 1 long
 # (the resumes that reach the default ladder's end come with the waiting step).
@@ -4556,6 +4565,18 @@ run_cli
 assert_contains "$(flog)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=- reason=retry dropped: label removed" "drop: label removed"
 assert_eq "$(rec outcome)" "needs-you" "drop: label removed -> record needs-you"
 assert_not_contains "$(logf gh.log)" "issue edit" "drop: label removed -> nothing claimed"
+# Two waiting retries: a drop moves on to the next one, the queue stays unread.
+cli_reset; waiting_retry 1 $((WNOW + 600))
+printf '%s' '{"state":"CLOSED","labels":[{"name":"factory:retry"}]}' >"$SHIM/issue-state-547.json"
+qff_record_write martinciu/ccpulse 548 checkout="$CCO" project=ccpulse started="$(date +%s)" outcome=retry \
+  branch=548 bead=ccpulse-548 worktree="$CWT" session_id="$NSID" pr= attempts=1 retry_at=$((WNOW + 900)) infra="$IR"
+printf '%s' "$WAITING" >"$SHIM/issue-state-548.json"
+run_cli
+assert_eq "$rc" "0" "two retries: exit 0"
+assert_eq "$(grep -c 'retry dropped: closed' "$QFF_LOG_DIR/factory.log")" "1" "two retries: the closed one is dropped once"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=- reason=retry dropped: closed" "two retries: #547 dropped"
+assert_contains "$(flog)" "$EM martinciu/ccpulse#548 resumes then" "two retries: the cooldown line names #548"
+assert_not_contains "$(logf gh.log)" "--label quick-fix" "two retries: the queue isn't read"
 # The drop can't be recorded: the factory failed (exit 1), the queue waits.
 cli_reset; waiting_retry 1 $((WNOW + 600))
 printf '%s' '{"state":"OPEN","labels":[]}' >"$SHIM/issue-state-547.json"; live_547 OPEN
@@ -4610,6 +4631,29 @@ assert_eq "$(logf claude.log)" "" "re-claim fails: no run"
 assert_not_contains "$(logf gh.log)" "--remove-label factory:retry" "re-claim fails: factory:retry stays"
 assert_true "re-claim fails: no resume line" test ! -s "$QFF_LOG_DIR/runs.log"
 assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM re-claim failed" "re-claim fails: logged"
+# The labels are checked first, as for a fresh claim.
+cli_reset; waiting_retry 1 $((WNOW - 1)); claimed_during_run; run_cli
+assert_eq "$rc" "0" "re-claim: missing labels -> the resume still runs"
+assert_contains "$(logf gh.log)" "label create factory:working" "re-claim: a missing factory:working is created"
+assert_order "re-claim: label create, then factory:working on, then the resume" \
+  "gh label create factory:working" "--add-label factory:working" "claude -p --resume"
+cli_reset; waiting_retry 1 $((WNOW - 1)); touch "$SHIM/label-list.fail"; run_cli
+assert_eq "$rc|$(rec outcome)" "1|retry" "re-claim: labels unavailable -> exit 1, still waiting"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM labels unavailable, the retry keeps waiting" "re-claim: labels unavailable -> logged"
+assert_eq "$(logf claude.log)" "" "re-claim: labels unavailable -> no run"
+assert_not_contains "$(logf gh.log)" "issue edit" "re-claim: labels unavailable -> nothing claimed"
+# A due retry under a reached daily cap waits: the brake comes first.
+cli_reset; waiting_retry 1 $((WNOW - 1)); CLI_ENV=(QFF_DAILY_CAP=5)
+mkdir -p "$QFF_LOG_DIR"
+for i in 1 2 3 4 5; do echo "$TODAY 0$i:00:00 start martinciu/ccpulse#$i"; done >"$QFF_LOG_DIR/runs.log"
+run_cli
+assert_eq "$rc|$(rec outcome)" "0|retry" "cap over a due retry: exit 0, still waiting"
+assert_contains "$(flog)" "pass: daily cap reached" "cap over a due retry: logged"
+assert_eq "$(logf claude.log)" "" "cap over a due retry: no run"
+# Orphan recovery comes before the cooldown (the retry doesn't skip it).
+cli_reset; waiting_retry 1 $((WNOW + 600)); run_cli
+assert_order "cooldown: the orphan search comes before the waiting retry is read" \
+  "gh search issues --owner martinciu --label factory:working" "gh issue view 547"
 cli_reset; waiting_retry 1 $((WNOW - 1)); chmod 555 "$QFF_STATE_DIR/runs"; run_cli; chmod 755 "$QFF_STATE_DIR/runs"
 assert_eq "$rc" "1" "record unwritable at the re-claim: exit 1"
 assert_eq "$(logf claude.log)" "" "record unwritable at the re-claim: no run"
@@ -4970,6 +5014,22 @@ assert_eq "$(sj '.agent')" '{"loaded":false,"last_exit":null}' "status: agent no
 assert_eq "$(sj '.running | [.repo, .issue, .elapsed_minutes, .branch, .session_id]')" "[\"martinciu/ccpulse\",547,10,\"547\",\"$UUID\"]" "status: running = the newest running record of a live lock (garbage and non-object files ignored)"
 rs=$(jq -r '.running.started' <<<"$out")
 [[ $rs =~ $re_iso ]]; assert_eq "$?:$(sj '.running.worktree')" '0:"/w"' "status: running.started is ISO 8601, worktree from the record"
+# A resumed run (attempts >= 1) counts from the claim's latest resume line.
+out_keep=$out; cp "$QFF_LOG_DIR/runs.log" "$T/runs.log.keep"
+# 50 min ago: still the newest running record (the others are 1 h and 2 h old).
+qff_record_write martinciu/ccpulse 547 attempts=1 started=$(($(date +%s) - 3000)); run_cli status --json
+assert_eq "$(sj '.running.elapsed_minutes')" "50" "status: attempts=1, no resume line -> counted from the record's started"
+RST=$(date -v-5M '+%F %T')
+printf '%s resume martinciu/ccpulse#547\n' "$RST" >>"$QFF_LOG_DIR/runs.log"
+run_cli status --json
+em=$(sj '.running.elapsed_minutes')
+assert_true "status: attempts=1 + resume line 5 min ago -> elapsed_minutes 4..6 ($em)" test "$em" -ge 4 -a "$em" -le 6
+rs=$(jq -r '.running.started' <<<"$out")
+assert_eq "$rs" "$(date -r "$(date -j -f '%F %T' "$RST" +%s)" -Iseconds)" "status: ... and started is that resume line's stamp"
+assert_eq "$(sj '.running | keys')" '["branch","elapsed_minutes","issue","repo","session_id","started","worktree"]' "status: ... with the same running keys"
+cp "$T/runs.log.keep" "$QFF_LOG_DIR/runs.log"
+qff_record_write martinciu/ccpulse 547 attempts= started=$(($(date +%s) - 600))
+out=$out_keep
 assert_eq "$(sj '.today')" '{"started":2,"cap":5}' "status: today's starts and the cap"
 assert_eq "$(sj '[.waiting[] | [.repo, .issue, .label, .tmux_session]]')" '[["martinciu/gruppo",548,"factory:needs-you","gruppo/548"],["martinciu/gruppo",9,"factory:ready",null]]' "status: waiting, needs-you first, tmux session only when present"
 assert_eq "$(sj '.waiting[0] | [.title, .url]')" '["handed over","https://github.com/martinciu/gruppo/issues/548"]' "status: a waiting entry carries its title and url"
@@ -5014,6 +5074,7 @@ rm -f "${SHIM:?}/tmux-server"
 # Retry states in text and JSON.
 run_cli status; assert_contains "$out" "Retrying: martinciu/ccpulse#549 at $(date -r "$RAT" +%H:%M) (attempt 2 of 3): $IR" "status text: retry line"
 assert_eq "$(grep -c '^Retrying: ' <<<"$out")" "1" "status text: one Retrying line"
+assert_eq "$(grep -c '^Queue ([0-9]*) '"$EM"' on hold while a retry waits:$' <<<"$out")" "1" "status text: a waiting retry -> Queue heading says on hold"
 qff_record_write martinciu/ccpulse 549 retry_at=$(( $(date +%s) - 60 )); run_cli status --json
 assert_eq "$(sj '.retry.due')" "true" "status: retry_at in the past -> due"
 run_cli status; assert_contains "$out" "(attempt 2 of 3): $IR" "status text: a due retry still names the attempt"
@@ -5035,13 +5096,20 @@ for bad in none empty huge; do
 done
 qff_record_write martinciu/ccpulse 549 outcome=retry retry_at=$RAT attempts=3 infra=; run_cli status --json
 assert_eq "$(sj '.retry | [.attempts, .after_unpause, .reason]')" "[3,true,null]" "status: attempts = max -> after_unpause, no reason -> null"
+touch "$QFF_STATE_DIR/pause"
 run_cli status; assert_contains "$out" "Retrying: martinciu/ccpulse#549 after you unpause (attempt 4 of 3)" "status text: after unpause, no reason suffix"
 assert_not_contains "$out" "(attempt 4 of 3):" "status text: ... without a dangling colon"
+rm -f "${QFF_STATE_DIR:?}/pause"
+qff_record_write martinciu/ccpulse 549 retry_at=$(( $(date +%s) - 60 )); run_cli status
+assert_contains "$out" "next pass (due since " "status text: attempts = max, nothing paused -> next pass"
+assert_not_contains "$out" "after you unpause" "status text: ... not 'after you unpause' while nothing is paused"
 qff_record_write martinciu/ccpulse 549 attempts=x infra="$IR"; run_cli status --json
 assert_eq "$(sj '.retry.attempts')" "0" "status: non-numeric attempts -> 0"
 qff_record_delete martinciu/ccpulse 549; run_cli status --json
 assert_eq "$(sj '.retry')" "null" "status: no retry record -> retry null"
 run_cli status; assert_contains "$out" "Retrying: nothing" "status text: nothing to retry"
+assert_eq "$(grep -c '^Queue ([0-9]*):$' <<<"$out")" "1" "status text: no retry -> plain Queue heading"
+assert_not_contains "$out" "on hold" "status text: ... no on-hold note"
 
 # Paused / capped: status still answers.
 touch "$QFF_STATE_DIR/pause"; run_cli status --json
