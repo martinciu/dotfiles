@@ -1751,11 +1751,12 @@ qff_merge() {
 
 # A finished pass's summary line in factory.log, "<date> <time> pass: <repo>#<n>
 # outcome=<o> rc=<rc> reason=<r>": groups 1 stamp ("<date> <time>"), 2 repo,
-# 3 issue, 4 outcome, 5 reason. Other `pass:` lines — "pass: paused", "pass:
-# <repo>#<n> — run record update failed" — have no `outcome=` right after the
-# issue and never match. A reason may itself contain " outcome=": the first
-# one, right after the issue, is the pass's.
-_QFF_PASS_LINE_RE='^([0-9-]+ [0-9:]+) pass: ([^ #]+/[^ #]+)#([0-9]+) outcome=([^ ]+) rc=[^ ]+ reason=(.*)$'
+# 3 issue, 4 outcome, 5 rc (the run's exit code, or "-" when there was no run),
+# 6 reason. Other `pass:` lines — "pass: paused", "pass: <repo>#<n> — run record
+# update failed" — have no `outcome=` right after the issue and never match. A
+# reason may itself contain " outcome=": the first one, right after the issue,
+# is the pass's.
+_QFF_PASS_LINE_RE='^([0-9-]+ [0-9:]+) pass: ([^ #]+/[^ #]+)#([0-9]+) outcome=([^ ]+) rc=([^ ]+) reason=(.*)$'
 
 # <epoch> as local ISO 8601 with offset, exactly what `date -Iseconds` prints.
 # rc 1 when it isn't an epoch.
@@ -1884,7 +1885,7 @@ _qff_last_pass_json() (
   line=${raw##*$'\n'}
   if [[ ! $line =~ $_QFF_PASS_LINE_RE ]]; then echo null; return 0; fi
   stamp=${BASH_REMATCH[1]} repo=${BASH_REMATCH[2]} n=${BASH_REMATCH[3]}
-  outcome=${BASH_REMATCH[4]} reason=${BASH_REMATCH[5]}
+  outcome=${BASH_REMATCH[4]} reason=${BASH_REMATCH[6]}
   if epoch=$(_qff_stamp_epoch "$stamp"); then at=$(_qff_iso "$epoch") || at=""; fi
   jq -nc --arg at "$at" --arg repo "$repo" --arg n "$n" --arg outcome "$outcome" --arg reason "$reason" \
     '{at: (if $at == "" then null else $at end), repo: $repo, issue: ($n | tonumber),
@@ -2099,11 +2100,11 @@ _qff_report_run_json() {
 
 # The runs of the last days, as one JSON object (<since> is YYYY-MM-DD):
 #   {since, runs[], totals{runs, by_outcome{merged, ready, needs-you, unfinished,
-#    running, retrying}, cost_usd, wall_minutes}}
+#    running, retrying}, cost_usd, wall_minutes, timed_out}}
 # One row per `start` line of runs.log (one claim) dated on or after <since>,
 # in file order:
 #   {repo, issue, started, ended, outcome, reason, state, attempts,
-#    wall_minutes, pr, cost_usd, tokens, session_id}
+#    wall_minutes, pr, cost_usd, tokens, session_id, timed_out}
 # A row's window is its issue's lines from its start up to the issue's next
 # start: in runs.log by file order, in factory.log (pass summaries, see
 # _QFF_PASS_LINE_RE) stamped at or after the start and before that next start
@@ -2126,6 +2127,12 @@ _qff_report_run_json() {
 # - cost_usd, tokens, session_id: _qff_report_run_json (the first run's file,
 #   then each resume's), on the issue's last start of that date only (a
 #   same-day claim overwrites the first run's file and drops the resumes').
+# - timed_out: true when the summary that ended the row says rc=142: the alarm
+#   (QFF_TIMEOUT) killed that run before it printed its JSON, so the factory
+#   has no cost or tokens for it and doesn't price it (cost_usd and tokens are
+#   null, or hold only what the claim's earlier attempts printed). Else false,
+#   a row with no closing summary included. totals.timed_out counts these
+#   rows; totals.cost_usd is without their unknown cost.
 # Stamps are ISO 8601 local with offset. Read-only: nothing is logged or
 # written, `gh`, tmux and launchctl are never called. rc 1, one line on stderr
 # and nothing on stdout, when runs.log or factory.log exists but can't be read
@@ -2137,7 +2144,7 @@ _qff_report_run_json() {
 qff_report_json() (
   LC_ALL=C
   local QFF_NO_LOG=1   # dynamic scope: the record reads stay silent too
-  local since="${1-}" f rc line stamp day repo n epoch iso outcome reason key rkey rec_o rec_p run entry live=false
+  local since="${1-}" f rc line stamp day repo n epoch iso outcome prc reason key rkey rec_o rec_p run entry live=false
   local seen_window=0 starts_raw passes_raw
   local -a entries=()
   local -A recs_outcome=() recs_pr=() runs_of=()
@@ -2208,15 +2215,16 @@ qff_report_json() (
   # Pass summaries: one dated before <since> can't pair with a start on or after it.
   while IFS= read -r line; do
     if [[ ! $line =~ $_QFF_PASS_LINE_RE ]]; then continue; fi
-    stamp=${BASH_REMATCH[1]} repo=${BASH_REMATCH[2]} n=${BASH_REMATCH[3]} outcome=${BASH_REMATCH[4]} reason=${BASH_REMATCH[5]}
+    stamp=${BASH_REMATCH[1]} repo=${BASH_REMATCH[2]} n=${BASH_REMATCH[3]} outcome=${BASH_REMATCH[4]}
+    prc=${BASH_REMATCH[5]} reason=${BASH_REMATCH[6]}
     day=${stamp%% *}
     if [[ $day < $since ]]; then continue; fi
     if ! epoch=$(_qff_stamp_epoch "$stamp"); then continue; fi
     iso=$(_qff_iso "$epoch") || iso=""
     entry=$(jq -nc --arg repo "$repo" --arg n "$n" --argjson epoch "$epoch" --arg iso "$iso" \
-      --arg outcome "$outcome" --arg reason "$reason" \
+      --arg outcome "$outcome" --arg rc "$prc" --arg reason "$reason" \
       '{kind: "pass", repo: $repo, issue: ($n | tonumber), epoch: $epoch,
-        iso: (if $iso == "" then null else $iso end), outcome: $outcome, reason: $reason}') \
+        iso: (if $iso == "" then null else $iso end), outcome: $outcome, rc: $rc, reason: $reason}') \
       || { echo "quickfix-factory: report unavailable" >&2; return 1; }
     entries+=("$entry")
   done <<<"$passes_raw"
@@ -2257,7 +2265,8 @@ qff_report_json() (
                  else null end),
             cost_usd: (if $lastday then $s.run.cost_usd else null end),
             tokens: (if $lastday then $s.run.tokens else null end),
-            session_id: (if $lastday then $s.run.session_id else null end) } ]
+            session_id: (if $lastday then $s.run.session_id else null end),
+            timed_out: ($p.rc == "142") } ]
     | . as $rows
     | { since: $since, runs: $rows,
         totals: { runs: ($rows | length),
@@ -2266,7 +2275,8 @@ qff_report_json() (
                                  ({merged: 0, ready: 0, "needs-you": 0, unfinished: 0, running: 0, retrying: 0};
                                   if has($k) then .[$k] += 1 else . end)),
                   cost_usd: ([$rows[].cost_usd | numbers] | add // 0 | (. * 1e6 | round) / 1e6),
-                  wall_minutes: ([$rows[].wall_minutes | numbers] | add // 0) } }' \
+                  wall_minutes: ([$rows[].wall_minutes | numbers] | add // 0),
+                  timed_out: ([$rows[] | select(.timed_out)] | length) } }' \
     || { echo "quickfix-factory: report unavailable" >&2; return 1; }
 )
 

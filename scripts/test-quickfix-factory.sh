@@ -5253,6 +5253,12 @@ chmod 644 "$QFF_LOG_DIR/factory.log"
 printf '%s 08:00:00 pass: nothing eligible\n' "$TODAY" >"$QFF_LOG_DIR/factory.log"
 run_cli status --json
 assert_eq "$rc:$(sj '.last_pass')" "0:null" "status: a log with no pass summary -> last_pass null"
+# A summary of a run the alarm killed (rc=142): the rc is matched, never part of last_pass.
+printf '%s 08:20:00 pass: martinciu/ccpulse#547 outcome=needs-you rc=142 reason=run timed out\n' "$TODAY" >"$QFF_LOG_DIR/factory.log"
+run_cli status --json
+assert_eq "$rc:$(sj '.last_pass | [keys_unsorted, .issue, .outcome, .reason]')" \
+  '0:[["at","repo","issue","outcome","reason"],547,"needs-you","run timed out"]' \
+  "status: a timed-out summary (rc=142) is last_pass, still exactly {at, repo, issue, outcome, reason}"
 # A reason carries tool stderr, so it can hold a byte that isn't UTF-8: matching
 # is byte-wise, whatever the caller's locale, and that summary is still the last pass.
 {
@@ -5334,7 +5340,7 @@ assert_eq "$(rj 'keys')" '["runs","since","totals"]' "report: exactly the docume
 assert_eq "$(rj '[.runs[] | [.repo, .issue, .state, .outcome, .wall_minutes, .pr, .cost_usd]]')" \
   '[["martinciu/ccpulse",547,"done","merged",30,12,null],["martinciu/gruppo",93,"done","needs-you",20,null,null],["martinciu/gruppo",93,"done","ready",45,null,2.5],["martinciu/fitcat",7,"unfinished",null,null,null,null],["martinciu/fitcat",7,"done","needs-you",40,null,null],["martinciu/ccpulse",600,"unfinished",null,null,15,null]]' \
   "report: pairing (bounded by the next start), wall time, pr only from a merged reason or the latest row's record, cost only on the last same-day run"
-assert_eq "$(rj '.runs[0] | keys_unsorted')" '["repo","issue","started","ended","outcome","reason","state","attempts","wall_minutes","pr","cost_usd","tokens","session_id"]' "report: a row has exactly the documented fields"
+assert_eq "$(rj '.runs[0] | keys_unsorted')" '["repo","issue","started","ended","outcome","reason","state","attempts","wall_minutes","pr","cost_usd","tokens","session_id","timed_out"]' "report: a row has exactly the documented fields"
 assert_eq "$(rj '.runs[0] | [.started, .ended]')" '["2026-11-20T10:00:00+00:00","2026-11-20T10:30:00+00:00"]' "report: ISO stamps"
 assert_eq "$(rj '.runs[1] | [.reason, .pr]')" '["stopped — Step 1: see merged PR #77",null]' "report: a needs-you reason that mentions a merged PR gives no pr"
 assert_eq "$(rj '.runs[2] | [.tokens, .session_id]')" '[{"m":{"in":111,"out":7}},"s93"]' "report: tokens in = input + cache read + cache creation; session id"
@@ -5342,7 +5348,7 @@ assert_eq "$(rj '.runs[1] | [.tokens, .session_id]')" '[null,null]' "report: ear
 assert_eq "$(rj '.runs[0] | [.tokens, .session_id]')" '[null,null]' "report: a 0-byte run JSON -> nulls"
 assert_eq "$(rj '.runs[4] | [.cost_usd, .tokens]')" '[null,null]' "report: a non-object run JSON -> nulls"
 assert_eq "$(rj '.runs[3] | [.ended, .reason]')" '[null,null]' "report: unfinished -> ended/reason null"
-assert_eq "$(rj '.totals')" '{"runs":6,"by_outcome":{"merged":1,"ready":1,"needs-you":2,"unfinished":2,"running":0,"retrying":0},"cost_usd":2.5,"wall_minutes":135}' "report: totals"
+assert_eq "$(rj '.totals')" '{"runs":6,"by_outcome":{"merged":1,"ready":1,"needs-you":2,"unfinished":2,"running":0,"retrying":0},"cost_usd":2.5,"wall_minutes":135,"timed_out":0}' "report: totals"
 assert_eq "$after" "$before" "report: logs and state dir byte-identical"
 assert_eq "$(logf gh.log)" "" "report: no gh call at all"
 assert_eq "$(logf calls.log)" "" "report: no tmux / launchctl / any shimmed tool call"
@@ -5352,7 +5358,7 @@ run_cli report --since 2026-11-21 --json
 assert_eq "$(rj '[.runs[] | [.repo, .issue, .state]]')" '[["martinciu/fitcat",7,"unfinished"],["martinciu/fitcat",7,"done"],["martinciu/ccpulse",600,"unfinished"]]' "report: --since keeps only the starts on or after it"
 run_cli report --since 2026-12-01 --json
 assert_eq "$rc:$(rj '.runs')" "0:[]" "report: nothing in the window -> exit 0, no rows"
-assert_eq "$(rj '.totals')" '{"runs":0,"by_outcome":{"merged":0,"ready":0,"needs-you":0,"unfinished":0,"running":0,"retrying":0},"cost_usd":0,"wall_minutes":0}' "report: ... and all-zero totals with all six outcome keys"
+assert_eq "$(rj '.totals')" '{"runs":0,"by_outcome":{"merged":0,"ready":0,"needs-you":0,"unfinished":0,"running":0,"retrying":0},"cost_usd":0,"wall_minutes":0,"timed_out":0}' "report: ... and all-zero totals with all six outcome keys"
 
 # Running: the latest start of an issue, a live lock and a record that says running.
 qff_record_write martinciu/ccpulse 600 outcome=running
@@ -5600,7 +5606,7 @@ assert_eq "$(rows 554 '[.attempts, .wall_minutes, .cost_usd, .session_id]')" '[[
 assert_eq "$(rows 555 '[.state, .attempts, .wall_minutes]')" '[["unfinished",2,10]]' \
   "report: a resume with no summary and no live pass -> unfinished, the ended attempts' minutes"
 assert_eq "$(rj '.totals')" \
-  '{"runs":10,"by_outcome":{"merged":4,"ready":0,"needs-you":2,"unfinished":3,"running":0,"retrying":1},"cost_usd":19.5,"wall_minutes":161}' \
+  '{"runs":10,"by_outcome":{"merged":4,"ready":0,"needs-you":2,"unfinished":3,"running":0,"retrying":1},"cost_usd":19.5,"wall_minutes":161,"timed_out":0}' \
   "report: totals count retrying; a retry summary is no outcome"
 assert_eq "$after" "$before" "report resumes: logs and state byte-identical"
 mkdir -p "$QFF_STATE_DIR/lock"
@@ -5620,12 +5626,55 @@ assert_contains "$(grep 'martinciu/ccpulse#547' <<<"$out")" "merged        3   3
 assert_contains "$(grep 'martinciu/ccpulse#549' <<<"$out")" "retrying" "report text: RESULT says retrying"
 assert_contains "$out" "1 retrying" "report text: the totals line counts retrying"
 
+# Timed-out runs (#476): the alarm killed `claude -p` before it printed its JSON
+# (rc=142 in the summary, a 0-byte run file). The row says so, and so do the totals.
+: >"$QFF_LOG_DIR/runs.log"; : >"$QFF_LOG_DIR/factory.log"
+rm -f "${QFF_LOG_DIR:?}"/runs/* "${QFF_STATE_DIR:?}"/runs/*.json
+# 601: a first run killed by the alarm.
+log_start 09:00 601; log_pass 10:30 601 needs-you "run timed out" 142
+: >"$QFF_LOG_DIR/runs/$RDAY-martinciu__ccpulse-601.json"
+# 602: a run that ended on its own.
+log_start 11:00 602; log_pass 11:20 602 merged "merged PR #21"
+run_json 602 "" '{total_cost_usd:1.5, modelUsage:{m:{inputTokens:1,outputTokens:2}}, session_id:"s602"}'
+# 603: a resume killed by the alarm: the first run's file is priced, the resume's is 0 bytes.
+log_start 12:00 603; log_pass 12:10 603 retry; log_resume 12:40 603; log_pass 14:10 603 needs-you "run timed out" 142
+run_json 603 "" '{total_cost_usd:2, modelUsage:{m:{inputTokens:1,outputTokens:1}}, session_id:"s603"}'
+: >"$QFF_LOG_DIR/runs/$RDAY-martinciu__ccpulse-603.r1.json"
+# 604: two claims on one day, the first timed out: the flag comes from the summary, not the run files.
+log_start 15:00 604; log_pass 16:30 604 needs-you "run timed out" 142
+log_start 17:00 604; log_pass 17:10 604 ready "ready to merge"
+run_json 604 "" '{total_cost_usd:0.25, session_id:"s604"}'
+# 605: no summary at all.
+log_start 18:00 605
+
+before=$(rsnap); run_cli report --since 2026-11-20 --json; after=$(rsnap)
+assert_eq "$rc" "0" "report timed out: exit 0"
+assert_eq "$(rows 601 '[.state, .outcome, .reason, .timed_out, .cost_usd, .tokens, .wall_minutes]')" \
+  '[["done","needs-you","run timed out",true,null,null,90]]' \
+  "report: an rc=142 summary and a 0-byte run file -> timed_out true, cost and tokens null"
+assert_eq "$(rows 602 '[.state, .outcome, .pr, .timed_out, .cost_usd, .tokens, .session_id]')" \
+  '[["done","merged",21,false,1.5,{"m":{"in":1,"out":2}},"s602"]]' \
+  "report: a run that ended on its own reads as before, timed_out false"
+assert_eq "$(rows 603 '[.attempts, .state, .outcome, .timed_out, .cost_usd, .tokens, .wall_minutes]')" \
+  '[[2,"done","needs-you",true,2,{"m":{"in":1,"out":1}},100]]' \
+  "report: a resume killed by the alarm -> timed_out true, the earlier attempt's cost kept"
+assert_eq "$(rows 604 '[.state, .outcome, .timed_out, .cost_usd]')" \
+  '[["done","needs-you",true,null],["done","ready",false,0.25]]' \
+  "report: an earlier same-day claim that timed out is timed_out too (from its summary, not the run files)"
+assert_eq "$(rows 605 '[.state, .timed_out]')" '[["unfinished",false]]' "report: an unfinished row -> timed_out false"
+assert_eq "$(rj '[.runs[] | [(.timed_out | type), (keys_unsorted | last)]] | unique')" '[["boolean","timed_out"]]' \
+  "report: every row carries timed_out, a boolean, as its last key"
+assert_eq "$(rj '.totals')" \
+  '{"runs":6,"by_outcome":{"merged":1,"ready":1,"needs-you":3,"unfinished":1,"running":0,"retrying":0},"cost_usd":3.75,"wall_minutes":310,"timed_out":3}' \
+  "report: the totals count the timed-out rows; their unknown cost is not in cost_usd"
+assert_eq "$after" "$before" "report timed out: logs and state byte-identical"
+
 # Fresh machine: no state dir, no logs.
 rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
 run_cli report --json
 assert_eq "$rc" "0" "report: fresh machine (no state, no logs) -> exit 0"
 assert_eq "$(rj '.runs')" "[]" "report: fresh machine -> no rows"
-assert_eq "$(rj '.totals')" '{"runs":0,"by_outcome":{"merged":0,"ready":0,"needs-you":0,"unfinished":0,"running":0,"retrying":0},"cost_usd":0,"wall_minutes":0}' "report: fresh machine -> all-zero totals"
+assert_eq "$(rj '.totals')" '{"runs":0,"by_outcome":{"merged":0,"ready":0,"needs-you":0,"unfinished":0,"running":0,"retrying":0},"cost_usd":0,"wall_minutes":0,"timed_out":0}' "report: fresh machine -> all-zero totals"
 assert_true "report: ... and it creates neither the state nor the log dir" test ! -e "$QFF_STATE_DIR" -a ! -e "$QFF_LOG_DIR"
 run_cli report
 assert_eq "$rc" "0" "report text: fresh machine -> exit 0"
