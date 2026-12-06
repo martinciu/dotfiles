@@ -40,8 +40,9 @@
 #            checkout fast-forwarded (a new branch only; a failed pull is
 #            logged, never fatal) and the worktree;
 #         7. claude -p "/mc:factory <n>" in the worktree, under an alarm;
-#         8. the issue's comments and edit history are checked again: input
-#            from anyone untrusted since the claim → factory:needs-you,
+#         8. the issue's comments and edit history, and (public repos) the
+#            comments and reviews on the run's verified PR, are checked again:
+#            input from anyone untrusted since the claim → factory:needs-you,
 #            whatever the run said; then an infrastructure failure (an API
 #            error, actions auto mode couldn't check, a Manual-mode start) →
 #            factory:retry, no comment, no tmux: the issue waits out a
@@ -424,6 +425,11 @@ judge_run() {
   # since the claim may have steered it. Whatever the run said, the owner
   # takes over.
   if ! out=$(untrusted_reason); then reason=$out; return 0; fi
+  # On a public repo anyone can comment on or review the run's PR (only the
+  # one gh verified as this run's: a PR the run merely named is never read).
+  if [[ -n $pr ]] && ! out=$(qff_pr_comment_reason "$repo" "$pr"); then
+    reason="untrusted input since claim: ${out:-PR comments unavailable}"; return 0
+  fi
   # An infrastructure failure (an API error, actions auto mode couldn't
   # check, a Manual-mode start) is waited out, not handed over. Never a clean
   # merge-ready run: qff_infra_reason says no to it.
