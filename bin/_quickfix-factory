@@ -38,6 +38,18 @@
 #                                  PR comment, review comment and review is by
 #                                  the owner or a trusted commenter; else rc 1 +
 #                                  reason (fails closed)
+#   qff_lock_reason <owner/repo> <n>
+#                                  rc 0 silent when the issue's conversation is
+#                                  locked; else rc 1 + reason: issue unlocked, or
+#                                  lock unavailable (fails closed)
+#   qff_issue_lock <owner/repo> <n>
+#                                  lock the conversation and note it in the run
+#                                  record (locked=1); rc 0 silent when it is
+#                                  locked on return, else rc 1 + reason
+#   qff_issue_unlock <owner/repo> <n>
+#                                  unlock it again, only when the run record
+#                                  says locked=1; rc 0 silent, rc 1 when it
+#                                  could not be unlocked (record keeps locked=1)
 #   qff_skip_reason <owner/repo> <n> <checkout> <issue_json>
 #                                  rc 0, silent: eligible; else rc 1 + reason
 #   qff_queue_walk [--all] [--issue <owner/repo>#<n>]
@@ -921,7 +933,9 @@ _qff_record_path() {
 # into a filter). The file is replaced atomically (temp file + mv), so a
 # reader never sees half a record. rc 1 (stderr says why, nothing written)
 # for a bad id, an unknown field, an outcome other than running / needs-you /
-# ready / merged, or an existing record that isn't a JSON object.
+# ready / merged, a locked other than 1 or empty (1 = the factory locked the
+# issue's conversation and must unlock it), or an existing record that isn't a
+# JSON object.
 qff_record_write() {
   local repo="${1-}" n="${2-}" f kv k v json tmp
   local -a named=()
@@ -933,11 +947,14 @@ qff_record_write() {
     if [[ $kv != *=* ]]; then echo "qff_record_write: not key=value: $kv" >&2; return 1; fi
     k=${kv%%=*} v=${kv#*=}
     case $k in
-      checkout | project | branch | worktree | session_id | pr | started | outcome | bead) ;;
+      checkout | project | branch | worktree | session_id | pr | started | outcome | bead | locked) ;;
       *) echo "qff_record_write: unknown field: $k" >&2; return 1 ;;
     esac
     if [[ $k == outcome && ! $v =~ ^(running|needs-you|ready|merged)$ ]]; then
       echo "qff_record_write: bad outcome: $v" >&2; return 1
+    fi
+    if [[ $k == locked && ! $v =~ ^1?$ ]]; then
+      echo "qff_record_write: bad locked: $v" >&2; return 1
     fi
     named+=(--arg "$k" "$v")
   done
@@ -981,6 +998,72 @@ qff_record_delete() {
   local f
   f=$(_qff_record_path "${1-}" "${2-}") || return 1
   rm -f -- "$f" 2>/dev/null || return 1
+  return 0
+}
+
+# ─── locking an issue's conversation ─────────────
+
+# Print the lock state of <owner/repo>#<n>: "true" or "false" (rc 0). rc 1 and
+# nothing for a bad slug / number, a failed call or any other answer (empty,
+# null, an error page): that is "can't tell", never locked and never unlocked.
+_qff_issue_locked() {
+  local repo="${1-}" n="${2-}" out
+  if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]+$ ]]; then return 1; fi
+  if ! out=$(gh api "repos/$repo/issues/$n" --jq .locked 2>/dev/null </dev/null); then return 1; fi
+  case $out in
+    true | false) printf '%s\n' "$out"; return 0 ;;
+  esac
+  return 1
+}
+
+# rc 0 and silent when the conversation of <owner/repo>#<n> is locked. Else
+# rc 1 + one reason: "issue unlocked" (it reads false) or "lock unavailable"
+# (the state can't be read, or bad arguments: an unreadable state is never
+# taken for locked).
+qff_lock_reason() {
+  local state
+  if ! state=$(_qff_issue_locked "${1-}" "${2-}"); then echo "lock unavailable"; return 1; fi
+  if [[ $state != true ]]; then echo "issue unlocked"; return 1; fi
+  return 0
+}
+
+# Lock the conversation of <owner/repo>#<n>, so nobody can add (or delete)
+# a comment while a run may read it. rc 0 and silent when it is locked on
+# return. An issue already locked is left alone (rc 0): the lock isn't the
+# factory's and the run record is not marked. Else rc 1 + one reason: "lock
+# unavailable" (the state can't be read, or bad arguments: nothing is locked
+# blind) or "lock failed" (the record can't be written, the call fails, or the
+# issue doesn't read locked afterwards). The record says locked=1 before the
+# call and keeps it on a failure, so the unlock that follows is idempotent.
+qff_issue_lock() {
+  local repo="${1-}" n="${2-}" state
+  if ! state=$(_qff_issue_locked "$repo" "$n"); then echo "lock unavailable"; return 1; fi
+  if [[ $state == true ]]; then return 0; fi
+  if ! qff_record_write "$repo" "$n" locked=1; then echo "lock failed"; return 1; fi
+  if ! gh api "repos/$repo/issues/$n/lock" -X PUT >/dev/null 2>&1 </dev/null; then
+    echo "lock failed"; return 1
+  fi
+  if ! state=$(_qff_issue_locked "$repo" "$n") || [[ $state != true ]]; then
+    echo "lock failed"; return 1
+  fi
+  return 0
+}
+
+# Unlock the conversation of <owner/repo>#<n>, only when its run record says
+# locked=1 (an issue found locked is never unlocked): rc 0, nothing called,
+# when there is no record, it is unreadable or the field is empty. Otherwise
+# the unlock call, then the state read back: rc 0 only when it reads false, and
+# then locked is cleared in the record (a failure to clear is logged). rc 1
+# when the call fails or the issue doesn't read unlocked; the record keeps
+# locked=1, so a later unlock retries. Always silent.
+qff_issue_unlock() {
+  local repo="${1-}" n="${2-}" state
+  if [[ $(qff_record_get "$repo" "$n" locked 2>/dev/null) != 1 ]]; then return 0; fi
+  if ! gh api "repos/$repo/issues/$n/lock" -X DELETE >/dev/null 2>&1 </dev/null; then return 1; fi
+  if ! state=$(_qff_issue_locked "$repo" "$n") || [[ $state != false ]]; then return 1; fi
+  if ! qff_record_write "$repo" "$n" locked= 2>/dev/null; then
+    qff_log "unlock $repo#$n: record update failed"
+  fi
   return 0
 }
 

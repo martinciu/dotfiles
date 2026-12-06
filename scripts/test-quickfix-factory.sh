@@ -154,6 +154,16 @@ fi
 #                       → $SHIM/reviews-<pr>.json as is, else [] (reviews.fail)
 #        repo view <repo> --json visibility --jq .visibility
 #                       → $SHIM/visibility, else PUBLIC (visibility.fail)
+#        api repos/<repo>/issues/<n> --jq .locked (the lock state, printed as is)
+#                       → $SHIM/locked-<n>, else $SHIM/locked (the world's
+#                          default, like issue-state.json), else false
+#                          (locked.fail)
+#        api repos/<repo>/issues/<n>/lock -X PUT
+#                       → writes true to $SHIM/locked-<n> (lock.fail; lock.noop
+#                          succeeds without changing the state)
+#        api repos/<repo>/issues/<n>/lock -X DELETE
+#                       → writes false to $SHIM/locked-<n> (unlock.fail;
+#                          unlock.noop succeeds without changing the state)
 #        anything else  → exit 99 (extend the shim when a task needs more)
 #   sesh list -c -j     → $SHIM/sesh.json              (sesh.fail)
 #   bd -C <dir> status  → exit 0 unless <dir> is listed in $SHIM/bd.fail
@@ -337,6 +347,25 @@ case "$1 $2" in
                    if [ -f "$d/comments-$n.json" ]; then cat "$d/comments-$n.json"
                    elif [ -f "$d/comments.json" ]; then cat "$d/comments.json"
                    else echo '[]'; fi ;;
+  "api repos/"*/issues/*/lock)
+                   n=${2%/lock}; n=${n##*/}
+                   case $A in
+                     *" -X PUT "*)    [ -e "$d/lock.fail" ] && die "HTTP 403"
+                                      [ -e "$d/lock.noop" ] || echo true >"$d/locked-$n" ;;
+                     *" -X DELETE "*) [ -e "$d/unlock.fail" ] && die "HTTP 403"
+                                      [ -e "$d/unlock.noop" ] || echo false >"$d/locked-$n" ;;
+                     *) echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
+                   esac ;;
+  "api repos/"*/issues/*)
+                   case $A in
+                     *" --jq .locked "*) ;;
+                     *) echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
+                   esac
+                   [ -e "$d/locked.fail" ] && die "HTTP 502"
+                   n=${2##*/}
+                   if [ -f "$d/locked-$n" ]; then cat "$d/locked-$n"
+                   elif [ -f "$d/locked" ]; then cat "$d/locked"
+                   else echo false; fi ;;
   *)               echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
 esac
 SHIM
@@ -1587,7 +1616,8 @@ clear_fixtures() {
     "${SHIM:?}"/issue-live-*.json "${SHIM:?}/repo-name" "${SHIM:?}/gh.hook" \
     "${SHIM:?}/repo-name.rc" "${SHIM:?}/issue-state.rc" \
     "${SHIM:?}"/review-comments*.json "${SHIM:?}"/reviews*.json "${SHIM:?}/visibility" \
-    "${SHIM:?}/ccpulse.json" "${SHIM:?}/ccpulse.out" "${SHIM:?}/ccpulse.sleep" "${SHIM:?}/ccpulse.fork"
+    "${SHIM:?}/ccpulse.json" "${SHIM:?}/ccpulse.out" "${SHIM:?}/ccpulse.sleep" "${SHIM:?}/ccpulse.fork" \
+    "${SHIM:?}"/locked-* "${SHIM:?}"/*.noop
 }
 # claimed_issue → the world's default live issue: open, a claimed quick-fix
 # (what the gate re-reads); per-issue issue-state-<n>.json still wins.
@@ -5127,6 +5157,94 @@ else
 fi
 
 rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
+
+# ─── section: issue lock ────────────────────
+echo
+echo "issue lock"
+
+new_world
+LR=martinciu/ccpulse
+lr() { qff_lock_reason $LR 547; }
+lk() { qff_issue_lock $LR 547; }
+ul() { qff_issue_unlock $LR 547; }
+lstate() { cat "$SHIM/locked-547" 2>/dev/null; }
+lrec() { qff_record_get $LR 547 locked 2>/dev/null; }
+lworld() { clear_fixtures; reset_logs; rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"; }
+
+# qff_lock_reason
+out=$(lr); rc=$?
+assert_eq "$rc:$out" "1:issue unlocked" "lock reason: an unlocked issue -> 'issue unlocked'"
+assert_contains "$(logf gh.log)" "api repos/martinciu/ccpulse/issues/547 --jq .locked" "lock reason: reads .locked of the issue"
+echo true >"$SHIM/locked-547"; out=$(lr); rc=$?
+assert_eq "$rc:$out" "0:" "lock reason: a locked issue -> clean (rc 0, silent)"
+for bad in null '' 'True' '<html>'; do
+  printf '%s\n' "$bad" >"$SHIM/locked-547"; out=$(lr); rc=$?
+  assert_eq "$rc:$out" "1:lock unavailable" "lock reason: the answer '$bad' -> 'lock unavailable' (never locked)"
+done
+lworld; touch "$SHIM/locked.fail"; out=$(lr); rc=$?
+assert_eq "$rc:$out" "1:lock unavailable" "lock reason: the read fails -> 'lock unavailable'"
+lworld
+out=$(qff_lock_reason martinciu 547); rc=$?
+assert_eq "$rc:$out" "1:lock unavailable" "lock reason: a bad repo -> 'lock unavailable'"
+out=$(qff_lock_reason $LR 5x); rc=$?
+assert_eq "$rc:$out" "1:lock unavailable" "lock reason: a bad number -> 'lock unavailable'"
+assert_eq "$(logf gh.log)" "" "lock reason: bad arguments never reach gh"
+
+# qff_issue_lock
+lworld
+# The record must say locked=1 by the time the lock call is made.
+printf '#!/opt/homebrew/bin/bash\ncase " $* " in *" -X PUT "*) cp "%s" "%s" 2>/dev/null ;; esac\n' \
+  "$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json" "$SHIM/rec-at-put.json" >"$SHIM/gh.hook"; chmod +x "$SHIM/gh.hook"
+out=$(lk); rc=$?
+assert_eq "$rc:$out" "0:" "lock: an unlocked issue -> locked (rc 0, silent)"
+assert_eq "$(lstate)" "true" "lock: ... the issue is locked"
+assert_eq "$(lrec)" "1" "lock: ... the record says locked=1"
+assert_eq "$(jq -r .locked "$SHIM/rec-at-put.json" 2>/dev/null)" "1" "lock: the record is written before the lock call"
+assert_eq "$(grep -c -- '--jq .locked' "$SHIM/gh.log")" "2" "lock: the state is read before the call and read back after it"
+assert_contains "$(logf gh.log)" "api repos/martinciu/ccpulse/issues/547/lock -X PUT" "lock: PUT on the lock endpoint"
+lworld; echo true >"$SHIM/locked-547"; out=$(lk); rc=$?
+assert_eq "$rc:$out" "0:" "lock: an issue someone already locked -> rc 0"
+assert_not_contains "$(logf gh.log)" "/lock" "lock: ... no lock call"
+assert_eq "$(lrec)" "" "lock: ... and no locked=1 (the lock isn't the factory's)"
+lworld; touch "$SHIM/locked.fail"; out=$(lk); rc=$?
+assert_eq "$rc:$out" "1:lock unavailable" "lock: the state can't be read -> 'lock unavailable'"
+assert_not_contains "$(logf gh.log)" "/lock" "lock: ... nothing is locked blind"
+lworld; touch "$SHIM/lock.fail"; out=$(lk); rc=$?
+assert_eq "$rc:$out" "1:lock failed" "lock: the lock call fails -> 'lock failed'"
+assert_eq "$(lrec)" "1" "lock: ... locked=1 stays, so the unlock still runs"
+lworld; touch "$SHIM/lock.noop"; out=$(lk); rc=$?
+assert_eq "$rc:$out" "1:lock failed" "lock: the call succeeds but the issue still reads unlocked -> 'lock failed'"
+lworld; mkdir -p "$QFF_STATE_DIR"; : >"$QFF_STATE_DIR/runs"   # a file where the records dir goes
+out=$(lk 2>/dev/null); rc=$?
+assert_eq "$rc:$out" "1:lock failed" "lock: the record can't be written -> 'lock failed'"
+assert_not_contains "$(logf gh.log)" "/lock" "lock: ... and no lock nobody would remember"
+lworld
+out=$(qff_issue_lock martinciu 547); rc=$?
+assert_eq "$rc:$out" "1:lock unavailable" "lock: a bad repo -> 'lock unavailable'"
+
+# qff_issue_unlock
+lworld; echo true >"$SHIM/locked-547"; out=$(ul); rc=$?
+assert_eq "$rc:$out" "0:" "unlock: no run record -> nothing to do"
+assert_eq "$(logf gh.log)" "" "unlock: ... gh is not called"
+qff_record_write $LR 547 outcome=running; reset_logs; out=$(ul); rc=$?
+assert_eq "$rc:$(logf gh.log)" "0:" "unlock: a record without locked=1 -> nothing to do (an owner's lock stays)"
+assert_eq "$(lstate)" "true" "unlock: ... the issue stays locked"
+qff_record_write $LR 547 locked=1; reset_logs; out=$(ul); rc=$?
+assert_eq "$rc:$out" "0:" "unlock: locked=1 -> unlocked (rc 0, silent)"
+assert_contains "$(logf gh.log)" "api repos/martinciu/ccpulse/issues/547/lock -X DELETE" "unlock: DELETE on the lock endpoint"
+assert_eq "$(lstate):$(lrec)" "false:" "unlock: ... the issue is unlocked and locked is cleared in the record"
+for f in unlock.fail unlock.noop locked.fail; do
+  lworld; echo true >"$SHIM/locked-547"; qff_record_write $LR 547 outcome=running locked=1; touch "$SHIM/$f"
+  out=$(ul); rc=$?
+  assert_eq "$rc:$out:$(lrec)" "1::1" "unlock: $f -> rc 1, silent, locked=1 kept for a retry"
+done
+lworld; qff_record_write $LR 547 outcome=running locked=1; out=$(ul); rc=$?   # never actually locked
+assert_eq "$rc:$(lstate):$(lrec)" "0:false:" "unlock: locked=1 on an issue that isn't locked -> a no-op unlock, cleared"
+
+# the record field
+lworld
+out=$(qff_record_write $LR 547 locked=2 2>&1); rc=$?
+assert_eq "$rc:$out" "1:qff_record_write: bad locked: 2" "record: locked takes 1 or nothing"
 
 # ─── sections end here — append new sections ABOVE this line ──
 
