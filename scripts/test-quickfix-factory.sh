@@ -4226,6 +4226,283 @@ assert_contains "$(logf gh.log)" "issue view 547 -R martinciu/ccpulse --json num
 assert_not_contains "$(logf gh.log)" "--label quick-fix" "pass: --issue skips the search"
 assert_contains "$(logf gh.log)" "--add-label factory:working" "pass: --issue claims it"
 
+# ── infrastructure retry (#454): the waiting retry and the resume ──
+# A retry waits in its run record (outcome retry) and on the issue
+# (factory:retry); every pass looks at it before the queue.
+RSID=11111111-2222-3333-4444-555555555555
+NSID=22222222-3333-4444-5555-666666666666
+WAITING='{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:retry"}]}'
+WNOW=$(date +%s)
+R1="$QFF_LOG_DIR/runs/$TODAY-martinciu__ccpulse-547.r1.json"
+# waiting_retry <attempts> <retry_at> → the record and the issue as a retry
+# hand-off leaves them.
+waiting_retry() {
+  qff_record_write martinciu/ccpulse 547 checkout="$CCO" project=ccpulse started="$(date +%s)" outcome=retry \
+    branch=547 bead=ccpulse-547 worktree="$CWT" session_id="$RSID" pr= attempts="$1" retry_at="$2" infra="$IR"
+  printf '%s' "$WAITING" >"$SHIM/issue-state-547.json"
+}
+# claimed_during_run → once the resume runs, GitHub shows the re-claim
+# (factory:working, factory:retry gone): what the merge gate re-reads.
+claimed_during_run() {
+  printf '%s' '{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:working"}]}' >"$SHIM/issue-state.claimed"
+  during_run "cp '$SHIM/issue-state.claimed' '$SHIM/issue-state-547.json'"
+}
+# live_547 <state> [label …] → the queue's live re-read of #547.
+live_547() {
+  local state=$1
+  shift
+  issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T00:00:00Z "$@" | jq -c --arg s "$state" '.state = $s' \
+    >"$SHIM/issue-live-547.json"
+}
+
+# Before retry_at: one cooldown line and the pass ends (the queue isn't read).
+cli_reset; waiting_retry 1 $((WNOW + 600)); run_cli
+assert_eq "$rc" "0" "cooldown: exit 0"
+assert_contains "$(flog)" "pass: cooldown until $(date -r $((WNOW + 600)) +%H:%M) $EM martinciu/ccpulse#547 resumes then (attempt 2 of 3)" \
+  "cooldown: retry_at's HH:MM and the next attempt of the ladder"
+assert_contains "$(logf gh.log)" "issue view 547 -R martinciu/ccpulse --json state,labels" "cooldown: the issue is re-read"
+assert_not_contains "$(logf gh.log)" "--label quick-fix" "cooldown: queue not read"
+assert_not_contains "$(logf gh.log)" "issue edit" "cooldown: no label touched"
+assert_eq "$(logf claude.log)" "" "cooldown: no run"
+assert_eq "$(logf ccpulse.log)" "" "cooldown: no quota check"
+assert_eq "$(rec outcome)" "retry" "cooldown: still waiting"
+assert_eq "$out" "" "cooldown: no summary"
+
+# Due: the quota, the trust checks, the re-claim, then the resume itself.
+cli_reset; waiting_retry 1 $((WNOW - 1)); claimed_during_run
+claude_says $'resumed\nFACTORY: merge-ready PR #12'
+run_cli
+assert_eq "$rc" "0" "resume: exit 0"
+assert_eq "$(logf claude.log)" "argv: [-p] [--resume] [$RSID] [/mc:factory 547 resume] [--permission-mode] [auto] [--output-format] [json]" \
+  "resume: exact argv"
+assert_eq "$(tail -n1 "$SHIM/claude-cwd.log")" "$CWT_P" "resume: runs in the record's worktree"
+assert_true "resume: a stamped runs.log resume line" \
+  grep -Eqx "$TODAY [0-9]{2}:[0-9]{2}:[0-9]{2} resume martinciu/ccpulse#547" "$QFF_LOG_DIR/runs.log"
+assert_not_contains "$(cat "$QFF_LOG_DIR/runs.log" 2>/dev/null)" "start martinciu/ccpulse#547" "resume: no start line (never a cap slot)"
+assert_true "resume: .r1.json written" test -s "$R1"
+assert_true "resume: no first-run JSON" test ! -e "$RUNJSON"
+assert_true "resume: the quota was checked" test -s "$SHIM/ccpulse.log"
+assert_order "resume: re-claim order" "--add-label factory:working" "--remove-label factory:retry" "claude -p --resume"
+assert_not_contains "$(logf wt.log)" "switch" "resume: no new worktree"
+assert_not_contains "$(logf gh.log)" "--label quick-fix" "resume: the queue isn't read"
+assert_contains "$(logf gh.log)" "pr merge 12" "resume: merged through the gate"
+assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" "resume: merge-ready -> the gate and merge as today"
+
+# A resume that stops: the usual needs-you, tmux on the recorded session (the
+# JSON's session_id "x" is no UUID, so the record keeps its own).
+cli_reset; waiting_retry 1 $((WNOW - 1)); claude_says "FACTORY: stopped $EM Step 3: x"; run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=stopped $EM Step 3: x" "resume stops: needs-you as today"
+assert_contains "$(comments)" "quickfix-factory: stopped $EM Step 3: x" "resume stops: the comment"
+assert_contains "$(logf s.log)" "S_CLAUDE_CMD=claude --resume $RSID" "resume stops: tmux resumes the recorded session"
+assert_eq "$(rec session_id)" "$RSID" "resume stops: a non-UUID session_id in the JSON is ignored"
+assert_order "resume stops: factory:needs-you, then factory:working off" "--add-label factory:needs-you" "--remove-label factory:working"
+cli_reset; waiting_retry 1 $((WNOW - 1)); claude_says "FACTORY: stopped $EM Step 3: x" ".session_id = \"$NSID\""; run_cli
+assert_eq "$(rec session_id)" "$NSID" "resume: a different session id in the JSON -> recorded"
+assert_contains "$(logf s.log)" "S_CLAUDE_CMD=claude --resume $NSID" "resume: ... and the tmux session resumes that one"
+
+# The claim's day names the files, so a resume after midnight writes next to its claim's.
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 started=$((WNOW - 86400))
+claude_says "FACTORY: stopped $EM Step 3: x"; run_cli
+assert_true "resume: the claim's day names the file (yesterday's .r1.json)" \
+  test -s "$QFF_LOG_DIR/runs/$YESTERDAY-martinciu__ccpulse-547.r1.json"
+assert_true "resume: ... and its .r1.err" test -e "$QFF_LOG_DIR/runs/$YESTERDAY-martinciu__ccpulse-547.r1.err"
+# k counts this claim's resume lines: after its latest start, exact issue only.
+cli_reset; waiting_retry 1 $((WNOW - 1)); claude_says "FACTORY: stopped $EM Step 3: x"
+mkdir -p "$QFF_LOG_DIR"
+printf '%s\n' "$TODAY 08:00:00 start martinciu/ccpulse#547" "$TODAY 08:30:00 resume martinciu/ccpulse#547" \
+  "$TODAY 08:40:00 resume martinciu/ccpulse#547" "$TODAY 09:00:00 start martinciu/ccpulse#547" \
+  "$TODAY 09:30:00 resume martinciu/ccpulse#547" "$TODAY 09:31:00 resume martinciu/ccpulse#54" \
+  "$TODAY 09:32:00 start martinciu/ccpulse#5470" >"$QFF_LOG_DIR/runs.log"
+run_cli
+assert_true "resume: the 2nd resume of this claim writes .r2.json" test -s "$QFF_LOG_DIR/runs/$TODAY-martinciu__ccpulse-547.r2.json"
+assert_true "resume: ... not .r1.json" test ! -e "$R1"
+assert_true "resume: ... not .r3.json" test ! -e "$QFF_LOG_DIR/runs/$TODAY-martinciu__ccpulse-547.r3.json"
+
+# The ladder: the 3rd failure pauses the factory, the issue keeps waiting; after
+# the unpause it resumes at once, and one more failure pauses again.
+cli_reset; waiting_retry 2 $((WNOW - 1)); printf 1 >"$SHIM/claude.rc"; claude_says 'x' "$UNCH"; run_cli
+assert_eq "$rc" "0" "ladder: the 3rd failure -> exit 0"
+assert_true "ladder: 3rd failure pauses" test -e "$QFF_STATE_DIR/pause"
+assert_eq "$(rec outcome)|$(rec attempts)" "retry|3" "ladder: issue keeps waiting"
+assert_eq "$(summary)" "$P outcome=retry rc=1 reason=$IR; factory paused (attempt 3 of 3)" "ladder: summary"
+assert_eq "$(sed -n 1p "$SHIM/osascript.args" 2>/dev/null)" "quick-fix factory paused" "ladder: the pause notification"
+assert_order "ladder: factory:retry off at the re-claim, back on, then factory:working off" \
+  "--remove-label factory:retry" "--add-label factory:retry" "--remove-label factory:working"
+reset_logs; run_cli
+assert_eq "$(logf claude.log)" "" "ladder: paused -> no resume"
+assert_contains "$(flog)" "pass: paused" "ladder: ... the pause brake"
+rm -f "$QFF_STATE_DIR/pause"; reset_logs; run_cli
+assert_contains "$(logf claude.log)" "[--resume]" "ladder: unpaused -> resumes at once"
+assert_true "ladder: after unpause, one more failure pauses again" test -e "$QFF_STATE_DIR/pause"
+assert_eq "$(rec attempts)" "4" "ladder: counter not reset"
+assert_contains "$(summary)" "; factory paused (attempt 4 of 3)" "ladder: ... attempt 4"
+
+# Untrusted input before a due resume: the owner takes over, nothing runs.
+cli_reset; waiting_retry 1 $((WNOW - 1)); set_comments 547 bob; run_cli
+assert_eq "$rc" "0" "untrusted before resume: exit 0"
+assert_eq "$(logf claude.log)" "" "untrusted before resume: no run"
+assert_contains "$(comments)" "untrusted input since claim: comment by bob" "untrusted before resume: needs-you"
+assert_contains "$(logf gh.log)" "--remove-label factory:retry" "untrusted before resume: retry label off"
+assert_order "untrusted before resume: factory:needs-you, then factory:retry off" \
+  "--add-label factory:needs-you" "--remove-label factory:retry"
+assert_not_contains "$(logf gh.log)" "--add-label factory:working" "untrusted before resume: not re-claimed"
+assert_not_contains "$(logf gh.log)" "--remove-label factory:working" "untrusted before resume: factory:working never touched"
+assert_contains "$(logf s.log)" "S_CLAUDE_CMD=claude --resume $RSID" "untrusted before resume: tmux resumes the session"
+assert_eq "$(rec outcome)" "needs-you" "untrusted before resume: record needs-you"
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=untrusted input since claim: comment by bob" \
+  "untrusted before resume: summary (no run: rc=-)"
+assert_not_contains "$(logf gh.log)" "--label quick-fix" "untrusted before resume: the pass ends there (no queue)"
+cli_reset; waiting_retry 1 $((WNOW - 1)); set_graphql ".userContentEdits.nodes = [{editor: $(actor mallory)}]"; run_cli
+assert_contains "$(comments)" "untrusted input since claim: edited by mallory" "untrusted edit before resume: needs-you"
+assert_eq "$(logf claude.log)" "" "untrusted edit before resume: no run"
+# factory:needs-you can't be added: factory:retry stays (an unlabelled issue
+# would be queued again), the record is needs-you all the same.
+cli_reset; waiting_retry 1 $((WNOW - 1)); set_comments 547 bob; touch "$SHIM/add-label.factory:needs-you.fail"; run_cli
+assert_eq "$rc" "0" "needs-you label fails before resume: exit 0"
+assert_not_contains "$(logf gh.log)" "--remove-label factory:retry" "needs-you label fails before resume: factory:retry kept"
+assert_eq "$(rec outcome)" "needs-you" "needs-you label fails before resume: record needs-you (no second comment later)"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM factory:needs-you not added; factory:retry kept" \
+  "needs-you label fails before resume: logged"
+
+# Closed, or factory:retry removed by hand: the retry is dropped, the queue
+# is read the same pass (the live re-read skips #547 itself).
+cli_reset; waiting_retry 1 $((WNOW + 600))
+printf '%s' '{"state":"CLOSED","labels":[{"name":"factory:retry"}]}' >"$SHIM/issue-state-547.json"
+live_547 CLOSED factory:retry
+run_cli
+assert_eq "$rc" "0" "drop: closed -> exit 0"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=- reason=retry dropped: closed" "drop: closed"
+assert_contains "$out" "$P outcome=needs-you rc=- reason=retry dropped: closed" "drop: ... the summary on stdout too"
+assert_eq "$(rec outcome)" "needs-you" "drop: record needs-you"
+assert_contains "$(logf gh.log)" "--label quick-fix" "drop: the queue is read the same pass"
+assert_contains "$(flog)" "skip: martinciu/ccpulse#547 $EM issue CLOSED" "drop: ... which skips the closed issue"
+assert_contains "$(flog)" "pass: nothing eligible" "drop: ... to its end"
+assert_not_contains "$(logf gh.log)" "issue edit" "drop: no label touched"
+assert_eq "$(comments)" "" "drop: no comment"
+assert_eq "$(logf osascript.args)" "" "drop: no notification"
+assert_eq "$(logf s.log)" "" "drop: no tmux"
+assert_eq "$(logf claude.log)" "" "drop: no run"
+cli_reset; waiting_retry 1 $((WNOW + 600))
+printf '%s' '{"state":"OPEN","labels":[]}' >"$SHIM/issue-state-547.json"; live_547 OPEN
+run_cli
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=- reason=retry dropped: label removed" "drop: label removed"
+assert_eq "$(rec outcome)" "needs-you" "drop: label removed -> record needs-you"
+assert_not_contains "$(logf gh.log)" "issue edit" "drop: label removed -> nothing claimed"
+# The drop can't be recorded: the factory failed (exit 1), the queue waits.
+cli_reset; waiting_retry 1 $((WNOW + 600))
+printf '%s' '{"state":"OPEN","labels":[]}' >"$SHIM/issue-state-547.json"; live_547 OPEN
+chmod 555 "$QFF_STATE_DIR/runs"; run_cli; chmod 755 "$QFF_STATE_DIR/runs"
+assert_eq "$rc" "1" "drop: the record can't be written -> exit 1"
+assert_not_contains "$(flog)" "retry dropped" "drop: ... no summary (the next pass tries again)"
+assert_not_contains "$(logf gh.log)" "--label quick-fix" "drop: ... the queue isn't read"
+
+# Still factory:working (factory:retry wasn't added, or factory:working didn't
+# come off, and orphan recovery's search lags): neither dropped nor resumed.
+cli_reset; waiting_retry 1 $((WNOW - 1))
+printf '%s' '{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:working"}]}' >"$SHIM/issue-state-547.json"
+run_cli
+assert_eq "$rc" "0" "still factory:working: exit 0"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 still factory:working $EM left to orphan recovery" "still factory:working: logged"
+assert_eq "$(logf claude.log)" "" "still factory:working: no resume"
+assert_eq "$(rec outcome)" "retry" "still factory:working: not dropped"
+assert_not_contains "$(logf gh.log)" "issue edit" "still factory:working: no label touched"
+assert_not_contains "$(logf gh.log)" "--label quick-fix" "still factory:working: queue not read"
+# Orphan recovery searches open issues only: a closed one is dropped even so.
+cli_reset; waiting_retry 1 $((WNOW - 1))
+printf '%s' '{"state":"CLOSED","labels":[{"name":"factory:retry"},{"name":"factory:working"}]}' >"$SHIM/issue-state-547.json"
+live_547 CLOSED factory:retry factory:working
+run_cli
+assert_contains "$(flog)" "reason=retry dropped: closed" "closed + factory:working: dropped (never left waiting)"
+
+# --issue while a retry waits.
+cli_reset; waiting_retry 1 $((WNOW + 600)); claude_says "FACTORY: stopped $EM Step 3: x"; run_cli --issue martinciu/ccpulse#547
+assert_contains "$(logf claude.log)" "[--resume]" "--issue the waiting issue: resumes now"
+assert_not_contains "$(flog)" "cooldown" "--issue the waiting issue: no cooldown"
+cli_reset; waiting_retry 1 $((WNOW + 600)); claude_says "FACTORY: stopped $EM Step 3: x"; run_cli --issue Martinciu/CCpulse#547
+assert_contains "$(logf claude.log)" "[--resume]" "--issue the waiting issue, other case: resumes now (GitHub names are case-insensitive)"
+cli_reset; waiting_retry 1 $((WNOW - 1)); run_cli --issue martinciu/gruppo#9
+assert_eq "$rc" "0" "--issue another: exit 0"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 waits for a retry $EM --issue martinciu/gruppo#9 not run" "--issue another: refused"
+assert_eq "$(logf claude.log)" "" "--issue another: nothing run"
+assert_not_contains "$(logf gh.log)" "issue view 9 " "--issue another: not even read"
+assert_eq "$(rec outcome)" "retry" "--issue another: the retry keeps waiting"
+
+# The quota check, the re-claim and the record before a resume.
+cli_reset; waiting_retry 1 $((WNOW - 1)); set_quota '.percent_7d = 99'; run_cli
+assert_eq "$rc" "0" "quota over the line: a due retry -> exit 0"
+assert_contains "$(flog)" "$EM skipping martinciu/ccpulse#547" "quota over the line: logged"
+assert_eq "$(logf claude.log)" "" "quota over the line: no resume"
+assert_eq "$(rec outcome)" "retry" "quota over the line: still waiting"
+assert_not_contains "$(logf gh.log)" "issue edit" "quota over the line: not re-claimed"
+cli_reset; waiting_retry 1 $((WNOW - 1)); touch "$SHIM/ccpulse.fail"; run_cli
+assert_eq "$rc|$(rec outcome)" "1|retry" "quota unavailable: a due retry -> exit 1, still waiting"
+cli_reset; waiting_retry 1 $((WNOW - 1)); touch "$SHIM/add-label.factory:working.fail"; run_cli
+assert_eq "$rc|$(rec outcome)" "1|retry" "re-claim fails: exit 1, still waiting"
+assert_eq "$(logf claude.log)" "" "re-claim fails: no run"
+assert_not_contains "$(logf gh.log)" "--remove-label factory:retry" "re-claim fails: factory:retry stays"
+assert_true "re-claim fails: no resume line" test ! -s "$QFF_LOG_DIR/runs.log"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM re-claim failed" "re-claim fails: logged"
+cli_reset; waiting_retry 1 $((WNOW - 1)); chmod 555 "$QFF_STATE_DIR/runs"; run_cli; chmod 755 "$QFF_STATE_DIR/runs"
+assert_eq "$rc" "1" "record unwritable at the re-claim: exit 1"
+assert_eq "$(logf claude.log)" "" "record unwritable at the re-claim: no run"
+assert_contains "$(comments)" "quickfix-factory: run record unavailable" "record unwritable at the re-claim: needs-you"
+
+# A first run that fails on infrastructure but names its PR records it (once
+# verified); its resume then ends merge-ready on that PR → merged as today.
+cli_reset
+printf 1 >"$SHIM/claude.rc"; claude_says $'did the work\nFACTORY: merge-ready PR #12' "$UNCH"
+run_cli
+assert_eq "$(rec outcome)|$(rec pr)" "retry|12" "retry + PR: the first run's verified PR is recorded"
+qff_record_write martinciu/ccpulse 547 retry_at=$(($(date +%s) - 1))
+printf '%s' "$WAITING" >"$SHIM/issue-state-547.json"; claimed_during_run
+rm -f "$SHIM/claude.rc"; claude_says $'resumed\nFACTORY: merge-ready PR #12'
+run_cli
+assert_contains "$(logf claude.log)" "[--resume]" "retry + PR: the next due pass resumes"
+assert_true "retry + PR: the first run's JSON is kept, the resume's beside it" test -s "$RUNJSON" -a -s "$R1"
+assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" "retry + PR: the resume ends merge-ready -> merged"
+# A resume's recorded PR never stands in for one this run can't verify.
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12
+claimed_during_run; cli_pr '.headRefName = "999-other"'; claude_says $'resumed\nFACTORY: merge-ready PR #12'
+run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=merge-ready PR #12 ignored: head 999-other" \
+  "resume: a recorded PR it can't verify now -> ignored, never the gate"
+assert_not_contains "$(logf gh.log)" "pr merge" "resume: ... no merge"
+
+# Review Focus 1, 2, 3, 4
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 worktree="$T/gone"; run_cli
+assert_eq "$rc" "0" "RF1: worktree gone -> exit 0"
+assert_contains "$(comments)" "quickfix-factory: worktree missing" "RF1: worktree gone -> needs-you"
+assert_eq "$(logf claude.log)" "" "RF1: no run"
+assert_not_contains "$(logf gh.log)" "--add-label factory:working" "RF1: not re-claimed"
+assert_contains "$(logf gh.log)" "--remove-label factory:retry" "RF1: factory:retry off"
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=worktree missing" "RF1: summary"
+cli_reset; waiting_retry 1 $((WNOW + 600)); qff_record_write martinciu/ccpulse 547 worktree="$T/gone"; run_cli
+assert_contains "$(comments)" "quickfix-factory: worktree missing" "RF1: ... handed over before its time, not after a cooldown"
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 session_id=nope; run_cli
+assert_contains "$(comments)" "quickfix-factory: retry record unreadable" "RF2: bad session id -> needs-you"
+assert_eq "$(logf claude.log)" "" "RF2: ... never claude --resume with it"
+assert_eq "$(logf s.log)" "" "RF2: ... no tmux on it"
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 session_id=; run_cli
+assert_contains "$(comments)" "quickfix-factory: retry record unreadable" "RF2: no session id -> needs-you"
+cli_reset; waiting_retry 1 soon; run_cli
+assert_contains "$(comments)" "quickfix-factory: retry record unreadable" "RF2: bad retry_at -> needs-you"
+cli_reset; waiting_retry 1 ""; run_cli
+assert_contains "$(comments)" "quickfix-factory: retry record unreadable" "RF2: empty retry_at -> needs-you"
+assert_eq "$(logf claude.log)" "" "RF2: empty retry_at -> never taken as due"
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 worktree=; run_cli
+assert_contains "$(comments)" "quickfix-factory: retry record unreadable" "RF2: no worktree on record -> needs-you"
+cli_reset; waiting_retry 1 $((WNOW - 1)); CLI_ENV=(QFF_TIMEOUT=1); echo 5 >"$SHIM/claude.sleep"; run_cli
+assert_eq "$rc|$(rec outcome)" "142|needs-you" "RF3: resume times out -> needs-you, exit 142"
+assert_eq "$(summary)" "$P outcome=needs-you rc=142 reason=run timed out" "RF3: summary"
+assert_not_contains "$(logf gh.log)" "--add-label factory:retry" "RF3: a timeout is no infrastructure failure"
+assert_order "RF3: factory:retry off at the re-claim, factory:working off after the hand-off" \
+  "--remove-label factory:retry" "--add-label factory:needs-you" "--remove-label factory:working"
+cli_reset; waiting_retry 1 $((WNOW - 1)); touch "$SHIM/issue-state.fail"; run_cli
+assert_eq "$rc|$(rec outcome)" "1|retry" "RF4: issue view fails -> exit 1, still waiting"
+assert_eq "$(logf claude.log)" "" "RF4: no run"
+assert_not_contains "$(logf gh.log)" "issue edit" "RF4: nothing dropped or claimed"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM issue unavailable" "RF4: logged"
+
 # ── install ──
 cli_reset
 IH="$T/inst-home"
