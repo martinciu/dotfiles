@@ -5,45 +5,73 @@
 #   quickfix-factory [--no-merge] [--issue <owner/repo>#<n>]
 #       One pass (launchd starts one every 10 min), on the Studio only:
 #         1. brakes: the pause file, the daily cap when QFF_DAILY_CAP sets one
-#            (none by default; a bad QFF_DAILY_CAP or QFF_TIMEOUT: exit 1), the
-#            pass lock; then every tool the pass needs must be on PATH (ccpulse
-#            is not one);
+#            (none by default; a bad QFF_DAILY_CAP, QFF_TIMEOUT,
+#            QFF_RETRY_DELAYS or QFF_INFRA_DENIALS: exit 1), the pass lock;
+#            then every tool the pass needs must be on PATH (ccpulse is not
+#            one);
 #         2. orphan recovery, then the janitor (the pass ends here, exit 1,
 #            when the orphan search failed);
-#         3. the oldest eligible issue (or the one --issue names: the search
+#         3. a retry waiting since an infrastructure failure (factory:retry)
+#            comes before the queue, which isn't read while one waits:
+#            --issue naming another issue is refused (exit 0), naming it
+#            makes it due now; the issue is re-read (unreadable: exit 1);
+#            closed or factory:retry removed → the retry is dropped (record
+#            needs-you, a summary line), then the next waiting retry, or
+#            step 4 once none waits; still
+#            factory:working → left to orphan recovery (exit 0); a record it
+#            can't resume from or a worktree that is gone → factory:needs-you;
+#            before its time → one cooldown line, exit 0; then the quota check
+#            (step 5) and the trust checks of step 8, the PR an earlier
+#            attempt recorded included (untrusted → factory:needs-you), the
+#            re-claim (the labels checked first, as for a fresh claim:
+#            unavailable → exit 1; factory:working on, factory:retry off, a
+#            runs.log `resume` line, never a cap slot; factory:working can't
+#            be added → exit 1) and claude -p --resume <session>
+#            "/mc:factory <n> resume" in the claim's worktree, under the
+#            alarm, judged and handed off as in steps 8-10. Every way through
+#            ends the pass but a drop;
+#         4. the oldest eligible issue (or the one --issue names: the search
 #            is skipped, the skip reasons are not);
-#         4. the quota check, once there is an issue to claim: ccpulse's 7-day
+#         5. the quota check, once there is an issue to claim: ccpulse's 7-day
 #            figure past the reserve line, older than QFF_QUOTA_MAX_AGE or from
 #            before the weekly reset → skip, exit 0; ccpulse unusable or a bad
 #            QFF_QUOTA_* knob → skip, exit 1 (not a brake: orphan recovery and
 #            the janitor have run); nothing is claimed either way (one
 #            "pass: <reason> — skipping <repo>#<n>" line);
-#         5. claim it (factory:working) and open its run record (when that
-#            can't be written: factory:needs-you, no run, exit 1), then the
-#            issue's conversation is locked and its comments and edit history
-#            are checked once more with the lock on (a failed lock, or
-#            untrusted input: factory:needs-you, no run), then bead + branch
-#            (issue_prepare), the primary checkout fast-forwarded (a new
-#            branch only; a failed pull is logged, never fatal) and the
-#            worktree;
-#         6. claude -p "/mc:factory <n>" in the worktree, under an alarm;
-#         7. the issue is confirmed still locked (issue unlocked / lock
+#         6. claim it (factory:working) and open its run record, the retry
+#            ladder starting over (when it can't be written: factory:needs-you,
+#            no run, exit 1), then the issue's conversation is locked and its
+#            comments and edit history are checked once more with the lock on
+#            (a failed lock, or untrusted input: factory:needs-you, no run),
+#            then bead + branch (issue_prepare), the primary checkout
+#            fast-forwarded (a new branch only; a failed pull is logged, never
+#            fatal) and the worktree;
+#         7. claude -p "/mc:factory <n>" in the worktree, under an alarm;
+#         8. the issue is confirmed still locked (issue unlocked / lock
 #            unavailable → factory:needs-you), then its comments and edit
 #            history, and (public repos) the comments and reviews on the run's
 #            verified PR, are checked again: input from anyone untrusted since
-#            the claim → factory:needs-you, whatever the run said;
-#         8. merge-ready → the merge gate, then (unless paused meanwhile) the
+#            the claim → factory:needs-you, whatever the run said; then an
+#            infrastructure failure (an API error, actions auto mode couldn't
+#            check, a Manual-mode start) → factory:retry, no comment, no tmux:
+#            the issue waits out a cooldown (QFF_RETRY_DELAYS) for step 3,
+#            still locked; the failure that ends the ladder pauses the factory
+#            (unless a pause file is there already) and notifies once;
+#         9. merge-ready → the merge gate, then (unless paused meanwhile) the
 #            merge → factory:merged (a failure to add it is logged, never
 #            undoes or blocks the merge and its cleanup); merge-ready in a
 #            no-merge repo (or with --no-merge, or paused) → factory:ready;
 #            anything else → factory:needs-you. Both hand-offs open a tmux
 #            session resuming the run and notify;
-#         9. the factory's lock comes off first (a failed unlock keeps
-#            factory:working for the next pass; after a merge it is only
-#            logged and notified); then factory:working comes off (so a
+#        10. the factory's lock comes off first, but never on factory:retry
+#            (the issue stays locked while a retry waits): a failed unlock
+#            keeps factory:working for the next pass (a waiting retry handed
+#            over before its re-claim holds factory:retry, which comes off all
+#            the same: there the failure is only logged); after a merge it is
+#            only logged and notified; then factory:working comes off (so a
 #            claimed issue ends with exactly one of factory:needs-you /
-#            factory:ready / factory:merged), and one summary line goes to
-#            factory.log.
+#            factory:ready / factory:merged / factory:retry), and one summary
+#            line goes to factory.log.
 #   quickfix-factory install
 #       Renders launchd/com.martinciu.quickfix-factory.plist into
 #       ~/Library/LaunchAgents and (re)loads it. Studio only, and only once
@@ -55,22 +83,28 @@
 #       verdict the next pass would reach (ccpulse failing shows as
 #       unavailable, never as a failed status), the issues waiting for the
 #       owner (factory:needs-you / factory:ready, with the tmux session when it
-#       exists), the whole queue with each candidate's skip reason, and the last
+#       exists), the retry waiting after an infrastructure failure (from the run
+#       records; the pause file's first line says why it paused), the whole queue with each candidate's skip reason, and the last
 #       pass's outcome. A readable summary, or one JSON object with --json.
 #       Read-only: no lock, nothing logged or written under the state and log
 #       dirs, and `gh` is only asked to read. It runs on any host and also while
 #       paused, capped or locked (no Studio guard, no brakes).
 #   quickfix-factory report [--since YYYY-MM-DD] [--json]
 #       What the factory did since a date (default: 7 days ago): one row per
-#       run with its start and end, outcome and reason, wall time (the stamps'
-#       difference, not the run JSON's duration_ms), PR, cost, tokens and session,
-#       plus totals. A readable table, or one JSON object with --json. Read-only
-#       like `status`, and it makes no network call at all.
+#       claim, its resumes included, with its start and end, outcome and
+#       reason, attempts, wall time (each attempt's stamps to its summary, so
+#       cooldowns don't count; not the run JSON's duration_ms), PR, cost,
+#       tokens and session (across the resumes), plus totals; a claim waiting
+#       out a cooldown is `retrying`. A readable table, or one JSON object with
+#       --json. Read-only like `status`, and it makes no network call at all.
 #
 # Exit: 0 ok (paused, capped, locked, nothing to do, over the quota line,
-# merged, handed to the owner); 142 the run hit the alarm; 1 the factory itself
-# failed (a failed orphan search or queue search, a quota check that can't read
-# ccpulse, a run record that can't be written, ...);
+# merged, handed to the owner, a retry recorded or still cooling down, --issue
+# refused while a retry waits); 142 the run (or the resume) hit the alarm;
+# 1 the factory itself failed (a bad QFF_* knob, a failed orphan search or
+# queue search, a quota check that can't read ccpulse, a run record that
+# can't be written, a waiting retry's issue that can't be re-read or
+# re-claimed, ...);
 # 2 usage. `install` exits 1 while a pass holds the lock. `status` and `report`
 # exit 0 ok, 1 when a source they need can't be read (one line on stderr, nothing
 # on stdout), 2 usage.
@@ -91,12 +125,13 @@ source "$HERE/_issue-session"
 AGENT=com.martinciu.quickfix-factory
 LOCK="$QFF_STATE_DIR/lock"
 declare -A LABEL_COLOR=([factory:working]=fbca04 [factory:needs-you]=d93f0b [factory:ready]=0e8a16
-  [factory:merged]=6f42c1)
+  [factory:merged]=6f42c1 [factory:retry]=c5def5)
 declare -A LABEL_DESC=(
   [factory:working]="quickfix-factory is running this issue"
   [factory:needs-you]="quickfix-factory stopped: the owner takes over"
   [factory:ready]="quickfix-factory: PR ready, merged by hand"
   [factory:merged]="quickfix-factory merged the PR itself"
+  [factory:retry]="quickfix-factory: infrastructure failure — resumes after a cooldown"
 )
 
 usage() {
@@ -229,7 +264,11 @@ take_lock() {
 # The pass's issue: set by the queue, then filled in as the run goes.
 repo="" n="" checkout="" project="" started="" branch="" bead="" worktree="" sid="" pr=""
 outcome="" reason="" crc=- timed_out=0 internal=0 no_merge=0
+runbase=""  # the run files' common path (set_runbase)
 denied=""   # a successful run's permission denials, appended to the final reason
+und_k=0   # how many of the run's denials auto mode couldn't check (read_run)
+held=factory:working   # the label the pass holds on the issue (factory:retry: a waiting retry not re-claimed)
+keep_held=0 summary_tail="" kept_why=""   # finish_pass / retry_handoff
 
 # Update the run record; a failure is the factory's (exit 1), not the issue's.
 record() {
@@ -239,7 +278,7 @@ record() {
   fi
 }
 
-# Make sure the four factory labels exist in <repo>; create only the missing
+# Make sure the five factory labels exist in <repo>; create only the missing
 # ones (an existing label is never edited). rc 1 when the list can't be read
 # or a label can't be created.
 ensure_labels() {
@@ -247,13 +286,23 @@ ensure_labels() {
   raw=$(gh label list -R "$1" --json name --limit 200 2>/dev/null </dev/null) || return 1
   have=$(jq -r 'if type == "array" then .[].name else error("not a list") end' <<<"$raw" 2>/dev/null) \
     || return 1
-  for l in factory:working factory:needs-you factory:ready factory:merged; do
+  for l in factory:working factory:needs-you factory:ready factory:merged factory:retry; do
     if grep -qxF -- "$l" <<<"$have"; then continue; fi
     gh label create "$l" -R "$1" --color "${LABEL_COLOR[$l]}" --description "${LABEL_DESC[$l]}" \
       >/dev/null 2>&1 </dev/null || return 1
     qff_log "pass: label $l created in $1"
   done
   return 0
+}
+
+# The run files' common path, <log dir>/runs/<day>-<owner>__<repo>-<n>: the
+# run's JSON is <runbase>.json, its stderr <runbase>.err, resume k's
+# <runbase>.r<k>.json. <day> is the claim's (started, the record's), so a claim
+# and its resumes agree across midnight.
+set_runbase() {
+  local day
+  day=$(date -r "$started" +%F 2>/dev/null) || day=$(date +%F)
+  runbase="$QFF_LOG_DIR/runs/$day-${repo%%/*}__${repo#*/}-$n"
 }
 
 # rc 0 when PR <pr> is this run's: its head is exactly <branch> and it isn't
@@ -273,49 +322,48 @@ pr_is_ours() {
   return 1
 }
 
-# The headless run's verdict, from crc and $runbase.json (work_issue's
-# locals): sets verdict (empty when the run itself failed), result, cand (the
-# PR number it named) and reason. A failed run (rc other than 0 and 142, or
-# is_error) whose JSON is one object is read too: its reason names the actions
-# it didn't run (.permission_denials) and the PR its FACTORY line names
-# becomes cand, for the record only (verdict stays empty: never the gate). A
-# successful run's denials go to the pass global denied, which the pass
-# appends to the final reason.
+# The headless run's verdict, from crc and its JSON <json_file>: sets verdict
+# (empty when the run itself failed), result, cand (the PR number it named)
+# and reason — judge_run's locals, through bash's dynamic scope. A failed run
+# (rc other than 0 and 142, or is_error) whose JSON is one object is read
+# too: its reason names the actions it didn't run (.permission_denials) and
+# the PR its FACTORY line names becomes cand, for the record only (verdict
+# stays empty: never the gate). A successful run's denials go to the pass
+# global denied, which the pass appends to the final reason. The pass globals
+# und_k counts the denials auto mode couldn't check (0 when there is no usable
+# JSON).
 read_run() {
-  local rest fail="" sum k=0 unchecked=0 names="" text v
-  verdict="" result="" cand=""
+  local json="$1" rest fail="" k=0 names="" text v
+  verdict="" result="" cand="" denied="" und_k=0
   if ((crc == 142)); then timed_out=1; reason="run timed out"; return 0; fi
   if ((crc != 0)); then fail="run failed: rc $crc"; fi
-  if [[ ! -s $runbase.json ]]; then reason=${fail:-run failed: no output}; return 0; fi
+  if [[ ! -s $json ]]; then reason=${fail:-run failed: no output}; return 0; fi
   # Exactly one JSON object; anything else is garbage, not a verdict.
-  if ! jq -e -s 'length == 1 and (.[0] | type) == "object"' "$runbase.json" >/dev/null 2>&1; then
+  if ! jq -e -s 'length == 1 and (.[0] | type) == "object"' "$json" >/dev/null 2>&1; then
     reason=${fail:-run failed: invalid JSON}; return 0
   fi
-  if [[ -z $fail ]] && jq -e '.is_error == true' "$runbase.json" >/dev/null 2>&1; then
+  if [[ -z $fail ]] && jq -e '.is_error == true' "$json" >/dev/null 2>&1; then
     fail="run failed: error result"
   fi
 
-  # The actions the run wasn't allowed: how many, whether auto mode couldn't
-  # check any (the marker anywhere in an entry), and the unique tool names
-  # (? for an entry without a string tool_name; control characters → spaces).
-  if sum=$(jq -r '.permission_denials | if type == "array" then
-        [length,
-         (if any(.[]; tojson | contains("auto_mode_unchecked")) then 1 else 0 end),
-         ([.[] | ((objects | .tool_name | strings) // "?") | gsub("[[:cntrl:]]"; " ")]
-          | unique | join(", "))]
-      else [0, 0, ""] end | "\(.[0]) \(.[1]) \(.[2])"' "$runbase.json" 2>/dev/null); then
-    read -r k unchecked names <<<"$sum" || true
-  fi
+  # The actions the run wasn't allowed: how many and their unique tool names,
+  # and the same for those auto mode couldn't check (one marker set, shared
+  # with qff_infra_reason: qff_denials).
+  IFS=$'\t' read -r k names <<<"$(qff_denials "$json" all)" || true
+  IFS=$'\t' read -r und_k _ <<<"$(qff_denials "$json" undecided)" || true
   if [[ ! $k =~ ^[0-9]+$ ]]; then k=0; fi
+  if [[ ! $und_k =~ ^[0-9]+$ ]]; then und_k=0; fi
 
   if [[ -n $fail ]]; then
     reason=$fail
     if ((k > 0)); then
       reason+=" — $k action(s) not run: $names"
-      if [[ $unchecked == 1 ]]; then reason+=" (auto mode couldn't check them)"; fi
+      # A fallback: an undecided denial on a failed run is classified as
+      # infrastructure first, so this is reached only if that is bypassed.
+      if ((und_k > 0)); then reason+=" (auto mode couldn't check them)"; fi
     fi
     # The PR the run named, for the record: verdict stays empty.
-    if text=$(jq -r '.result | strings' "$runbase.json" 2>/dev/null); then
+    if text=$(jq -r '.result | strings' "$json" 2>/dev/null); then
       v=$(qff_classify "$text") || v=none
       case $v in
         "merge-ready "*) cand=${v#merge-ready } ;;
@@ -326,7 +374,7 @@ read_run() {
   fi
 
   if ! result=$(jq -r '.result // "" | if type == "string" then . else error("not text") end' \
-    "$runbase.json" 2>/dev/null); then
+    "$json" 2>/dev/null); then
     result=""
     reason="run failed: invalid JSON"; return 0
   fi
@@ -345,14 +393,105 @@ read_run() {
   return 0
 }
 
-# Bead + branch, worktree, the headless run and its verdict. Sets outcome
-# (merged / ready / needs-you) and reason; every early return is a needs-you
-# whose reason says which step failed.
-work_issue() {
-  local runbase prep_err last re_closed='aborted — bead ([^ ]+) left closed' wt_err json result="" verdict=""
-  local cand="" note="" out oid
+# rc 0 and silent when the pass's issue (repo n) is still locked, only trusted
+# people commented on or edited it and, when the pass global pr is set,
+# commented on or reviewed that PR (public repos: qff_pr_comment_reason); else
+# rc 1 and the needs-you reason, "untrusted input since claim: <why>" (an
+# unreadable lock state, thread or history counts as untrusted). The lock is
+# what kept a comment from being posted and deleted before these checks, so
+# it is confirmed first (qff_lock_reason: issue unlocked / lock unavailable):
+# an issue that isn't locked any more can't vouch for its thread. It runs
+# after every run (judge_run) and before a resume (resume_retry); both expect
+# a locked issue, a waiting retry's included. pr is only ever a PR gh showed
+# is this claim's (judge_run's, or the record's from an earlier attempt): a PR
+# a run merely named is never read.
+untrusted_reason() {
+  local out
+  if ! out=$(qff_lock_reason "$repo" "$n"); then
+    echo "untrusted input since claim: ${out:-lock unavailable}"; return 1
+  fi
+  if ! out=$(qff_comment_reason "$repo" "$n"); then
+    echo "untrusted input since claim: ${out:-comments unavailable}"; return 1
+  fi
+  if ! out=$(qff_edit_reason "$repo" "$n"); then
+    echo "untrusted input since claim: ${out:-edit check failed}"; return 1
+  fi
+  if [[ -n $pr ]] && ! out=$(qff_pr_comment_reason "$repo" "$pr"); then
+    echo "untrusted input since claim: ${out:-PR comments unavailable}"; return 1
+  fi
+  return 0
+}
+
+# Judge a finished headless run, a first run or a resume, from its JSON
+# <json_file> and its exit code (the pass global crc; anything but a number
+# becomes -1): read_run, the PR check, the trust checks, the infrastructure
+# check, then the merge-ready branch (gate, merge). Reads the pass globals
+# repo n crc checkout branch worktree started bead no_merge, and pr (empty on
+# a first run; a resume brings the record's, for the PR-thread trust check
+# and the hand-off's link, never the gate).
+# Sets outcome (merged / ready / needs-you / retry), reason, pr (once gh shows
+# the run's PR is this run's; recorded) and, through read_run, timed_out
+# denied und_k. Its own state (verdict, result, cand, note, ours) is
+# local.
+judge_run() {
+  local json="$1" verdict="" result="" cand="" note="" out oid ours=0
+  [[ $crc =~ ^[0-9]+$ ]] || crc=-1
   outcome=needs-you
-  runbase="$QFF_LOG_DIR/runs/$(date +%F)-${repo%%/*}__${repo#*/}-$n"
+  read_run "$json"
+
+  # The run's PR number is untrusted: it is used only once gh shows the PR
+  # is this run's.
+  if [[ -n $cand ]]; then
+    if note=$(pr_is_ours "$cand"); then
+      pr=$cand ours=1
+      record pr="$pr"
+    else
+      qff_log "pr #$cand ignored: $note"
+    fi
+  fi
+
+  # The run read the issue: anyone untrusted who commented on or edited it
+  # since the claim may have steered it, and on a public repo anyone can
+  # comment on or review the claim's verified PR. Whatever the run said, the
+  # owner takes over.
+  if ! out=$(untrusted_reason); then reason=$out; return 0; fi
+  # An infrastructure failure (an API error, actions auto mode couldn't
+  # check, a Manual-mode start) is waited out, not handed over. Never a clean
+  # merge-ready run: qff_infra_reason says no to it.
+  if ! out=$(qff_infra_reason "$crc" "$json" "$verdict"); then
+    outcome=retry reason=$out; return 0
+  fi
+  if [[ $verdict != "merge-ready "* ]]; then return 0; fi
+
+  # Only the PR this run named, once gh confirmed it in this judge_run (never
+  # a resume's recorded pr in its place).
+  if ((!ours)); then
+    reason="merge-ready PR #$cand ignored: $note"
+  elif ((10#$und_k > 0)); then
+    # Auto mode couldn't check an action the run took: no gate, no merge.
+    outcome=ready reason="ready to merge — auto mode couldn't check $und_k action(s)"
+  elif ((no_merge)) || ! qff_may_merge "$repo"; then
+    outcome=ready reason="ready to merge"
+  elif ! oid=$(qff_merge_gate "$repo" "$n" "$pr" "$worktree" "$branch" "$started" "$result"); then
+    reason="gate: ${oid:-unknown}"
+  elif [[ -e $QFF_STATE_DIR/pause ]]; then
+    # Paused while the gate ran: the owner merges it by hand.
+    outcome=ready reason="paused before merge"
+  elif ! out=$(qff_merge "$repo" "$n" "$pr" "$checkout" "$branch" "${bead:--}" "$oid"); then
+    reason=${out:-merge failed}
+  else
+    outcome=merged reason="merged PR #$pr"
+  fi
+  return 0
+}
+
+# Bead + branch, worktree, the headless run (into $runbase.json), then
+# judge_run on it. Sets outcome (merged / ready / needs-you / retry) and
+# reason; every early return is a needs-you whose reason says which step
+# failed.
+work_issue() {
+  local prep_err last re_closed='aborted — bead ([^ ]+) left closed' wt_err json out
+  outcome=needs-you
 
   # Lock the issue's conversation, so nobody can comment (or delete a
   # comment) while a run may read it, then check it once more with the lock
@@ -432,55 +571,304 @@ work_issue() {
   (cd "$worktree" &&
     perl -e 'alarm shift; exec @ARGV' "$QFF_TIMEOUT" claude -p "/mc:factory $n" --session-id "$sid" --permission-mode auto --output-format json </dev/null) \
     >"$runbase.json" 2>"$runbase.err" || crc=$?
-  read_run
+  judge_run "$runbase.json"
+}
 
-  # The run's PR number is untrusted: it is used only once gh shows the PR
-  # is this run's.
-  if [[ -n $cand ]]; then
-    if note=$(pr_is_ours "$cand"); then
-      pr=$cand
-      record pr="$pr"
+# The hand-off of an infrastructure failure (outcome retry, reason the
+# infrastructure reason) for the pass globals repo n reason: the claim
+# goes back to the factory, not to the owner. Attempt k is the record's
+# attempts + 1 (a fresh claim reset them). Before the ladder's end
+# (QFF_RETRY_DELAYS) the issue waits until now + that attempt's delay; at its
+# end retry_at = now, and the factory pauses: the pause file (only when there
+# is none: an owner's pause stays as it is) and one notification. The record
+# first (outcome retry, attempts, retry_at, infra), then factory:retry; no
+# comment, no tmux. Sets summary_tail ("; resume at HH:MM (attempt k of L)" /
+# "; factory paused (attempt k of L)") and keep_held: 1 when the record or
+# the label failed, so factory:working stays and the next pass's orphan
+# recovery hands the issue over as today (then neither the summary nor the
+# notification promises a resume). When it is the record that failed,
+# kept_why says so for finish_pass's log line, and summary_tail is
+# "; retry not recorded — the next pass hands it over". The caller removes
+# factory:working and writes the summary.
+retry_handoff() {
+  local prev k max delay now at pause="$QFF_STATE_DIR/pause"
+  prev=$(qff_record_get "$repo" "$n" attempts) || prev=""
+  if [[ ! $prev =~ ^[0-9]+$ ]]; then prev=0; fi
+  k=$((10#$prev + 1))
+  max=$(qff_retry_max)
+  delay=$(qff_retry_next "$k")
+  now=$(date +%s)
+  if [[ $delay == pause ]]; then at=$now; else at=$((now + 10#$delay)); fi
+  if ! qff_record_write "$repo" "$n" outcome=retry attempts="$k" retry_at="$at" infra="$reason"; then
+    qff_log "pass: $repo#$n — run record update failed"
+    internal=1 keep_held=1
+    kept_why="retry not recorded"
+    summary_tail="; retry not recorded — the next pass hands it over"
+    return 0
+  fi
+  if ! gh issue edit "$n" -R "$repo" --add-label factory:retry >/dev/null 2>&1 </dev/null; then
+    keep_held=1
+  fi
+  if [[ $delay != pause ]]; then
+    if ((keep_held)); then
+      summary_tail="; factory:retry not added — the next pass hands it over (attempt $k of $max)"
     else
-      qff_log "pr #$cand ignored: $note"
+      summary_tail="; resume at $(date -r "$at" +%H:%M) (attempt $k of $max)"
+    fi
+    return 0
+  fi
+
+  # The ladder's end: the infrastructure stays broken. noclobber: never over
+  # a pause file that is there already (the owner may have paused meanwhile).
+  (set -o noclobber
+    printf '%s %s (%s#%s)\n' "$(date '+%F %T')" "${reason//[$'\n\r']/ }" "$repo" "$n" >"$pause") \
+    2>/dev/null || true
+  if [[ ! -e $pause ]]; then qff_log "pass: $repo#$n — pause file not written"; fi
+  if ((keep_held)); then
+    qff_notify "quick-fix factory paused" \
+      "infrastructure failing — $reason. $repo#$n goes to you once you remove $pause (factory:retry couldn't be added)."
+  else
+    qff_notify "quick-fix factory paused" \
+      "infrastructure failing — $reason. $repo#$n resumes when you remove $pause."
+  fi
+  summary_tail="; factory paused (attempt $k of $max)"
+  return 0
+}
+
+# The quota check, for the pass's issue (repo n): account-wide, so once per
+# pass, and only once there is an issue to claim or resume (an empty queue
+# never asks ccpulse). A skip claims nothing and ends the pass: the issue stays
+# queued, a retry keeps waiting. Over the line is the brake doing its job
+# (exit 0); no verdict at all is the factory failing (exit 1).
+quota_or_exit() {
+  local out rc=0
+  out=$(qff_quota_reason) || rc=$?
+  if ((rc == 0)); then return 0; fi
+  qff_log "pass: $out — skipping $repo#$n"
+  if ((rc == 1)); then exit 0; fi
+  exit 1
+}
+
+# The end of the pass, for its issue (the pass globals): the hand-off by
+# outcome, the label the pass holds (held) taken off, one summary line, the
+# exit. held is factory:working, or factory:retry for a waiting retry handed
+# over before it was re-claimed. Until the owner is told (label added), or a
+# retry is recorded and labelled factory:retry, the held label stays: an
+# unlabelled issue would be queued again. A merged issue has had
+# factory:merged added by qff_merge (a failure there is logged and notified)
+# and is closed: the held label comes off either way. Exit 142 after the
+# alarm, 1 when the factory itself failed (internal), else 0.
+# The factory's lock (the run record says locked=1) comes off here too, and
+# only here for a pass that ends: after a merge before the record is deleted
+# (the unlock reads it; a failure costs a log line and a notification, nothing
+# else), and on needs-you / ready once the owner was told and the record says
+# so. A failed unlock there keeps factory:working, so the next pass's orphan
+# recovery retries it; a pass that holds factory:retry has no such label to
+# keep (a kept factory:retry would retry nothing), so the failure is only
+# logged and factory:retry comes off as it would have. A retry hand-off never
+# unlocks: the issue stays locked while the retry waits.
+finish_pass() {
+  local summary unlock_failed=0 keep=0
+  keep_held=0 summary_tail="" kept_why=""
+  if [[ $outcome == merged ]]; then
+    if ! qff_issue_unlock "$repo" "$n"; then
+      qff_log "pass: $repo#$n — unlock failed after the merge"
+      qff_notify "quick-fix factory" "$repo#$n: merged, but the issue is still locked — unlock it by hand"
+    fi
+    qff_record_delete "$repo" "$n" || { qff_log "pass: $repo#$n — run record delete failed"; internal=1; }
+  elif [[ $outcome == retry ]]; then
+    retry_handoff
+  else
+    if ! qff_needs_you "$repo" "$n" "factory:$outcome" "$reason" "$checkout" \
+      "${branch:--}" "${sid:--}" "${pr:--}"; then
+      keep_held=1
+    fi
+    record outcome="$outcome"
+    if ! qff_issue_unlock "$repo" "$n"; then unlock_failed=1; fi
+  fi
+  if ((keep_held)); then
+    keep=1
+    if [[ $held == factory:working ]]; then
+      qff_log "pass: $repo#$n — ${kept_why:-factory:$outcome not added}; factory:working kept for the next pass"
+    else
+      qff_log "pass: $repo#$n — ${kept_why:-factory:$outcome not added}; $held kept"
     fi
   fi
+  if ((unlock_failed)); then
+    if [[ $held == factory:working ]]; then
+      keep=1
+      qff_log "pass: $repo#$n — unlock failed; factory:working kept for the next pass"
+    else
+      qff_log "pass: $repo#$n — unlock failed"
+    fi
+  fi
+  if ((!keep)) && ! gh issue edit "$n" -R "$repo" --remove-label "$held" >/dev/null 2>&1 </dev/null; then
+    qff_log "pass: $repo#$n — removing $held failed"
+  fi
 
-  # The run read the issue: anyone untrusted who commented on or edited it
-  # since the claim may have steered it. Whatever the run said, the owner
-  # takes over. The lock is what kept a comment from being posted and deleted
-  # before this check, so it is confirmed first: an issue that isn't locked
-  # any more can't vouch for its thread.
-  if ! out=$(qff_lock_reason "$repo" "$n"); then
-    reason="untrusted input since claim: ${out:-lock unavailable}"; return 0
-  fi
-  if ! out=$(qff_comment_reason "$repo" "$n"); then
-    reason="untrusted input since claim: ${out:-comments unavailable}"; return 0
-  fi
-  if ! out=$(qff_edit_reason "$repo" "$n"); then
-    reason="untrusted input since claim: ${out:-edit check failed}"; return 0
-  fi
-  # On a public repo anyone can comment on or review the run's PR (only the
-  # one gh verified as this run's: a PR the run merely named is never read).
-  if [[ -n $pr ]] && ! out=$(qff_pr_comment_reason "$repo" "$pr"); then
-    reason="untrusted input since claim: ${out:-PR comments unavailable}"; return 0
-  fi
-  if [[ $verdict != "merge-ready "* ]]; then return 0; fi
+  summary="pass: $repo#$n outcome=$outcome rc=$crc reason=${reason//[$'\n\r']/ }$summary_tail"
+  qff_log "$summary"
+  printf '%s\n' "$summary"
 
-  if [[ -z $pr ]]; then
-    reason="merge-ready PR #$cand ignored: $note"
-  elif ((no_merge)) || ! qff_may_merge "$repo"; then
-    outcome=ready reason="ready to merge"
-  elif ! oid=$(qff_merge_gate "$repo" "$n" "$pr" "$worktree" "$branch" "$started" "$result"); then
-    reason="gate: ${oid:-unknown}"
-  elif [[ -e $QFF_STATE_DIR/pause ]]; then
-    # Paused while the gate ran: the owner merges it by hand.
-    outcome=ready reason="paused before merge"
-  elif ! out=$(qff_merge "$repo" "$n" "$pr" "$checkout" "$branch" "${bead:--}" "$oid"); then
-    reason=${out:-merge failed}
-  else
-    outcome=merged reason="merged PR #$pr"
+  if ((timed_out)); then exit 142; fi
+  if ((internal)); then exit 1; fi
+  exit 0
+}
+
+# The waiting retry: an issue an infrastructure failure released into
+# factory:retry, for <pending> (qff_retry_pending's line; only its repo and n
+# are used: read would collapse an empty field, so the rest comes from the
+# run record). It runs before the queue, which isn't read while a retry waits.
+#   1. --issue naming another issue → refused, exit 0; naming this one → due
+#      now (case-insensitive repo, as GitHub's);
+#   2. the issue re-read: unreadable → exit 1, the retry keeps waiting;
+#      closed, or open without factory:retry (the owner removed it) → the
+#      retry is dropped: record needs-you (so the janitor cleans up once a PR
+#      merges), a summary line, nothing else, and back to the caller (the
+#      next waiting retry, or the queue once none waits, this same pass);
+#      open and still factory:working (the retry
+#      label failed, or factory:working didn't come off, and orphan
+#      recovery's search lags) → left to orphan recovery, exit 0;
+#   3. a record it can't resume from (retry_at not a number, session_id not a
+#      UUID, no absolute worktree) or a worktree that's gone → needs-you now
+#      (no cooldown for a run that can't happen);
+#   4. before retry_at → one cooldown line, exit 0;
+#   5. the quota check (a skip leaves it waiting), then the trust checks
+#      (untrusted_reason: the issue, and the record's PR when it has one, a
+#      comment or review on it during the cooldown included): untrusted
+#      input → needs-you;
+#   6. the re-claim: the labels checked first (ensure_labels, as for a fresh
+#      claim; unavailable → exit 1, the retry keeps waiting), factory:working
+#      on (fails → exit 1, nothing claimed), then factory:retry off, a
+#      `resume` line in runs.log (never a cap slot), record running (can't →
+#      needs-you, as for a fresh claim);
+#   7. claude -p --resume <session> "/mc:factory <n> resume" in the record's
+#      worktree, under the alarm, into <runbase>.r<k>.json / .err (k: this
+#      claim's resume lines in runs.log, this one included); a different UUID
+#      session_id in its JSON is recorded; then judge_run and the hand-off of
+#      a first run.
+# A needs-you from 2-5 holds factory:retry (it comes off once
+# factory:needs-you is on); every hand-off ends the pass (finish_pass): only
+# a drop returns.
+resume_retry() {
+  local id rest raw live at att now hm max k rbase new due=0 out
+  repo=${1%%$'\t'*} rest=${1#*$'\t'}
+  n=${rest%%$'\t'*}
+  id="$repo#$n"
+
+  if [[ -n $only ]]; then
+    rest=${only%#*}
+    if [[ ${rest,,} != "${repo,,}" ]] || ((10#${only##*#} != 10#$n)); then
+      qff_log "pass: $id waits for a retry — --issue $only not run"
+      exit 0
+    fi
+    due=1
   fi
-  return 0
+
+  raw=$(gh issue view "$n" -R "$repo" --json state,labels 2>/dev/null </dev/null) || raw=""
+  live=$(jq -r -e 'if type == "object" and (.state | type) == "string" and (.labels | type) == "array"
+      then [.labels[] | (.name? // "") | tostring] as $l
+        | if .state != "OPEN" then "closed"
+          elif any($l[]; . == "factory:working") then "working"
+          elif any($l[]; . == "factory:retry") then "waiting"
+          else "label removed" end
+      else error("unreadable") end' <<<"$raw" 2>/dev/null) || live=""
+  case $live in
+    waiting) ;;
+    closed | "label removed")
+      if ! qff_record_write "$repo" "$n" outcome=needs-you; then
+        qff_log "pass: $id — run record update failed"
+        exit 1
+      fi
+      out="pass: $id outcome=needs-you rc=- reason=retry dropped: $live"
+      qff_log "$out"
+      printf '%s\n' "$out"
+      return 0 ;;
+    working)
+      qff_log "pass: $id still factory:working — left to orphan recovery"
+      exit 0 ;;
+    *)
+      qff_log "pass: $id — issue unavailable, the retry keeps waiting"
+      exit 1 ;;
+  esac
+
+  # Past the drop: the record's fields become the pass's (checkout, branch,
+  # session and PR for the hand-off; started names the run files).
+  at=$(qff_record_get "$repo" "$n" retry_at) || at=""
+  att=$(qff_record_get "$repo" "$n" attempts) || att=""
+  sid=$(qff_record_get "$repo" "$n" session_id) || sid=""
+  worktree=$(qff_record_get "$repo" "$n" worktree) || worktree=""
+  checkout=$(qff_record_get "$repo" "$n" checkout) || checkout=""
+  project=$(qff_record_get "$repo" "$n" project) || project=""
+  branch=$(qff_record_get "$repo" "$n" branch) || branch=""
+  bead=$(qff_record_get "$repo" "$n" bead) || bead=""
+  started=$(qff_record_get "$repo" "$n" started) || started=""
+  pr=$(qff_record_get "$repo" "$n" pr) || pr=""
+  if [[ ! $pr =~ ^[0-9]+$ ]]; then pr=""; fi
+  if [[ ! $at =~ ^[0-9]{1,15}$ ]] || ! _qff_uuid_ok "$sid" || [[ $worktree != /* ]]; then
+    outcome=needs-you reason="retry record unreadable" held=factory:retry
+    finish_pass
+  fi
+  if [[ ! -d $worktree ]]; then
+    outcome=needs-you reason="worktree missing" held=factory:retry
+    finish_pass
+  fi
+
+  if [[ ! $att =~ ^[0-9]+$ ]]; then att=0; fi
+  now=$(date +%s)
+  if ((!due && now < 10#$at)); then
+    max=$(qff_retry_max)
+    hm=$(date -r "$((10#$at))" +%H:%M 2>/dev/null) || hm="?"
+    qff_log "pass: cooldown until $hm — $id resumes then (attempt $((10#$att + 1)) of $max)"
+    exit 0
+  fi
+
+  quota_or_exit
+  if ! out=$(untrusted_reason); then
+    outcome=needs-you reason=$out held=factory:retry
+    finish_pass
+  fi
+
+  # The re-claim: labels first (as for a fresh claim), then factory:working,
+  # so a pass dying in between leaves the issue to orphan recovery as any run
+  # would.
+  if ! ensure_labels "$repo"; then
+    qff_log "pass: $id — labels unavailable, the retry keeps waiting"
+    exit 1
+  fi
+  if ! gh issue edit "$n" -R "$repo" --add-label factory:working >/dev/null 2>&1 </dev/null; then
+    qff_log "pass: $id — re-claim failed, the retry keeps waiting"
+    exit 1
+  fi
+  held=factory:working
+  if ! gh issue edit "$n" -R "$repo" --remove-label factory:retry >/dev/null 2>&1 </dev/null; then
+    qff_log "pass: $id — removing factory:retry failed"
+  fi
+  printf '%s resume %s#%s\n' "$(date '+%F %T')" "$repo" "$n" >>"$QFF_LOG_DIR/runs.log"
+  record outcome=running
+  if ((internal)); then
+    outcome=needs-you reason="run record unavailable"
+    finish_pass
+  fi
+
+  set_runbase
+  k=$(awk -v id="$id" '$3 == "start" && $4 == id { k = 0 }
+    $3 == "resume" && $4 == id { k++ } END { print k + 0 }' "$QFF_LOG_DIR/runs.log" 2>/dev/null) || k=1
+  if [[ ! $k =~ ^[1-9][0-9]{0,5}$ ]]; then k=1; fi
+  rbase="$runbase.r$k"
+  crc=0
+  (cd "$worktree" &&
+    perl -e 'alarm shift; exec @ARGV' "$QFF_TIMEOUT" claude -p --resume "$sid" "/mc:factory $n resume" \
+      --permission-mode auto --output-format json </dev/null) >"$rbase.json" 2>"$rbase.err" || crc=$?
+  new=$(jq -r -s 'if length == 1 and (.[0] | type) == "object" then .[0].session_id | strings else empty end' \
+    "$rbase.json" 2>/dev/null) || new=""
+  if [[ $new != "$sid" ]] && _qff_uuid_ok "$new"; then
+    sid=$new
+    record session_id="$sid"
+  fi
+  judge_run "$rbase.json"
+  if [[ -n $denied ]]; then reason+=" ($denied)"; fi
+  finish_pass
 }
 
 # ─── the pass ────────────────────────────────────
@@ -555,6 +943,7 @@ if [[ ! $QFF_DAILY_CAP =~ ^(0|[1-9][0-9]*)?$ || ! $QFF_TIMEOUT =~ ^[1-9][0-9]*$ 
   qff_log "pass: bad QFF_DAILY_CAP ($QFF_DAILY_CAP) or QFF_TIMEOUT ($QFF_TIMEOUT)"
   exit 1
 fi
+if ! out=$(qff_retry_knobs_reason); then qff_log "pass: $out"; exit 1; fi
 rc=0
 cap_reached || rc=$?
 case $rc in
@@ -595,6 +984,14 @@ if ((rc != 0)); then
   exit 1
 fi
 
+# A waiting retry comes before the queue: nothing new is claimed while one
+# waits (the cooldown is the factory's, not the issue's). Every way through
+# resume_retry returns only after a drop; then the next waiting retry is looked
+# at, and the queue is read only once none waits.
+while pending=$(qff_retry_pending) || pending=""; [[ -n $pending ]]; do
+  resume_retry "$pending"
+done
+
 args=()
 if [[ -n $only ]]; then args=(--issue "$only"); fi
 rc=0
@@ -603,17 +1000,7 @@ if ((rc != 0)); then qff_log "pass: queue unavailable (rc $rc)"; exit 1; fi
 if [[ -z $picked ]]; then qff_log "pass: nothing eligible"; exit 0; fi
 IFS=$'\t' read -r repo n checkout <<<"$picked"
 
-# The quota check: account-wide, so once per pass, and only now that there is
-# an issue to claim (an empty queue never asks ccpulse). A skip claims nothing:
-# the issue stays queued for the next pass. Over the line is the brake doing
-# its job (exit 0); no verdict at all is the factory failing (exit 1).
-rc=0
-out=$(qff_quota_reason) || rc=$?
-if ((rc != 0)); then
-  qff_log "pass: $out — skipping $repo#$n"
-  if ((rc == 1)); then exit 0; fi
-  exit 1
-fi
+quota_or_exit
 
 # Claim: labels first, so every hand-off label exists before the issue is
 # taken; then the runs.log start line (status, report and an opt-in cap count
@@ -628,9 +1015,15 @@ if ! gh issue edit "$n" -R "$repo" --add-label factory:working >/dev/null 2>&1 <
 fi
 printf '%s start %s#%s\n' "$(date '+%F %T')" "$repo" "$n" >>"$QFF_LOG_DIR/runs.log"
 started=$(date +%s)
+set_runbase
 project=$(qff_project_for "$checkout") || project=""
+# A fresh claim starts the retry ladder over, and drops the resume files an
+# earlier claim of this issue left today (the report would count them with
+# this one).
 record checkout="$checkout" project="$project" started="$started" outcome=running \
-  branch= bead= worktree= session_id= pr=
+  branch= bead= worktree= session_id= pr= attempts= retry_at= infra=
+rm -f -- "$runbase".r*.json "$runbase".r*.err 2>/dev/null \
+  || qff_log "pass: $repo#$n — stale resume files not removed"
 
 # Every claimed issue has a run record until it is cleaned up: without one a
 # pass that dies mid-run leaves orphan recovery nothing to hand off and the
@@ -642,44 +1035,4 @@ else
   work_issue
   if [[ -n $denied ]]; then reason+=" ($denied)"; fi
 fi
-
-# Hand-off. Until the owner is told (label added), factory:working stays:
-# an unlabelled issue would be queued again. A merged issue has had
-# factory:merged added by qff_merge (a failure there is logged and notified)
-# and is closed: factory:working comes off either way. The factory's lock
-# comes off first (it reads the run record, so before the delete); when it
-# can't, a handed-off issue keeps factory:working, so the next pass retries
-# it, and a merged one only costs a log line and a notification.
-keep_working=0 unlock_failed=0
-if [[ $outcome == merged ]]; then
-  if ! qff_issue_unlock "$repo" "$n"; then
-    qff_log "pass: $repo#$n — unlock failed after the merge"
-    qff_notify "quick-fix factory" "$repo#$n: merged, but the issue is still locked — unlock it by hand"
-  fi
-  qff_record_delete "$repo" "$n" || { qff_log "pass: $repo#$n — run record delete failed"; internal=1; }
-else
-  if ! qff_needs_you "$repo" "$n" "factory:$outcome" "$reason" "$checkout" \
-    "${branch:--}" "${sid:--}" "${pr:--}"; then
-    keep_working=1
-  fi
-  record outcome="$outcome"
-  if ! qff_issue_unlock "$repo" "$n"; then unlock_failed=1; fi
-fi
-if ((keep_working)); then
-  qff_log "pass: $repo#$n — factory:$outcome not added; factory:working kept for the next pass"
-fi
-if ((unlock_failed)); then
-  qff_log "pass: $repo#$n — unlock failed; factory:working kept for the next pass"
-fi
-if ((!keep_working && !unlock_failed)) \
-  && ! gh issue edit "$n" -R "$repo" --remove-label factory:working >/dev/null 2>&1 </dev/null; then
-  qff_log "pass: $repo#$n — removing factory:working failed"
-fi
-
-summary="pass: $repo#$n outcome=$outcome rc=$crc reason=${reason//[$'\n\r']/ }"
-qff_log "$summary"
-printf '%s\n' "$summary"
-
-if ((timed_out)); then exit 142; fi
-if ((internal)); then exit 1; fi
-exit 0
+finish_pass

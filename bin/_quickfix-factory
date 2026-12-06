@@ -20,6 +20,18 @@
 #   qff_classify <result_text>     the run's last `FACTORY:` line, parsed:
 #                                  merge-ready <PR> | needs-you <PR> <reason>
 #                                  | stopped <reason> | none
+#   qff_denials <file> <all|undecided>
+#                                  "<k>\t<names>": the run JSON's permission
+#                                  denials (undecided: auto mode couldn't check
+#                                  them); rc 0 always
+#   qff_infra_reason <crc> <file> <verdict>
+#                                  rc 0 silent: not an infrastructure failure;
+#                                  rc 1 + "infrastructure — <why>" (API error,
+#                                  undecided denial, Manual-mode start)
+#   qff_retry_knobs_reason         rc 0 silent when QFF_RETRY_DELAYS and
+#                                  QFF_INFRA_DENIALS are valid; else rc 1 + "bad <NAME> (<value>)"
+#   qff_retry_max                  the retry ladder's length: delays + 1
+#   qff_retry_next <attempts>      the delay (s) after attempt N, or `pause`
 #   qff_may_merge <repo_name>      rc 0 unless the repo is on QFF_NO_MERGE (an
 #                                  empty name is never mergeable)
 #   qff_project_for <checkout>     sesh project Name for a checkout Path
@@ -78,6 +90,14 @@
 #                                  the run record, $QFF_STATE_DIR/runs/
 #                                  <owner>__<repo>__<n>.json (get: rc 1 when
 #                                  there is no readable record)
+#                                  (fields: checkout project branch worktree
+#                                  session_id pr started outcome bead locked,
+#                                  plus attempts retry_at infra for outcome
+#                                  retry)
+#   qff_retry_pending              the run record waiting on outcome retry with the
+#                                  smallest retry_at, as <repo>\t<n>\t<retry_at>\t
+#                                  <attempts>; the others are logged; nothing when
+#                                  none; rc 0; read-only
 #   qff_notify <title> <text>      macOS notification; always rc 0
 #   qff_needs_you <owner/repo> <n> <label> <reason> <checkout> <branch|-> <session_id|-> <pr|->
 #                                  label (+ one comment for needs-you), tmux
@@ -103,16 +123,19 @@
 #                                  once their PR is merged (the factory's own lock
 #                                  comes off first); always rc 0
 #   qff_status_json                the factory's state right now as one JSON object
-#                                  {now, paused, agent, running, today, quota,
-#                                  waiting, queue, last_pass}; read-only (QFF_NO_LOG
+#                                  {now, paused, paused_reason, agent, running,
+#                                  today, quota, waiting, retry, queue, last_pass};
+#                                  read-only (QFF_NO_LOG
 #                                  is forced on inside); rc 1 + one stderr line and
 #                                  nothing on stdout when a source can't be read
 #                                  (ccpulse is not one: quota says unavailable)
 #   qff_status_text                that JSON on stdin, as a readable summary; also
 #                                  reads QFF_DAILY_CAP (no daily cap vs an invalid one)
 #   qff_report_json <since>        the runs since YYYY-MM-DD, one row per `start`
-#                                  line of runs.log paired with its pass summary
-#                                  (state, wall time, pr, cost), as one JSON
+#                                  line of runs.log (a claim, its `resume` lines
+#                                  counted as attempts) paired with the first
+#                                  pass summary that isn't `retry` (state,
+#                                  attempts, wall time, pr, cost), as one JSON
 #                                  object {since, runs, totals}; read-only (like
 #                                  status, no gh / tmux / launchctl call); rc 1 +
 #                                  one stderr line and nothing on stdout when a
@@ -126,8 +149,9 @@
 #     An empty value falls back to the default, except QFF_TRUSTED_COMMENTERS:
 #     set-but-empty means "trust nobody but the owner" (only an unset variable
 #     gets the default, claude[bot]). QFF_NO_MERGE is empty by default (every
-#     repo merges through the gate) and QFF_DAILY_CAP too (no daily cap);
-#     set-but-empty stays empty for both.
+#     repo merges through the gate), QFF_DAILY_CAP too (no daily cap) and
+#     QFF_RETRY_DELAYS keeps its two-step ladder only when unset (set-but-empty
+#     means no retries); set-but-empty stays empty for all three.
 #     Sourcing creates nothing on disk.
 #   • qff_comment_reason, qff_edit_reason, qff_pr_comment_reason and
 #     qff_skip_reason share one contract: rc 0 and silent when clean, else
@@ -169,6 +193,8 @@
 : "${QFF_QUOTA_HEADROOM:=5}"          # the reserve never goes below this
 : "${QFF_QUOTA_MAX_AGE:=14400}"       # seconds; older quota data is a skip
 : "${QFF_QUOTA_TIMEOUT:=60}"          # seconds ccpulse may take
+: "${QFF_RETRY_DELAYS=1800 7200}"   # no colon: set-but-empty stays empty (no retries)
+: "${QFF_INFRA_DENIALS:=3}"      # denials on a clean run that mean auto mode is off
 
 # Append "<date> <time> <msg>" to $QFF_LOG_DIR/factory.log. A diagnostic must
 # never break the caller: an unwritable log dir is silently ignored. With
@@ -263,6 +289,113 @@ qff_classify() {
     echo none
   fi
   return 0
+}
+
+# ── infrastructure failures and the retry ladder ──────────────────────────
+
+# The run JSON's permission denials: "<k>\t<names>". <mode> all counts every
+# entry; undecided only those whose JSON text holds a marker of auto mode
+# having been unable to check (auto_mode_unchecked, "Classifier unavailable",
+# "Auto mode could not evaluate"), outside the entry's tool_input and tool_name:
+# both are text the model chose, so a marker in either never counts (a run steered
+# by issue text could otherwise turn a stop into a retry, or a merge-ready
+# into ready). <names> = the unique string tool_names, sorted, "?" for an
+# entry without one, control characters → spaces. rc 0 always: an unreadable
+# file, an absent / null / non-array field is "0\t".
+qff_denials() {
+  local file="${1-}" mode="${2-all}" out
+  if ! out=$(jq -r --arg mode "$mode" '
+      .permission_denials
+      | if type == "array" then
+          [.[] | select($mode != "undecided"
+                  or ((if type == "object" then del(.tool_input, .tool_name) else . end) | tojson
+                      | (contains("auto_mode_unchecked") or contains("Classifier unavailable")
+                         or contains("Auto mode could not evaluate"))))] as $d
+          | "\($d | length)\t\([$d[] | ((objects | .tool_name | strings) // "?")
+                                | gsub("[[:cntrl:]]"; " ")] | unique | join(", "))"
+        else "0\t" end' "$file" 2>/dev/null); then
+    out=$'0\t'
+  fi
+  printf '%s\n' "${out:-$'0\t'}"
+  return 0
+}
+
+# Is a finished run an infrastructure failure (spec §1)? rc 0 silent: no;
+# rc 1 + "infrastructure — <why>": yes. <crc> is the run's exit code, <file>
+# its JSON, <verdict> what read_run made of it. Never infrastructure: a
+# timeout (142), a clean merge-ready, a file that isn't exactly one object.
+# Signals in order: API error, an undecided denial, a Manual-mode start (many
+# denials on a clean, unfinished run).
+qff_infra_reason() {
+  local crc="${1-}" file="${2-}" verdict="${3-}" head api is_error k names min
+  [[ $crc =~ ^[0-9]+$ ]] || crc=-1
+  if ((crc == 142)); then return 0; fi
+  if ! head=$(jq -r -s 'if length == 1 and (.[0] | type) == "object" then .[0] |
+        "\(.is_error == true)\t\(if .terminal_reason == "api_error" or (.api_error_status | type) == "number"
+                                  then "\(.api_error_status // "?")" | gsub("[[:cntrl:]]"; " ") else "" end)"
+      else empty end' "$file" 2>/dev/null) || [[ -z $head ]]; then
+    return 0
+  fi
+  is_error=${head%%$'\t'*} api=${head#*$'\t'}
+  if ((crc == 0)) && [[ $is_error == false && $verdict == "merge-ready "* ]]; then return 0; fi
+  if [[ -n $api ]]; then
+    echo "infrastructure — API error $api"
+    return 1
+  fi
+  IFS=$'\t' read -r k names <<<"$(qff_denials "$file" undecided)" || true
+  if [[ $k =~ ^[0-9]+$ ]] && ((k > 0)); then
+    echo "infrastructure — auto mode couldn't check $k action(s): $names"
+    return 1
+  fi
+  min=${QFF_INFRA_DENIALS:-3}
+  [[ $min =~ ^[1-9][0-9]*$ ]] || min=3
+  if ((crc == 0)) && [[ $is_error == false ]]; then
+    IFS=$'\t' read -r k names <<<"$(qff_denials "$file" all)" || true
+    if [[ $k =~ ^[0-9]+$ ]] && ((k >= min)); then
+      echo "infrastructure — $k actions denied (auto mode unavailable?)"
+      return 1
+    fi
+  fi
+  return 0
+}
+
+# rc 0 silent when QFF_RETRY_DELAYS (words of seconds, may be empty; no
+# leading zero, which bash arithmetic would read as octal) and
+# QFF_INFRA_DENIALS (an integer ≥ 1) are valid; else rc 1 and "bad <NAME>
+# (<value>)" for the first bad one.
+qff_retry_knobs_reason() {
+  local w val=${QFF_RETRY_DELAYS-}
+  local -a words
+  read -ra words <<<"$val" || true
+  for w in "${words[@]}"; do
+    if [[ ! $w =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+      echo "bad QFF_RETRY_DELAYS (${val//[$'\n\r']/ })"
+      return 1
+    fi
+  done
+  val=${QFF_INFRA_DENIALS-}
+  if [[ ! $val =~ ^[1-9][0-9]*$ ]]; then
+    echo "bad QFF_INFRA_DENIALS (${val//[$'\n\r']/ })"
+    return 1
+  fi
+  return 0
+}
+
+# The ladder's length L: the retry delays plus the first attempt.
+qff_retry_max() {
+  local -a words
+  read -ra words <<<"${QFF_RETRY_DELAYS-}" || true
+  echo $((${#words[@]} + 1))
+}
+
+# What follows attempt <attempts> (1-based): the delay in seconds before the
+# next one, or "pause" once the ladder is spent (attempts >= L).
+qff_retry_next() {
+  local n="${1-}"
+  local -a words
+  read -ra words <<<"${QFF_RETRY_DELAYS-}" || true
+  if [[ ! $n =~ ^[0-9]+$ ]] || ((n < 1 || n > ${#words[@]})); then echo pause; return 0; fi
+  echo "${words[n - 1]}"
 }
 
 # rc 1 when <repo_name> is a word of $QFF_NO_MERGE (repos the factory may
@@ -935,9 +1068,9 @@ _qff_record_path() {
 # into a filter). The file is replaced atomically (temp file + mv), so a
 # reader never sees half a record. rc 1 (stderr says why, nothing written)
 # for a bad id, an unknown field, an outcome other than running / needs-you /
-# ready / merged, a locked other than 1 or empty (1 = the factory locked the
-# issue's conversation and must unlock it), or an existing record that isn't a
-# JSON object.
+# ready / merged / retry, a locked other than 1 or empty (1 = the factory
+# locked the issue's conversation and must unlock it), or an existing record
+# that isn't a JSON object.
 qff_record_write() {
   local repo="${1-}" n="${2-}" f kv k v json tmp
   local -a named=()
@@ -949,10 +1082,11 @@ qff_record_write() {
     if [[ $kv != *=* ]]; then echo "qff_record_write: not key=value: $kv" >&2; return 1; fi
     k=${kv%%=*} v=${kv#*=}
     case $k in
-      checkout | project | branch | worktree | session_id | pr | started | outcome | bead | locked) ;;
+      checkout | project | branch | worktree | session_id | pr | started | outcome | bead \
+        | attempts | retry_at | infra | locked) ;;
       *) echo "qff_record_write: unknown field: $k" >&2; return 1 ;;
     esac
-    if [[ $k == outcome && ! $v =~ ^(running|needs-you|ready|merged)$ ]]; then
+    if [[ $k == outcome && ! $v =~ ^(running|needs-you|ready|merged|retry)$ ]]; then
       echo "qff_record_write: bad outcome: $v" >&2; return 1
     fi
     if [[ $k == locked && ! $v =~ ^1?$ ]]; then
@@ -1148,6 +1282,44 @@ qff_needs_you() {
   return "$rc"
 }
 
+# The run record that waits on outcome "retry" with the smallest retry_at,
+# printed as <repo>\t<n>\t<retry_at>\t<attempts>; every other waiting record
+# is logged ("retry: <repo>#<n> also waiting — later"). A non-numeric retry_at
+# sorts first and is printed as is (the caller treats it as unreadable).
+# Unreadable records and bad ids are skipped. Control characters in values
+# become spaces. Prints nothing when none waits. Always rc 0; writes nothing
+# but log lines.
+qff_retry_pending() {
+  local f raw repo n at att key best="" bestid="" bestkey=0 line
+  local -a v
+  local -a waiting=()
+  for f in "$QFF_STATE_DIR"/runs/*.json; do
+    if [[ ! -f $f ]]; then continue; fi
+    raw=$(jq -r 'if type != "object" then error("not an object") else
+        if .outcome == "retry" then
+          [.repo, .n, .retry_at, .attempts]
+          | map(if . == null then "" else tostring end | gsub("[[:cntrl:]]"; " "))
+          | (.[], ".")
+        else empty end end' "$f" 2>/dev/null) || continue
+    if [[ -z $raw ]]; then continue; fi
+    mapfile -t v <<<"$raw"
+    if ((${#v[@]} != 5)) || [[ ${v[4]} != . ]]; then continue; fi
+    repo=${v[0]} n=${v[1]} at=${v[2]} att=${v[3]}
+    if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]+$ ]]; then continue; fi
+    if [[ $at =~ ^[0-9]{1,15}$ ]]; then key=$((10#$at + 1)); else key=0; fi
+    line="$repo"$'\t'"$n"$'\t'"$at"$'\t'"$att"
+    if [[ -z $best ]] || ((key < bestkey)); then
+      if [[ -n $best ]]; then waiting+=("$bestid"); fi
+      best=$line bestid="$repo#$n" bestkey=$key
+    else
+      waiting+=("$repo#$n")
+    fi
+  done
+  for line in "${waiting[@]}"; do qff_log "retry: $line also waiting — later"; done
+  if [[ -n $best ]]; then printf '%s\n' "$best"; fi
+  return 0
+}
+
 # ─── orphans ─────────────────────────────────────
 
 # One factory:working issue left behind by a pass that died. The search
@@ -1157,6 +1329,10 @@ qff_needs_you() {
 # factory:<outcome> added, then factory:working removed — never a second
 # comment. The record is marked told as soon as qff_needs_you has run, even
 # when its label failed, so a failing label can't repeat the comment.
+# A record at outcome retry on an issue that also carries factory:retry is a
+# failure waiting on the clock, not an interruption: only factory:working
+# comes off, no needs-you, the record stays. Any other orphan carrying
+# factory:retry loses that label too once handed off (best effort, logged).
 # An issue that already carries factory:merged was merged by the factory (the
 # pass died, or failed to remove the label, after the merge): only
 # factory:working is removed and its run record deleted — no needs-you.
@@ -1166,7 +1342,7 @@ qff_needs_you() {
 # is not told again) — and, for an already merged issue, before the label and
 # the record go (a failed unlock is only logged there).
 _qff_recover_one() {
-  local repo="$1" n="$2" raw live outcome checkout branch sid pr labelled
+  local repo="$1" n="$2" raw live outcome checkout branch sid pr labelled retrylabel
   local -a extra=()
   raw=$(gh issue view "$n" -R "$repo" --json state,labels 2>/dev/null </dev/null) || raw=""
   live=$(jq -r -e 'if type == "object" and (.labels | type) == "array"
@@ -1189,6 +1365,8 @@ _qff_recover_one() {
     no) qff_log "orphan $repo#$n: no longer open with factory:working — left alone"; return 0 ;;
     *) qff_log "orphan $repo#$n: issue unreadable — left for the next pass"; return 0 ;;
   esac
+  retrylabel=$(jq -r 'if any(.labels[]; .name == "factory:retry") then 1 else 0 end' <<<"$raw" 2>/dev/null) \
+    || retrylabel=0
 
   if outcome=$(qff_record_get "$repo" "$n" outcome); then
     checkout=$(qff_record_get "$repo" "$n" checkout) || checkout=""
@@ -1201,6 +1379,16 @@ _qff_recover_one() {
     extra=(checkout="$checkout")
   fi
 
+  if [[ $outcome == retry && $retrylabel == 1 ]]; then
+    # Waiting on the clock, not interrupted: only the working label goes.
+    if gh issue edit "$n" -R "$repo" --remove-label factory:working >/dev/null 2>&1 </dev/null; then
+      qff_log "orphan $repo#$n: retry recorded — factory:working removed"
+    else
+      qff_log "orphan $repo#$n: removing factory:working failed"
+    fi
+    return 0
+  fi
+
   if [[ $outcome != needs-you && $outcome != ready ]]; then
     qff_needs_you "$repo" "$n" factory:needs-you "previous run interrupted" \
       "$checkout" "${branch:--}" "${sid:--}" "${pr:--}" && labelled=1 || labelled=0
@@ -1210,6 +1398,10 @@ _qff_recover_one() {
     labelled=1
   else
     labelled=0
+  fi
+  if ((labelled && retrylabel == 1)) \
+    && ! gh issue edit "$n" -R "$repo" --remove-label factory:retry >/dev/null 2>&1 </dev/null; then
+    qff_log "orphan $repo#$n: removing factory:retry failed"
   fi
   if ((!labelled)); then
     qff_log "orphan $repo#$n: needs-you label failed — factory:working kept, retried next pass"
@@ -1663,11 +1855,12 @@ qff_merge() {
 
 # A finished pass's summary line in factory.log, "<date> <time> pass: <repo>#<n>
 # outcome=<o> rc=<rc> reason=<r>": groups 1 stamp ("<date> <time>"), 2 repo,
-# 3 issue, 4 outcome, 5 reason. Other `pass:` lines — "pass: paused", "pass:
-# <repo>#<n> — run record update failed" — have no `outcome=` right after the
-# issue and never match. A reason may itself contain " outcome=": the first
-# one, right after the issue, is the pass's.
-_QFF_PASS_LINE_RE='^([0-9-]+ [0-9:]+) pass: ([^ #]+/[^ #]+)#([0-9]+) outcome=([^ ]+) rc=[^ ]+ reason=(.*)$'
+# 3 issue, 4 outcome, 5 rc (the run's exit code, or "-" when there was no run),
+# 6 reason. Other `pass:` lines — "pass: paused", "pass: <repo>#<n> — run record
+# update failed" — have no `outcome=` right after the issue and never match. A
+# reason may itself contain " outcome=": the first one, right after the issue,
+# is the pass's.
+_QFF_PASS_LINE_RE='^([0-9-]+ [0-9:]+) pass: ([^ #]+/[^ #]+)#([0-9]+) outcome=([^ ]+) rc=([^ ]+) reason=(.*)$'
 
 # <epoch> as local ISO 8601 with offset, exactly what `date -Iseconds` prints.
 # rc 1 when it isn't an epoch.
@@ -1697,9 +1890,13 @@ _qff_agent_json() {
 # of the run records saying `running`, the one with the newest `started`. `null`
 # without a live lock or a running record. Records that are unreadable, not a
 # JSON object or without a numeric issue and `started` are skipped. An empty
-# field is null.
+# field is null. A record whose `attempts` is a positive integer is a resumed
+# run: its `started` and elapsed minutes count from the claim's latest
+# `resume <repo>#<n>` line of runs.log, when that stamp is readable and not
+# older than the record's `started`, else from the record's `started`. Records
+# are never written.
 _qff_running_json() {
-  local now="${1-}" f line best started iso
+  local now="${1-}" f line best started iso resumed repo n stamp ep
   local -a found=()
   if ! qff_lock_live; then echo null; return 0; fi
   for f in "$QFF_STATE_DIR"/runs/*.json; do
@@ -1711,6 +1908,7 @@ _qff_running_json() {
          and ((.n // "" | tostring) | test("^[0-9]+\\z"))
          and ((.repo | field) != null)
       then {repo: (.repo | tostring), issue: (.n | tostring | tonumber), started: (.started | tostring | tonumber),
+            resumed: (((.attempts // "" | tostring) | test("^[0-9]+\\z")) and ((.attempts | tostring | tonumber) > 0)),
             session_id: (.session_id | field), branch: (.branch | field), worktree: (.worktree | field)}
       else empty end' "$f" 2>/dev/null </dev/null) || continue
     if [[ -n $line ]]; then found+=("$line"); fi
@@ -1718,10 +1916,18 @@ _qff_running_json() {
   if ((${#found[@]} == 0)); then echo null; return 0; fi
   best=$(printf '%s\n' "${found[@]}" | jq -sc 'max_by([.started, .repo, .issue])') || return 1
   started=$(jq -r '.started' <<<"$best") || return 1
+  resumed=$(jq -r '.resumed' <<<"$best") || return 1
+  if [[ $resumed == true ]]; then
+    repo=$(jq -r '.repo' <<<"$best") || return 1
+    n=$(jq -r '.issue' <<<"$best") || return 1
+    stamp=$(awk -v id="$repo#$n" '$3 == "resume" && $4 == id { s = $1 " " $2 } END { print s }' \
+      "$QFF_LOG_DIR/runs.log" 2>/dev/null) || stamp=""
+    if [[ -n $stamp ]] && ep=$(_qff_stamp_epoch "$stamp") && ((ep >= started)); then started=$ep; fi
+  fi
   iso=$(_qff_iso "$started") || iso=""
-  jq -c --argjson now "$now" --arg iso "$iso" \
+  jq -c --argjson now "$now" --argjson started "$started" --arg iso "$iso" \
     '{repo, issue, started: (if $iso == "" then null else $iso end),
-      elapsed_minutes: ((($now - .started) / 60) | floor), session_id, branch, worktree}' <<<"$best"
+      elapsed_minutes: ((($now - $started) / 60) | floor), session_id, branch, worktree}' <<<"$best"
 }
 
 # The issues waiting for the owner, a JSON array: the open ones labelled
@@ -1783,7 +1989,7 @@ _qff_last_pass_json() (
   line=${raw##*$'\n'}
   if [[ ! $line =~ $_QFF_PASS_LINE_RE ]]; then echo null; return 0; fi
   stamp=${BASH_REMATCH[1]} repo=${BASH_REMATCH[2]} n=${BASH_REMATCH[3]}
-  outcome=${BASH_REMATCH[4]} reason=${BASH_REMATCH[5]}
+  outcome=${BASH_REMATCH[4]} reason=${BASH_REMATCH[6]}
   if epoch=$(_qff_stamp_epoch "$stamp"); then at=$(_qff_iso "$epoch") || at=""; fi
   jq -nc --arg at "$at" --arg repo "$repo" --arg n "$n" --arg outcome "$outcome" --arg reason "$reason" \
     '{at: (if $at == "" then null else $at end), repo: $repo, issue: ($n | tonumber),
@@ -1804,12 +2010,26 @@ _qff_last_pass_json() (
 # refresh its own cache). rc 1, one line on stderr naming the source and nothing
 # on stdout, when a source can't be read: runs.log, factory.log, a waiting
 # search, the queue.
+# paused_reason is the pause file's first line (control characters become
+# spaces), null without a file or with an empty first line (an owner's touch).
+# retry is null, or the earliest waiting `retry` record (qff_retry_pending), from
+# the run records alone (no gh call): {repo, issue, attempts, max_attempts,
+# retry_at, due, after_unpause, reason}. attempts non-numeric counts as 0;
+# retry_at is ISO 8601, null with due true when it isn't an epoch (the next
+# pass hands that record over as unreadable); after_unpause is attempts >=
+# max_attempts (the ladder's end: only an unpause resumes it); reason is the
+# record's `infra` text, null when absent.
 qff_status_json() {
   local QFF_NO_LOG=1   # dynamic scope: the walk and the record reads stay silent too
   local now_epoch now_iso paused=false starts last_pass agent running waiting walk queue cap=null quota
+  local pause_line="" retry=null rline rrepo rn rat rat_iso ratt rmax rreason
   now_epoch=$(date +%s)
   now_iso=$(_qff_iso "$now_epoch") || now_iso=""
-  if [[ -e $QFF_STATE_DIR/pause ]]; then paused=true; fi
+  if [[ -e $QFF_STATE_DIR/pause ]]; then
+    paused=true
+    IFS= read -r pause_line <"$QFF_STATE_DIR/pause" 2>/dev/null || true
+    pause_line=${pause_line//[[:cntrl:]]/ }
+  fi
   if [[ $QFF_DAILY_CAP =~ ^(0|[1-9][0-9]*)$ ]]; then cap=$QFF_DAILY_CAP; fi
 
   if ! starts=$(qff_today_starts); then
@@ -1829,11 +2049,40 @@ qff_status_json() {
     quota+='"updated_at":null,"age_minutes":null,"source":null,"reason":"quota unavailable (quota check failed)"}'
   fi
 
-  jq -nc --arg now "$now_iso" --argjson paused "$paused" --argjson agent "$agent" --argjson running "$running" \
+  rline=$(qff_retry_pending) || rline=""
+  if [[ -n $rline ]]; then
+    # Only repo and n come off the line (never empty); the rest is read from the
+    # record, so an empty retry_at can't shift the tab-split fields.
+    IFS=$'\t' read -r rrepo rn _ <<<"$rline"
+    rat=$(qff_record_get "$rrepo" "$rn" retry_at 2>/dev/null </dev/null) || rat=""
+    ratt=$(qff_record_get "$rrepo" "$rn" attempts 2>/dev/null </dev/null) || ratt=""
+    if [[ ! $ratt =~ ^[0-9]{1,9}$ ]]; then ratt=0; fi
+    rmax=$(qff_retry_max)
+    rreason=$(qff_record_get "$rrepo" "$rn" infra 2>/dev/null </dev/null) || rreason=""
+    rreason=${rreason//[[:cntrl:]]/ }
+    rat_iso=""
+    if [[ $rat =~ ^[0-9]{1,15}$ ]]; then
+      rat=$((10#$rat))
+      rat_iso=$(_qff_iso "$rat") || rat_iso=""
+    else rat=""; fi
+    if [[ -z $rat_iso ]]; then rat=""; fi
+    retry=$(jq -nc --arg repo "$rrepo" --arg n "$rn" --arg att "$ratt" --arg max "$rmax" --arg at "$rat" \
+      --arg at_iso "$rat_iso" --arg now "$now_epoch" --arg reason "$rreason" \
+      '($att | tonumber) as $a | ($max | tonumber) as $m
+       | {repo: $repo, issue: ($n | tonumber), attempts: $a, max_attempts: $m,
+          retry_at: (if $at == "" then null else $at_iso end),
+          due: ($at == "" or ($now | tonumber) >= ($at | tonumber)),
+          after_unpause: ($a >= $m), reason: (if $reason == "" then null else $reason end)}') \
+      || { echo "quickfix-factory: retry state unavailable" >&2; return 1; }
+  fi
+
+  jq -nc --arg now "$now_iso" --argjson paused "$paused" --arg pause_line "$pause_line" \
+    --argjson retry "$retry" --argjson agent "$agent" --argjson running "$running" \
     --argjson started "$starts" --argjson cap "$cap" --argjson waiting "$waiting" --argjson queue "$queue" \
     --argjson last_pass "$last_pass" --argjson quota "$quota" \
-    '{now: $now, paused: $paused, agent: $agent, running: $running, today: {started: $started, cap: $cap},
-      quota: $quota, waiting: $waiting, queue: $queue, last_pass: $last_pass}' \
+    '{now: $now, paused: $paused, paused_reason: (if $pause_line == "" then null else $pause_line end),
+      agent: $agent, running: $running, today: {started: $started, cap: $cap},
+      quota: $quota, waiting: $waiting, retry: $retry, queue: $queue, last_pass: $last_pass}' \
     || { echo "quickfix-factory: status unavailable" >&2; return 1; }
 }
 
@@ -1844,6 +2093,7 @@ qff_status_json() {
 # tells them apart.
 qff_status_text() {
   jq -r --arg cap_knob "$QFF_DAILY_CAP" '
+    . as $top |
     def clean: tostring | gsub("[[:cntrl:]]"; " ");
     def issue: "\(.repo | clean)#\(.issue)";
     "quickfix-factory status, \(.now)",
@@ -1851,7 +2101,8 @@ qff_status_text() {
     "Agent:    " + (if .agent.loaded
                     then "loaded" + (if .agent.last_exit == null then "" else ", last exit code \(.agent.last_exit)" end)
                     else "not loaded" end),
-    "Paused:   " + (if .paused then "yes (pause file present)" else "no" end),
+    "Paused:   " + (if .paused then (if .paused_reason == null then "yes (pause file present)"
+                                    else "yes — \(.paused_reason | clean)" end) else "no" end),
     "Today:    " + (if .today.cap != null then "\(.today.started) of \(.today.cap) runs started"
                     elif $cap_knob == "" then "\(.today.started) runs started (no daily cap)"
                     else "\(.today.started) runs started (no valid cap)" end),
@@ -1866,12 +2117,21 @@ qff_status_text() {
     (if .running == null then empty else
        (.running | "          branch \(.branch // "-" | clean), session \(.session_id // "-" | clean), worktree \(.worktree // "-" | clean)") end),
     "",
+    "Retrying: " + (if .retry == null then "nothing" else
+                      (.retry | "\(issue) "
+                       + (if .after_unpause and $top.paused then "after you unpause"
+                          elif .retry_at == null then "next pass (record unreadable)"
+                          elif .due then "next pass (due since \(.retry_at[11:16]))"
+                          else "at \(.retry_at[11:16])" end)
+                       + " (attempt \(.attempts + 1) of \(.max_attempts))"
+                       + (if .reason == null then "" else ": \(.reason | clean)" end)) end),
+    "",
     "Waiting for you (\(.waiting | length)):",
     (if (.waiting | length) == 0 then "  nothing" else
        .waiting[] | "  \(.label | clean)  \(issue)  \(.title | clean)"
                     + (if .tmux_session == null then "" else "  [tmux \(.tmux_session | clean)]" end) end),
     "",
-    "Queue (\(.queue | length)):",
+    "Queue (\(.queue | length))\(if .retry == null then "" else " — on hold while a retry waits" end):",
     (if (.queue | length) == 0 then "  empty" else
        .queue[] | "  \(if .eligible then "eligible" else "skipped " end)  \(issue)  \((.created | clean)[0:10])  \(.title | clean)"
                   + (if .eligible then "" else " (\(.reason | clean))" end) end),
@@ -1883,50 +2143,103 @@ qff_status_text() {
 # A `start` line of runs.log, "<date> <time> start <repo>#<n>": groups 1 date,
 # 2 time, 3 repo, 4 issue.
 _QFF_START_LINE_RE='^([0-9-]+) ([0-9:]+) start ([^ #]+/[^ #]+)#([0-9]+)$'
+# A `resume` line of runs.log (a waiting retry re-claimed), same groups.
+_QFF_RESUME_LINE_RE='^([0-9-]+) ([0-9:]+) resume ([^ #]+/[^ #]+)#([0-9]+)$'
 
-# What the headless run of <repo>#<n> started on <day> printed, from
-# $QFF_LOG_DIR/runs/<day>-<owner>__<repo>-<n>.json: {cost_usd, tokens,
-# session_id}, each null on its own when that field is missing or not what it
-# should be (tokens: per model, in = input + cache read + cache creation tokens,
-# out = output tokens). The whole answer is `null` when the file is missing,
-# unreadable, empty (a live run's file is 0 bytes) or not exactly one JSON
-# object, and when <repo> isn't a plain slug (it is part of a file name).
+# What the headless runs of the claim of <repo>#<n> started on <day> printed:
+# $QFF_LOG_DIR/runs/<day>-<owner>__<repo>-<n>.json (the first run), then each
+# <same>.r<k>.json (resume k) in numeric k order, as {cost_usd, tokens,
+# session_id}. Each file on its own: cost_usd, tokens and session_id are null
+# on their own when missing or not what they should be (tokens: per model,
+# in = input + cache read + cache creation tokens, out = output tokens); a
+# file that is missing, unreadable, empty (a live run's file is 0 bytes) or
+# not exactly one JSON object is skipped. A resumed run prints its session's
+# totals, so the files are walked with a running total, never summed blindly:
+# a file whose cost is >= the total replaces it (its figure already holds the
+# earlier attempts), a lower one (the session's totals weren't carried over)
+# is added to it; tokens take the same choice as the cost of that file (per
+# model when added; null when either side is). While the total has no number
+# the next file replaces it; after that, a file with no number for a cost
+# changes neither. session_id: the latest file's that has one. The whole
+# answer is `null` when no file is read, and when <repo> isn't a plain slug
+# (it is part of a file name).
 _qff_report_run_json() {
-  local day="${1-}" repo="${2-}" n="${3-}" f out
+  local day="${1-}" repo="${2-}" n="${3-}" base f k one
+  local -a files=() each=()
   if ! _qff_repo_ok "$repo"; then echo null; return 0; fi
-  f="$QFF_LOG_DIR/runs/$day-${repo%%/*}__${repo#*/}-$n.json"
-  out=$(jq -c -s '
-    if length == 1 and (.[0] | type) == "object" then .[0] | {
-      cost_usd: (.total_cost_usd | if type == "number" then . else null end),
-      tokens: (try (.modelUsage | if type == "object"
-                      then with_entries(.value |= {in: ((.inputTokens // 0) + (.cacheReadInputTokens // 0)
-                                                         + (.cacheCreationInputTokens // 0)),
-                                                   out: (.outputTokens // 0)})
-                      else null end) catch null),
-      session_id: (.session_id | if type == "string" then . else null end)}
-    else null end' "$f" 2>/dev/null </dev/null) || out=""
-  echo "${out:-null}"
+  base="$QFF_LOG_DIR/runs/$day-${repo%%/*}__${repo#*/}-$n"
+  files[0]="$base.json"
+  for f in "$base".r*.json; do   # no match: the pattern itself, which isn't .r<k>.json
+    k=${f#"$base".r} k=${k%.json}
+    if [[ $k =~ ^[1-9][0-9]{0,5}$ ]]; then files[k]=$f; fi   # an indexed array walks k in numeric order
+  done
+  for f in "${files[@]}"; do
+    one=$(jq -c -s '
+      if length == 1 and (.[0] | type) == "object" then .[0] | {
+        cost_usd: (.total_cost_usd | if type == "number" then . else null end),
+        tokens: (try (.modelUsage | if type == "object"
+                        then with_entries(.value |= {in: ((.inputTokens // 0) + (.cacheReadInputTokens // 0)
+                                                           + (.cacheCreationInputTokens // 0)),
+                                                     out: (.outputTokens // 0)})
+                        else null end) catch null),
+        session_id: (.session_id | if type == "string" then . else null end)}
+      else empty end' "$f" 2>/dev/null </dev/null) || one=""
+    if [[ -n $one ]]; then each+=("$one"); fi
+  done
+  one=$(printf '%s\n' ${each[@]+"${each[@]}"} | jq -c -s '
+    def plus($a; $b): if $a == null or $b == null then null
+      else try (reduce ($b | to_entries[]) as $e ($a;
+                  .[$e.key] = {in: ((.[$e.key].in // 0) + $e.value.in),
+                               out: ((.[$e.key].out // 0) + $e.value.out)})) catch null end;
+    if length == 0 then null else
+      reduce .[1:][] as $f (.[0];
+        if (.cost_usd | type) != "number" then .cost_usd = $f.cost_usd | .tokens = $f.tokens
+        elif ($f.cost_usd | type) != "number" then .
+        elif $f.cost_usd >= .cost_usd then .cost_usd = $f.cost_usd | .tokens = $f.tokens
+        else .cost_usd = ((.cost_usd + $f.cost_usd) * 1e6 | round) / 1e6 | .tokens = plus(.tokens; $f.tokens) end
+        | .session_id = ($f.session_id // .session_id))
+    end' 2>/dev/null) || one=""
+  echo "${one:-null}"
 }
 
 # The runs of the last days, as one JSON object (<since> is YYYY-MM-DD):
 #   {since, runs[], totals{runs, by_outcome{merged, ready, needs-you, unfinished,
-#    running}, cost_usd, wall_minutes}}
-# One row per `start` line of runs.log dated on or after <since>, in file order:
-#   {repo, issue, started, ended, outcome, reason, state, wall_minutes, pr,
-#    cost_usd, tokens, session_id}
-# - ended / outcome / reason: the first pass summary of factory.log (see
-#   _QFF_PASS_LINE_RE) for that repo and issue stamped at or after the start and
-#   before the next start of the same issue, else null (a run that died, then
-#   rerun, never takes the rerun's summary).
-# - state: done (a summary was paired), running (the issue's latest start, a
-#   live pass lock and a run record saying `running`) or unfinished.
-# - wall_minutes: ended - started, rounded; never the run JSON's duration_ms.
+#    running, retrying}, cost_usd, wall_minutes, timed_out}}
+# One row per `start` line of runs.log (one claim) dated on or after <since>,
+# in file order:
+#   {repo, issue, started, ended, outcome, reason, state, attempts,
+#    wall_minutes, pr, cost_usd, tokens, session_id, timed_out}
+# A row's window is its issue's lines from its start up to the issue's next
+# start: in runs.log by file order, in factory.log (pass summaries, see
+# _QFF_PASS_LINE_RE) stamped at or after the start and before that next start
+# (a run that died, then rerun, never takes the rerun's summary).
+# - ended / outcome / reason: the window's first summary whose outcome isn't
+#   `retry` (a retry summary never ends a row), else null.
+# - state: done (a summary ended it), running (the issue's latest start, a live
+#   pass lock and a run record saying `running`), retrying (the issue's latest
+#   start, its record waiting on `retry`) or unfinished.
+# - attempts: 1 + the window's `resume` lines (_QFF_RESUME_LINE_RE).
+# - wall_minutes: the run time of the attempts, rounded: each attempt (the
+#   start, each resume) to the first summary after it, before the next attempt;
+#   so a cooldown or a pause never counts. An attempt with no summary (running,
+#   or died) adds nothing; null when no attempt has one. Never the run JSON's
+#   duration_ms.
 # - pr: N for outcome merged with the reason exactly "merged PR #N", optionally
 #   followed by the pass's denial note " (<k> permission denial(s): …)"; else,
 #   on the issue's latest start only, the run record's pr when it is a number;
 #   else null. Never read out of model text.
-# - cost_usd, tokens, session_id: _qff_report_run_json, on the issue's last
-#   start of that date only (a same-day rerun overwrites the file).
+# - cost_usd, tokens, session_id: _qff_report_run_json (the first run's file,
+#   then each resume's), on the issue's last start of that date only (a
+#   same-day claim overwrites the first run's file and drops the resumes').
+# - timed_out: true when the summary that ended the row says rc=142: the alarm
+#   (QFF_TIMEOUT) killed that run. The rc alone decides, never the reason (a
+#   trust check can replace it, and it is model text) and never the run files.
+#   As a rule the killed run printed no JSON, so the factory has no cost or
+#   tokens for it and doesn't price it: cost_usd and tokens are null, or hold
+#   only what the claim's earlier attempts printed (a run killed after it
+#   printed keeps its own). Else false, a row with no closing summary
+#   included. totals.timed_out counts these rows; totals.cost_usd is without
+#   the cost a killed run didn't print.
 # Stamps are ISO 8601 local with offset. Read-only: nothing is logged or
 # written, `gh`, tmux and launchctl are never called. rc 1, one line on stderr
 # and nothing on stdout, when runs.log or factory.log exists but can't be read
@@ -1938,7 +2251,7 @@ _qff_report_run_json() {
 qff_report_json() (
   LC_ALL=C
   local QFF_NO_LOG=1   # dynamic scope: the record reads stay silent too
-  local since="${1-}" f rc line stamp day repo n epoch iso outcome reason key rkey rec_o rec_p run entry live=false
+  local since="${1-}" f rc line stamp day repo n epoch iso outcome prc reason key rkey rec_o rec_p run entry live=false
   local seen_window=0 starts_raw passes_raw
   local -a entries=()
   local -A recs_outcome=() recs_pr=() runs_of=()
@@ -1951,7 +2264,8 @@ qff_report_json() (
   f="$QFF_LOG_DIR/runs.log" starts_raw=""
   if [[ -e $f ]]; then
     rc=0
-    starts_raw=$(LC_ALL=C grep -a -E -- "$_QFF_START_LINE_RE" "$f" 2>/dev/null </dev/null) || rc=$?
+    starts_raw=$(LC_ALL=C grep -a -E -e "$_QFF_START_LINE_RE" -e "$_QFF_RESUME_LINE_RE" "$f" 2>/dev/null </dev/null) \
+      || rc=$?
     if ((rc > 1)); then echo "quickfix-factory: runs.log unreadable" >&2; return 1; fi
   fi
   f="$QFF_LOG_DIR/factory.log" passes_raw=""
@@ -1962,10 +2276,20 @@ qff_report_json() (
   fi
   if qff_lock_live; then live=true; fi
 
-  # Starts, from the first one in the window on: a row's pairing bound is the
-  # next start of its issue LATER IN THE FILE, so nothing before the window's
-  # first row matters. Later lines stay even when dated before <since>.
+  # Starts and resumes, in file order, from the first start in the window on: a
+  # row's window ends at the next start of its issue LATER IN THE FILE, so
+  # nothing before the window's first row matters. Later lines stay even when
+  # dated before <since>.
   while IFS= read -r line; do
+    if [[ $line =~ $_QFF_RESUME_LINE_RE ]]; then
+      if ((!seen_window)); then continue; fi
+      if ! epoch=$(_qff_stamp_epoch "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"); then continue; fi
+      entry=$(jq -nc --arg repo "${BASH_REMATCH[3]}" --arg n "${BASH_REMATCH[4]}" --argjson epoch "$epoch" \
+        '{kind: "resume", repo: $repo, issue: ($n | tonumber), epoch: $epoch}') \
+        || { echo "quickfix-factory: report unavailable" >&2; return 1; }
+      entries+=("$entry")
+      continue
+    fi
     if [[ ! $line =~ $_QFF_START_LINE_RE ]]; then continue; fi
     day=${BASH_REMATCH[1]} stamp="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}" repo=${BASH_REMATCH[3]} n=${BASH_REMATCH[4]}
     if ((!seen_window)); then
@@ -1976,7 +2300,7 @@ qff_report_json() (
     iso="" rec_o="" rec_p="" run=null
     if [[ ! $day < $since ]]; then
       iso=$(_qff_iso "$epoch") || iso=""
-      if _qff_repo_ok "$repo"; then   # the run record per issue, the run JSON per issue and day: read once
+      if _qff_repo_ok "$repo"; then   # the run record per issue, the run JSONs per issue and day: read once
         key="$repo#$n" rkey="$day $repo#$n"
         if [[ -z ${recs_outcome[$key]+x} ]]; then
           recs_outcome[$key]=$(qff_record_get "$repo" "$n" outcome) || recs_outcome[$key]=""
@@ -1998,29 +2322,38 @@ qff_report_json() (
   # Pass summaries: one dated before <since> can't pair with a start on or after it.
   while IFS= read -r line; do
     if [[ ! $line =~ $_QFF_PASS_LINE_RE ]]; then continue; fi
-    stamp=${BASH_REMATCH[1]} repo=${BASH_REMATCH[2]} n=${BASH_REMATCH[3]} outcome=${BASH_REMATCH[4]} reason=${BASH_REMATCH[5]}
+    stamp=${BASH_REMATCH[1]} repo=${BASH_REMATCH[2]} n=${BASH_REMATCH[3]} outcome=${BASH_REMATCH[4]}
+    prc=${BASH_REMATCH[5]} reason=${BASH_REMATCH[6]}
     day=${stamp%% *}
     if [[ $day < $since ]]; then continue; fi
     if ! epoch=$(_qff_stamp_epoch "$stamp"); then continue; fi
     iso=$(_qff_iso "$epoch") || iso=""
     entry=$(jq -nc --arg repo "$repo" --arg n "$n" --argjson epoch "$epoch" --arg iso "$iso" \
-      --arg outcome "$outcome" --arg reason "$reason" \
+      --arg outcome "$outcome" --arg rc "$prc" --arg reason "$reason" \
       '{kind: "pass", repo: $repo, issue: ($n | tonumber), epoch: $epoch,
-        iso: (if $iso == "" then null else $iso end), outcome: $outcome, reason: $reason}') \
+        iso: (if $iso == "" then null else $iso end), outcome: $outcome, rc: $rc, reason: $reason}') \
       || { echo "quickfix-factory: report unavailable" >&2; return 1; }
     entries+=("$entry")
   done <<<"$passes_raw"
 
   # Stdin, not arguments: the entries can outgrow the argument limit.
   printf '%s\n' ${entries[@]+"${entries[@]}"} | jq -sc --arg since "$since" --argjson live "$live" '
-    map(select(.kind == "start")) as $S
+    map(select(.kind != "pass")) as $L
     | map(select(.kind == "pass")) as $P
-    | [ range(0; $S | length) as $i
-        | $S[$i] as $s
-        | select($s.date >= $since)
-        | [ $S[$i + 1:][] | select(.repo == $s.repo and .issue == $s.issue) ] as $later
-        | ( first($P[] | select(.repo == $s.repo and .issue == $s.issue and .epoch >= $s.epoch
-                                and (($later | length) == 0 or .epoch < $later[0].epoch))) // null ) as $p
+    | [ range(0; $L | length) as $i
+        | $L[$i] as $s
+        | select($s.kind == "start" and $s.date >= $since)
+        | [ $L[$i + 1:][] | select(.repo == $s.repo and .issue == $s.issue) ] as $after
+        | [ $after[] | select(.kind == "start") ] as $later
+        # the attempts: the start, then the resumes up to the next start
+        | ([$s] + [ $after | .[0:(map(.kind == "start") | index(true)) // length][] ]) as $tries
+        | [ $P[] | select(.repo == $s.repo and .issue == $s.issue and .epoch >= $s.epoch
+                          and (($later | length) == 0 or .epoch < $later[0].epoch)) ] as $mine
+        | (first($mine[] | select(.outcome != "retry")) // null) as $p
+        | [ range(0; $tries | length) as $k
+            | ($tries[$k + 1].epoch // null) as $next
+            | first($mine[] | select(.epoch >= $tries[$k].epoch and ($next == null or .epoch < $next)))
+            | .epoch - $tries[$k].epoch ] as $spans
         | (($later | length) == 0) as $latest
         | ([ $later[] | select(.date == $s.date) ] | length == 0) as $lastday
         | ($p != null) as $done
@@ -2028,8 +2361,10 @@ qff_report_json() (
             ended: $p.iso, outcome: $p.outcome, reason: $p.reason,
             state: (if $done then "done"
                     elif $latest and $live and $s.rec_outcome == "running" then "running"
+                    elif $latest and $s.rec_outcome == "retry" then "retrying"
                     else "unfinished" end),
-            wall_minutes: (if $done then ((($p.epoch - $s.epoch) / 60) | round) else null end),
+            attempts: ($tries | length),
+            wall_minutes: (if ($spans | length) == 0 then null else (($spans | add) / 60 | round) end),
             pr: (if $done and $p.outcome == "merged"
                     and ($p.reason | test("\\Amerged PR #[0-9]+( \\([0-9]+ permission denial\\(s\\): .*\\))?\\z"))
                  then ($p.reason | capture("\\Amerged PR #(?<n>[0-9]+)").n | tonumber)
@@ -2037,22 +2372,25 @@ qff_report_json() (
                  else null end),
             cost_usd: (if $lastday then $s.run.cost_usd else null end),
             tokens: (if $lastday then $s.run.tokens else null end),
-            session_id: (if $lastday then $s.run.session_id else null end) } ]
+            session_id: (if $lastday then $s.run.session_id else null end),
+            timed_out: ($p.rc == "142") } ]
     | . as $rows
     | { since: $since, runs: $rows,
         totals: { runs: ($rows | length),
-                  # the five keys only: a summary with any other outcome counts in `runs` alone
+                  # the six keys only: a summary with any other outcome counts in `runs` alone
                   by_outcome: (reduce ($rows[] | if .state == "done" then .outcome else .state end) as $k
-                                 ({merged: 0, ready: 0, "needs-you": 0, unfinished: 0, running: 0};
+                                 ({merged: 0, ready: 0, "needs-you": 0, unfinished: 0, running: 0, retrying: 0};
                                   if has($k) then .[$k] += 1 else . end)),
                   cost_usd: ([$rows[].cost_usd | numbers] | add // 0 | (. * 1e6 | round) / 1e6),
-                  wall_minutes: ([$rows[].wall_minutes | numbers] | add // 0) } }' \
+                  wall_minutes: ([$rows[].wall_minutes | numbers] | add // 0),
+                  timed_out: ([$rows[] | select(.timed_out)] | length) } }' \
     || { echo "quickfix-factory: report unavailable" >&2; return 1; }
 )
 
 # qff_report_json's object on stdin, as a totals header and a table. Reasons
 # are model text: control characters become spaces, so nothing in them can
-# drive the terminal.
+# drive the terminal. A `timed_out` row's COST says `timed out`, and the header
+# then ends `, N timed-out run(s) not priced`.
 qff_report_text() {
   jq -r '
     def clean: tostring | gsub("[[:cntrl:]]"; " ");
@@ -2066,21 +2404,23 @@ qff_report_text() {
         (.started | if . == null then "?" else .[0:10] + " " + .[11:16] end),
         "\(.repo | clean)#\(.issue)",
         (if .state == "done" then (.outcome | clean) else .state end),
+        (if .attempts == null then "-" else (.attempts | tostring) end),
         (if .wall_minutes == null then "-" else (.wall_minutes | tostring) end),
         (if .pr == null then "-" else "#\(.pr)" end),
-        (.cost_usd | money),
+        (if .timed_out == true then "timed out" else (.cost_usd | money) end),
         ((.reason // "-") | clean)])) as $rows
-    | ([["STARTED", "ISSUE", "RESULT", "MIN", "PR", "COST"]] + ($rows | map(.[0:6]))
+    | ([["STARTED", "ISSUE", "RESULT", "ATT", "MIN", "PR", "COST"]] + ($rows | map(.[0:7]))
        | transpose | map(map(length) | max)) as $w
-    | def line($r): [range(0; 6) as $i | $r[$i] | if $i == 3 then padl($w[$i]) else padr($w[$i]) end]
-                    | join("  ") + "  " + $r[6];
+    | def line($r): [range(0; 7) as $i | $r[$i] | if $i == 3 or $i == 4 then padl($w[$i]) else padr($w[$i]) end]
+                    | join("  ") + "  " + $r[7];
     "quickfix-factory report, since \(.since)",
     "",
     "\($t.runs) runs: \($t.by_outcome | to_entries | map("\(.value) \(.key)") | join(", "))",
-    "\($t.wall_minutes) min of wall time, \($t.cost_usd | money) spent",
+    ("\($t.wall_minutes) min of wall time, \($t.cost_usd | money) spent"
+     + (if ($t.timed_out // 0) > 0 then ", \($t.timed_out) timed-out run(s) not priced" else "" end)),
     "",
     (if ($rows | length) == 0 then "No runs in this window."
-     else line(["STARTED", "ISSUE", "RESULT", "MIN", "PR", "COST", "REASON"]), ($rows[] | line(.)) end)'
+     else line(["STARTED", "ISSUE", "RESULT", "ATT", "MIN", "PR", "COST", "REASON"]), ($rows[] | line(.)) end)'
 }
 
 # ─── janitor ─────────────────────────────────────
@@ -2284,7 +2624,8 @@ _qff_janitor_one() {
 }
 
 # Clean up after issues the owner took over. A run record qualifies when:
-#   • its outcome is needs-you or ready, and its branch is the issue's own;
+#   • its outcome is needs-you or ready (retry, running and merged records
+#     are left alone), and its branch is the issue's own;
 #   • its PR is merged: the record's `pr` once gh shows it is this branch's
 #     same-repo PR, else `gh pr list -R <repo> --head <branch> --state merged`
 #     filtered to same-repo PRs with exactly that head;

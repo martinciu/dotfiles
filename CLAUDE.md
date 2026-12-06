@@ -182,6 +182,18 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   `<prefix> T`; TPM `omerxx/tmux-sessionx`). 70%×70%, sources tmux +
   tmuxinator, zoxide off, filter-current on. Zoxide still loaded for `z`-cd
   (`_ZO_EXCLUDE_DIRS` blocks `~`, Downloads, .config, Library).
+- **`<prefix> s` (tmux's own chooser) shows Claude state.** `bind s` runs
+  `tmux-claude-status`, then `choose-tree -Zs -F …`: one glyph per window
+  after the session name, one before each window name when expanded. Red `●`
+  my turn (`idle`/`waiting`), green `◐` working (`busy`), dim `·` no Claude
+  in that window; a session with none shows no glyphs. Source is Claude
+  Code's undocumented registry `~/.claude/sessions/<pid>.json` (`pid` +
+  `status` only; an unknown status marks nothing). **Joined to a window by
+  process ancestry, not the registry's `tmux` field** — pane ids repeat
+  across tmux servers. State is as of the key press. The `-F` format restates
+  tmux 3.8's default rows (the smoke fails when an upgrade changes them);
+  its continued lines must start in column 0. ANSI colours, so it follows
+  `theme-set`. Smoke: `scripts/test-tmux-claude-status.sh`.
 - **`s` is the worktree+session command** (`bin/s` → `~/.local/bin/s`).
   `s [<project>] [<name>]`: inside tmux single arg = worktree name (project
   from cwd); outside = project name; two args = `<project> <name>`. Session
@@ -204,10 +216,15 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   (`QFF_DAILY_CAP=<n>` sets one). Before a
   claim the pass reads `ccpulse status --json` and skips (claims nothing) when
   the 7-day quota is past `100 − max(5, 8 × days to reset)`%, older than 4 h
-  or unreadable (`QFF_QUOTA_*`). After a
+  or unreadable (`QFF_QUOTA_*`). An infrastructure failure (API error, an action
+  auto mode couldn't check, a Manual-mode start) goes to `factory:retry`: the
+  factory cools down, then resumes the session with `/mc:factory <n> resume`
+  (`QFF_RETRY_DELAYS`, default `1800 7200`; `QFF_INFRA_DENIALS`, default 3); the
+  ladder's end pauses the factory and notifies once; needs gruppo's factory.md
+  resume mode. After a
   merge to `main`, the owner runs bootstrap, then `quickfix-factory install`
   (refuses off the Studio, or before bootstrap linked `~/.local/bin/quickfix-factory`).
-  Read-only `quickfix-factory status [--json]` (now: lock, quota, queue, waiting) and
+  Read-only `quickfix-factory status [--json]` (now: lock, quota, queue, waiting, retry) and
   `report [--since D] [--json]` (runs, wall time, cost).
   A locale switch in the library happens only at the top of a subshell-bodied
   function (`f() ( LC_ALL=C; … )`), never as `local LC_*` or a bare `LC_ALL=C`
@@ -522,7 +539,7 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   `.claude/CLAUDE.md`. `bin/` files symlink to `~/.local/bin/`.
 - The repo's `.claude/CLAUDE.md` IS the user-global Claude config (symlinked to
   `~/.claude/CLAUDE.md`). Edits apply machine-wide.
-- Helpers: `.config/tmux/bin/{tmux-git-status,tmux-ssh-indicator,tmux-pr-detect,tmux-status-right}`.
+- Helpers: `.config/tmux/bin/{tmux-git-status,tmux-ssh-indicator,tmux-pr-detect,tmux-status-right,tmux-claude-status}`.
 
 ## Cheatsheets (`docs/`)
 
@@ -547,6 +564,7 @@ derivatives, re-run after swapping a source.
 - tmux SSH-indicator: `scripts/test-tmux-ssh-indicator.sh`
 - tmux PR-pin: `scripts/test-tmux-pr-status.sh`
 - tmux Claude usage: `scripts/test-tmux-claude-usage.sh`
+- tmux chooser Claude state: `scripts/test-tmux-claude-status.sh`
 - ccstatusline weekly chip: `scripts/test-ccstatusline-weekly.sh`
 - Moshi theme export: `scripts/test-moshi-theme.sh`
 - tmux conf shape: `scripts/test-tmux-conf-shape.sh`

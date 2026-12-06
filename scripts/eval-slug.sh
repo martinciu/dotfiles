@@ -42,13 +42,15 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# Tracked file: missing = FAIL; only a missing tool SKIPs (#431).
+[ -f "$FIXTURE" ] || { echo "❌ fixture missing: $FIXTURE" >&2; exit 1; }
+[ -f "$HELPER" ]  || { echo "❌ helper missing: $HELPER"  >&2; exit 1; }
+
 for tool in fish jq curl awk; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "⏭️  $tool not installed — skipping slug eval"; exit 0
   fi
 done
-[ -f "$FIXTURE" ] || { echo "❌ fixture missing: $FIXTURE" >&2; exit 1; }
-[ -f "$HELPER" ]  || { echo "❌ helper missing: $HELPER"  >&2; exit 1; }
 
 # LM Studio gate — same probe as test-slm.sh. No server → SKIP (CI-friendly).
 SLM_URL_DEFAULT="${SLM_URL:-http://localhost:1234/v1}"
