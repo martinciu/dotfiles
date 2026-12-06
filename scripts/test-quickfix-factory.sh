@@ -782,6 +782,10 @@ r=$(QFF_RETRY_DELAYS='08' qff_retry_knobs_reason); rc=$?
 assert_eq "$r|$rc" "bad QFF_RETRY_DELAYS (08)|1" "knobs: a leading-zero delay (octal to bash arithmetic) -> bad"
 r=$(QFF_RETRY_DELAYS='0 60' qff_retry_knobs_reason); rc=$?
 assert_eq "$r|$rc" "|0" "knobs: a zero delay is a number (valid)"
+r=$(QFF_RETRY_DELAYS='99999999999999999999' qff_retry_knobs_reason); rc=$?
+assert_eq "$r|$rc" "bad QFF_RETRY_DELAYS (99999999999999999999)|1" "knobs: a 20-digit delay (would wrap) -> bad"
+r=$(QFF_RETRY_DELAYS='999999999' qff_retry_knobs_reason); rc=$?
+assert_eq "$r|$rc" "|0" "knobs: a 9-digit delay is valid"
 
 # ─── section: qff_may_merge ─────────────────
 echo
@@ -3919,6 +3923,18 @@ run_cli
 assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=run failed: rc 1 $EM 2 action(s) not run: Ba sh, Ed it" \
   "pass: rc 1 + control characters in a tool name -> spaces, the reason stays one line"
 
+# ── merge-ready with undecided denials ends factory:ready (#454) ──
+cli_reset; claude_says $'did the work\nFACTORY: merge-ready PR #12' '.permission_denials = [{tool_name:"Bash", decision_reason_type:"auto_mode_unchecked"}]'
+run_cli
+assert_eq "$(rec outcome)" "ready" "undecided denial: merge-ready -> ready"
+assert_contains "$(summary)" "reason=ready to merge $EM auto mode couldn't check 1 action(s) (1 permission denial(s): Bash)" "undecided denial: reason + note"
+assert_not_contains "$(logf gh.log)" "pr merge" "undecided denial: no merge"
+assert_not_contains "$(logf gh.log)" "pr checks" "undecided denial: the gate is skipped"
+cli_reset; claude_says $'did the work\nFACTORY: merge-ready PR #12' "$ONE"; run_cli
+assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12 (1 permission denial(s): Bash)" "classifier refusal: the gate as today"
+cli_reset; claude_says $'did the work\nFACTORY: merge-ready PR #12' '.permission_denials = [{tool_name:"Bash"},{tool_name:"Edit"},{tool_name:"Bash"}]'; run_cli
+assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12 (3 permission denial(s): Bash, Edit)" "clean merge-ready past QFF_INFRA_DENIALS plain denials: never infrastructure"
+
 # ── an infrastructure failure releases the claim into factory:retry (#454) ──
 UNCH='.is_error = true | .permission_denials = [{tool_name:"Bash", decision_reason_type:"auto_mode_unchecked"}]'
 IR="infrastructure $EM auto mode couldn't check 1 action(s): Bash"
@@ -4052,8 +4068,8 @@ run_cli
 assert_eq "$rc" "0" "ladder end + label failed: exit 0"
 assert_true "ladder end + label failed: pause file written" test -s "$QFF_STATE_DIR/pause"
 assert_eq "$(sed -n 1p "$SHIM/osascript.args" 2>/dev/null)" "quick-fix factory paused" "ladder end + label failed: notification title"
-assert_eq "$(note_text)" "infrastructure failing $EM $IR. martinciu/ccpulse#547 goes to you next pass (factory:retry couldn't be added); the factory is paused: $QFF_STATE_DIR/pause." \
-  "ladder end + label failed: the notification says it goes to you next pass"
+assert_eq "$(note_text)" "infrastructure failing $EM $IR. martinciu/ccpulse#547 goes to you once you remove $QFF_STATE_DIR/pause (factory:retry couldn't be added)." \
+  "ladder end + label failed: the notification says it goes to you once the pause is removed"
 assert_not_contains "$(note_text)" "resumes" "ladder end + label failed: ... no resume promised"
 assert_not_contains "$(logf gh.log)" "--remove-label factory:working" "ladder end + label failed: factory:working kept"
 assert_contains "$(summary)" "$P outcome=retry rc=1 reason=$IR; factory paused (attempt 1 of 1)" "ladder end + label failed: summary"

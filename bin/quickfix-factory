@@ -322,6 +322,8 @@ read_run() {
     reason=$fail
     if ((k > 0)); then
       reason+=" — $k action(s) not run: $names"
+      # A fallback: an undecided denial on a failed run is classified as
+      # infrastructure first, so this is reached only if that is bypassed.
       if ((und_k > 0)); then reason+=" (auto mode couldn't check them)"; fi
     fi
     # The PR the run named, for the record: verdict stays empty.
@@ -401,6 +403,9 @@ judge_run() {
   # recorded pr in its place).
   if [[ $pr != "$cand" ]]; then
     reason="merge-ready PR #$cand ignored: $note"
+  elif ((10#$und_k > 0)); then
+    # Auto mode couldn't check an action the run took: no gate, no merge.
+    outcome=ready reason="ready to merge — auto mode couldn't check $und_k action(s)"
   elif ((no_merge)) || ! qff_may_merge "$repo"; then
     outcome=ready reason="ready to merge"
   elif ! oid=$(qff_merge_gate "$repo" "$n" "$pr" "$worktree" "$branch" "$started" "$result"); then
@@ -488,7 +493,7 @@ work_issue() {
 }
 
 # The hand-off of an infrastructure failure (outcome retry, reason the
-# infrastructure reason) for the pass globals repo n reason crc: the claim
+# infrastructure reason) for the pass globals repo n reason: the claim
 # goes back to the factory, not to the owner. Attempt k is the record's
 # attempts + 1 (a fresh claim reset them). Before the ladder's end
 # (QFF_RETRY_DELAYS) the issue waits until now + that attempt's delay; at its
@@ -535,7 +540,7 @@ retry_handoff() {
   if [[ ! -e $pause ]]; then qff_log "pass: $repo#$n — pause file not written"; fi
   if ((keep_working)); then
     qff_notify "quick-fix factory paused" \
-      "infrastructure failing — $reason. $repo#$n goes to you next pass (factory:retry couldn't be added); the factory is paused: $pause."
+      "infrastructure failing — $reason. $repo#$n goes to you once you remove $pause (factory:retry couldn't be added)."
   else
     qff_notify "quick-fix factory paused" \
       "infrastructure failing — $reason. $repo#$n resumes when you remove $pause."
