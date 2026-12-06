@@ -19,8 +19,11 @@
 #            the janitor have run); nothing is claimed either way (one
 #            "pass: <reason> — skipping <repo>#<n>" line);
 #         5. claim it (factory:working) and open its run record (when that
-#            can't be written: factory:needs-you, no run, exit 1), then bead +
-#            branch (issue_prepare), the primary checkout fast-forwarded (a new
+#            can't be written: factory:needs-you, no run, exit 1), then the
+#            issue's conversation is locked and its comments and edit history
+#            are checked once more with the lock on (a failed lock, or
+#            untrusted input: factory:needs-you, no run), then bead + branch
+#            (issue_prepare), the primary checkout fast-forwarded (a new
 #            branch only; a failed pull is logged, never fatal) and the
 #            worktree;
 #         6. claude -p "/mc:factory <n>" in the worktree, under an alarm;
@@ -34,9 +37,12 @@
 #            no-merge repo (or with --no-merge, or paused) → factory:ready;
 #            anything else → factory:needs-you. Both hand-offs open a tmux
 #            session resuming the run and notify;
-#         9. factory:working comes off (so a claimed issue ends with exactly
-#            one of factory:needs-you / factory:ready / factory:merged), and
-#            one summary line goes to factory.log.
+#         9. the factory's lock comes off first (a failed unlock keeps
+#            factory:working for the next pass; after a merge it is only
+#            logged and notified); then factory:working comes off (so a
+#            claimed issue ends with exactly one of factory:needs-you /
+#            factory:ready / factory:merged), and one summary line goes to
+#            factory.log.
 #   quickfix-factory install
 #       Renders launchd/com.martinciu.quickfix-factory.plist into
 #       ~/Library/LaunchAgents and (re)loads it. Studio only, and only once
@@ -347,6 +353,20 @@ work_issue() {
   outcome=needs-you
   runbase="$QFF_LOG_DIR/runs/$(date +%F)-${repo%%/*}__${repo#*/}-$n"
 
+  # Lock the issue's conversation, so nobody can comment (or delete a
+  # comment) while a run may read it, then check it once more with the lock
+  # on: whatever landed between the claim and the lock is caught here, and no
+  # bead, worktree or run exists yet. A failed lock never runs unlocked.
+  if ! out=$(qff_issue_lock "$repo" "$n"); then
+    reason=${out:-lock failed}; return 0
+  fi
+  if ! out=$(qff_comment_reason "$repo" "$n"); then
+    reason="untrusted input since claim: ${out:-comments unavailable}"; return 0
+  fi
+  if ! out=$(qff_edit_reason "$repo" "$n"); then
+    reason="untrusted input since claim: ${out:-edit check failed}"; return 0
+  fi
+
   # Bead + branch. issue_prepare exits on error, so it runs in a subshell, in
   # the checkout, with no stdin (a closed bead's prompt reads EOF → abort).
   prep_err="$runbase.prepare.err"
@@ -616,9 +636,16 @@ fi
 # Hand-off. Until the owner is told (label added), factory:working stays:
 # an unlabelled issue would be queued again. A merged issue has had
 # factory:merged added by qff_merge (a failure there is logged and notified)
-# and is closed: factory:working comes off either way.
-keep_working=0
+# and is closed: factory:working comes off either way. The factory's lock
+# comes off first (it reads the run record, so before the delete); when it
+# can't, a handed-off issue keeps factory:working, so the next pass retries
+# it, and a merged one only costs a log line and a notification.
+keep_working=0 unlock_failed=0
 if [[ $outcome == merged ]]; then
+  if ! qff_issue_unlock "$repo" "$n"; then
+    qff_log "pass: $repo#$n — unlock failed after the merge"
+    qff_notify "quick-fix factory" "$repo#$n: merged, but the issue is still locked — unlock it by hand"
+  fi
   qff_record_delete "$repo" "$n" || { qff_log "pass: $repo#$n — run record delete failed"; internal=1; }
 else
   if ! qff_needs_you "$repo" "$n" "factory:$outcome" "$reason" "$checkout" \
@@ -626,10 +653,16 @@ else
     keep_working=1
   fi
   record outcome="$outcome"
+  if ! qff_issue_unlock "$repo" "$n"; then unlock_failed=1; fi
 fi
 if ((keep_working)); then
   qff_log "pass: $repo#$n — factory:$outcome not added; factory:working kept for the next pass"
-elif ! gh issue edit "$n" -R "$repo" --remove-label factory:working >/dev/null 2>&1 </dev/null; then
+fi
+if ((unlock_failed)); then
+  qff_log "pass: $repo#$n — unlock failed; factory:working kept for the next pass"
+fi
+if ((!keep_working && !unlock_failed)) \
+  && ! gh issue edit "$n" -R "$repo" --remove-label factory:working >/dev/null 2>&1 </dev/null; then
   qff_log "pass: $repo#$n — removing factory:working failed"
 fi
 

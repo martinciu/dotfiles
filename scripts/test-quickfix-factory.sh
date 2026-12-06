@@ -3719,6 +3719,87 @@ assert_contains "$(logf gh.log)" "--add-label factory:ready" "pass: paused befor
 assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=ready rc=0 reason=paused before merge" "pass: ... reason 'paused before merge'"
 rm -f "$SHIM/gh.hook"
 
+# ── the issue lock ──
+# between <a> <b> → the calls logged after the first line containing <a>, up
+# to the first later line containing <b>.
+between() { awk -v a="$1" -v b="$2" 'on && index($0, b) {exit} on {print} !on && index($0, a) {on=1}' "$SHIM/calls.log"; }
+LOCK_PUT="api repos/martinciu/ccpulse/issues/547/lock -X PUT"
+LOCK_DEL="api repos/martinciu/ccpulse/issues/547/lock -X DELETE"
+# after_claim <shell code> → runs once, right after the claim's label call.
+after_claim() {
+  printf '#!/opt/homebrew/bin/bash\ncase " $* " in *" --add-label factory:working "*) %s ;; esac\n' "$1" >"$SHIM/gh.hook"
+  chmod +x "$SHIM/gh.hook"
+}
+
+cli_reset
+run_cli
+assert_eq "$rc" "0" "lock: a clean merge-ready pass -> exit 0"
+assert_order "lock: the claim, then the lock, then the run" \
+  "--add-label factory:working" "$LOCK_PUT" "claude -p"
+mid=$(between "$LOCK_PUT" "claude -p")
+assert_contains "$mid" "api repos/martinciu/ccpulse/issues/547/comments --paginate" "lock: the comments are checked again with the lock on, before the run"
+assert_contains "$mid" "api graphql" "lock: ... and the edit history"
+assert_not_contains "$(between "--add-label factory:working" "$LOCK_PUT")" "issue view 547 --json title,body,url" \
+  "lock: nothing is prepared before the lock is on"
+assert_contains "$(summary)" "outcome=merged" "lock: ... the pass still merges"
+assert_eq "$(cat "$SHIM/locked-547")" "false" "lock: after a merge the issue is unlocked again"
+assert_order "lock: the unlock comes before factory:working is removed" "$LOCK_DEL" "--remove-label factory:working"
+
+cli_reset
+set_comments 547 bob; mv "$SHIM/comments-547.json" "$SHIM/comments.after"
+after_claim "cp '$SHIM/comments.after' '$SHIM/comments-547.json'"
+run_cli
+assert_eq "$rc" "0" "lock: a comment lands between the claim and the lock -> exit 0"
+assert_contains "$(comments)" "quickfix-factory: untrusted input since claim: comment by bob" "lock: ... needs-you 'untrusted input since claim: comment by bob'"
+assert_eq "$(logf claude.log)" "" "lock: ... the run never starts"
+assert_not_contains "$(logf gh.log)" "--json title,body,url" "lock: ... no bead, no branch"
+assert_eq "$(logf wt.log)" "" "lock: ... no worktree"
+assert_eq "$(cat "$SHIM/locked-547")" "false" "lock: ... and the issue is unlocked again"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "lock: ... factory:working removed"
+
+cli_reset
+set_graphql ".userContentEdits.nodes = [{editor: $(actor mallory)}]"; mv "$SHIM/graphql.json" "$SHIM/graphql.after"
+after_claim "cp '$SHIM/graphql.after' '$SHIM/graphql.json'"
+run_cli
+assert_contains "$(comments)" "untrusted input since claim: edited by mallory" "lock: an edit between the claim and the lock -> needs-you, no run"
+assert_eq "$(logf claude.log)" "" "lock: ... the run never starts"
+
+cli_reset; touch "$SHIM/lock.fail"
+run_cli
+assert_eq "$rc" "0" "lock: the lock call fails -> exit 0"
+assert_contains "$(comments)" "quickfix-factory: lock failed" "lock: ... needs-you 'lock failed'"
+assert_eq "$(logf claude.log)" "" "lock: ... no run without a lock"
+
+cli_reset; touch "$SHIM/locked.fail"
+run_cli
+assert_contains "$(comments)" "quickfix-factory: lock unavailable" "lock: the lock state can't be read -> needs-you 'lock unavailable'"
+assert_eq "$(logf claude.log)" "" "lock: ... no run"
+assert_not_contains "$(logf gh.log)" "/lock" "lock: ... nothing locked or unlocked blind"
+
+cli_reset; echo true >"$SHIM/locked-547"   # the owner locked it by hand
+run_cli
+assert_contains "$(summary)" "outcome=merged" "lock: an issue the owner had locked -> the pass runs and merges"
+assert_not_contains "$(logf gh.log)" "/lock" "lock: ... the factory neither locks nor unlocks it"
+assert_eq "$(cat "$SHIM/locked-547")" "true" "lock: ... it stays locked"
+
+cli_reset; claude_says $'stuck\nFACTORY: stopped — Step 3: no idea'; touch "$SHIM/unlock.fail"
+run_cli
+assert_eq "$rc" "0" "lock: the unlock fails on a needs-you hand-off -> exit 0"
+assert_contains "$(logf gh.log)" "--add-label factory:needs-you" "lock: ... the owner is still told"
+assert_not_contains "$(logf gh.log)" "--remove-label factory:working" "lock: ... factory:working stays, so the next pass retries the unlock"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 — unlock failed; factory:working kept for the next pass" "lock: ... and it is logged"
+assert_not_contains "$(flog)" "not added; factory:working kept" "lock: ... not as a failed label"
+assert_eq "$(rec locked)" "1" "lock: ... the record still says locked=1"
+
+cli_reset; touch "$SHIM/unlock.fail"
+run_cli
+assert_eq "$rc" "0" "lock: the unlock fails after a merge -> exit 0"
+assert_contains "$(summary)" "outcome=merged" "lock: ... the merge stands"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 — unlock failed after the merge" "lock: ... logged"
+assert_contains "$(logf osascript.args)" "merged, but the issue is still locked — unlock it by hand" "lock: ... and the owner is notified"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "lock: ... factory:working comes off"
+assert_order "lock: after a merge the unlock is tried before the record is deleted" "$LOCK_DEL" "--remove-label factory:working"
+
 # ── the run stops ──
 cli_reset
 claude_says "FACTORY: stopped $EM Step 1: no usable sketch"
