@@ -20,12 +20,14 @@
 #            factory:working → left to orphan recovery (exit 0); a record it
 #            can't resume from or a worktree that is gone → factory:needs-you;
 #            before its time → one cooldown line, exit 0; then the quota check
-#            (step 5) and the trust checks (untrusted → factory:needs-you), the
+#            (step 5) and the trust checks of step 8, the PR an earlier
+#            attempt recorded included (untrusted → factory:needs-you), the
 #            re-claim (factory:working on, factory:retry off, a runs.log
-#            `resume` line, never a cap slot; factory:working can't be added →
-#            exit 1) and claude -p --resume <session> "/mc:factory <n> resume"
-#            in the claim's worktree, under the alarm, judged and handed off as
-#            in steps 8-10. Every way through ends the pass but a drop;
+#            `resume` line, never a cap slot; factory:working can't be
+#            added → exit 1) and claude -p --resume <session>
+#            "/mc:factory <n> resume" in the claim's worktree, under the
+#            alarm, judged and handed off as in steps 8-10. Every way through
+#            ends the pass but a drop;
 #         4. the oldest eligible issue (or the one --issue names: the search
 #            is skipped, the skip reasons are not);
 #         5. the quota check, once there is an issue to claim: ccpulse's 7-day
@@ -381,8 +383,12 @@ read_run() {
 }
 
 # rc 0 and silent when only trusted people commented on or edited the pass's
-# issue (repo n); else rc 1 and the needs-you reason, "untrusted input since
-# claim: <why>" (an unreadable thread or history counts as untrusted).
+# issue (repo n) and, when the pass global pr is set, commented on or reviewed
+# that PR (public repos: qff_pr_comment_reason); else rc 1 and the needs-you
+# reason, "untrusted input since claim: <why>" (an unreadable thread or
+# history counts as untrusted). pr is only ever a PR gh showed is this claim's
+# (judge_run's, or the record's from an earlier attempt): a PR a run merely
+# named is never read.
 untrusted_reason() {
   local out
   if ! out=$(qff_comment_reason "$repo" "$n"); then
@@ -390,6 +396,9 @@ untrusted_reason() {
   fi
   if ! out=$(qff_edit_reason "$repo" "$n"); then
     echo "untrusted input since claim: ${out:-edit check failed}"; return 1
+  fi
+  if [[ -n $pr ]] && ! out=$(qff_pr_comment_reason "$repo" "$pr"); then
+    echo "untrusted input since claim: ${out:-PR comments unavailable}"; return 1
   fi
   return 0
 }
@@ -399,7 +408,8 @@ untrusted_reason() {
 # becomes -1): read_run, the PR check, the trust checks, the infrastructure
 # check, then the merge-ready branch (gate, merge). Reads the pass globals
 # repo n crc checkout branch worktree started bead no_merge, and pr (empty on
-# a first run; a resume brings the record's, for the hand-off's link only).
+# a first run; a resume brings the record's, for the PR-thread trust check
+# and the hand-off's link, never the gate).
 # Sets outcome (merged / ready / needs-you / retry), reason, pr (once gh shows
 # the run's PR is this run's; recorded) and, through read_run, timed_out
 # denied und_k und_names. Its own state (verdict, result, cand, note, ours) is
@@ -422,14 +432,10 @@ judge_run() {
   fi
 
   # The run read the issue: anyone untrusted who commented on or edited it
-  # since the claim may have steered it. Whatever the run said, the owner
-  # takes over.
+  # since the claim may have steered it, and on a public repo anyone can
+  # comment on or review the claim's verified PR. Whatever the run said, the
+  # owner takes over.
   if ! out=$(untrusted_reason); then reason=$out; return 0; fi
-  # On a public repo anyone can comment on or review the run's PR (only the
-  # one gh verified as this run's: a PR the run merely named is never read).
-  if [[ -n $pr ]] && ! out=$(qff_pr_comment_reason "$repo" "$pr"); then
-    reason="untrusted input since claim: ${out:-PR comments unavailable}"; return 0
-  fi
   # An infrastructure failure (an API error, actions auto mode couldn't
   # check, a Manual-mode start) is waited out, not handed over. Never a clean
   # merge-ready run: qff_infra_reason says no to it.
@@ -661,8 +667,10 @@ finish_pass() {
 #      UUID, no absolute worktree) or a worktree that's gone → needs-you now
 #      (no cooldown for a run that can't happen);
 #   4. before retry_at → one cooldown line, exit 0;
-#   5. the quota check (a skip leaves it waiting), then the trust checks:
-#      untrusted input → needs-you;
+#   5. the quota check (a skip leaves it waiting), then the trust checks
+#      (untrusted_reason: the issue, and the record's PR when it has one, a
+#      comment or review on it during the cooldown included): untrusted
+#      input → needs-you;
 #   6. the re-claim: factory:working on (fails → exit 1, nothing claimed),
 #      then factory:retry off, a `resume` line in runs.log (never a cap
 #      slot), record running (can't → needs-you, as for a fresh claim);

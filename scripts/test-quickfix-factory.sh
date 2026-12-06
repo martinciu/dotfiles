@@ -4483,6 +4483,46 @@ assert_not_contains "$(logf gh.log)" "--label quick-fix" "untrusted before resum
 cli_reset; waiting_retry 1 $((WNOW - 1)); set_graphql ".userContentEdits.nodes = [{editor: $(actor mallory)}]"; run_cli
 assert_contains "$(comments)" "untrusted input since claim: edited by mallory" "untrusted edit before resume: needs-you"
 assert_eq "$(logf claude.log)" "" "untrusted edit before resume: no run"
+# The PR an earlier attempt recorded (verified then) is re-checked before the
+# resume too (public repos): a stranger's comment or review on it during the
+# cooldown hands the issue to the owner, nothing runs.
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12; set_comments 12 bob; run_cli
+assert_eq "$rc" "0" "untrusted PR comment before resume: exit 0"
+assert_eq "$(logf claude.log)" "" "untrusted PR comment before resume: no run"
+assert_contains "$(comments)" "quickfix-factory: untrusted input since claim: PR comment by bob" \
+  "untrusted PR comment before resume: needs-you 'untrusted input since claim: PR comment by bob'"
+assert_contains "$(logf gh.log)" "api repos/martinciu/ccpulse/issues/12/comments --paginate" \
+  "untrusted PR comment before resume: the recorded PR's conversation is read"
+assert_order "untrusted PR comment before resume: factory:needs-you, then factory:retry off" \
+  "--add-label factory:needs-you" "--remove-label factory:retry"
+assert_not_contains "$(logf gh.log)" "--add-label factory:working" "untrusted PR comment before resume: not re-claimed"
+assert_not_contains "$(logf gh.log)" "--remove-label factory:working" "untrusted PR comment before resume: factory:working never touched"
+assert_contains "$(comments)" "/pull/12" "untrusted PR comment before resume: the hand-off links the recorded PR"
+assert_eq "$(rec outcome)" "needs-you" "untrusted PR comment before resume: record needs-you"
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=untrusted input since claim: PR comment by bob" \
+  "untrusted PR comment before resume: summary (no run: rc=-)"
+assert_not_contains "$(logf gh.log)" "--label quick-fix" "untrusted PR comment before resume: the pass ends there (no queue)"
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12; set_pr_thread reviews 12 bob; run_cli
+assert_eq "$(logf claude.log)" "" "untrusted PR review before resume: no run"
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=untrusted input since claim: PR review by bob" \
+  "untrusted PR review before resume: needs-you 'untrusted input since claim: PR review by bob'"
+assert_contains "$(logf gh.log)" "--remove-label factory:retry" "untrusted PR review before resume: factory:retry off"
+# The issue's own threads come first, as after a run.
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12
+set_pr_thread reviews 12 mallory; set_comments 547 bob; run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=untrusted input since claim: comment by bob" \
+  "untrusted PR review + issue comment before resume: the issue is checked first"
+# A private repo: the recorded PR's thread is no reason, the resume runs.
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12; set_pr_thread reviews 12 bob
+echo PRIVATE >"$SHIM/visibility"; run_cli
+assert_contains "$(logf claude.log)" "[--resume]" "PR review before resume, private repo: resumes"
+assert_not_contains "$(comments)" "PR review by" "PR review before resume, private repo: ... the review is not the reason"
+# No PR on record, and the resume names none: the PR thread is never read.
+cli_reset; waiting_retry 1 $((WNOW - 1)); claude_says "FACTORY: stopped $EM Step 1: x"; run_cli
+assert_contains "$(logf claude.log)" "[--resume]" "no PR on record: resumes"
+assert_not_contains "$(logf gh.log)" "--json visibility" "no PR on record: ... no visibility read for a PR thread"
+assert_not_contains "$(logf gh.log)" "pulls/12/" "no PR on record: ... nor any PR review thread"
+assert_not_contains "$(logf gh.log)" "issues/12/comments" "no PR on record: ... nor a PR conversation"
 # factory:needs-you can't be added: factory:retry stays (an unlabelled issue
 # would be queued again), the record is needs-you all the same.
 cli_reset; waiting_retry 1 $((WNOW - 1)); set_comments 547 bob; touch "$SHIM/add-label.factory:needs-you.fail"; run_cli
