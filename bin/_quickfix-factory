@@ -310,8 +310,8 @@ qff_checkout_for() {
   return 1
 }
 
-# rc 0 when <login> may comment on a factory issue: the owner or one of the
-# words in $QFF_TRUSTED_COMMENTERS (literal compare, no globbing).
+# rc 0 when <login> may comment on a factory issue or its PR: the owner or
+# one of the words in $QFF_TRUSTED_COMMENTERS (literal compare, no globbing).
 _qff_trusted_login() {
   local login="${1-}" t
   local -a trusted
@@ -323,11 +323,6 @@ _qff_trusted_login() {
   return 1
 }
 
-# rc 0 and silent when every comment on <owner/repo>#<n> was written by the
-# owner or a trusted commenter. Else rc 1 + one reason: "comment by <login>"
-# (the first other author; a missing or empty login is "unknown") or
-# "comments unavailable" (API error or an odd answer: an unreadable thread is
-# never taken for an empty one).
 # _qff_untrusted_author <api-path> → the first untrusted author of a GitHub
 # list (comments, review comments, reviews), read with `gh api <api-path>
 # --paginate`. rc 0 silent: every entry's user.login is trusted (or there are
@@ -352,6 +347,11 @@ _qff_untrusted_author() {
   return 0
 }
 
+# rc 0 and silent when every comment on <owner/repo>#<n> was written by the
+# owner or a trusted commenter. Else rc 1 + one reason: "comment by <login>"
+# (the first other author; a missing or empty login is "unknown") or
+# "comments unavailable" (API error or an odd answer: an unreadable thread is
+# never taken for an empty one).
 qff_comment_reason() {
   local repo="${1-}" n="${2-}" login rc=0
   if [[ $repo != */* || ! $n =~ ^[0-9]+$ ]]; then echo "comments unavailable"; return 1; fi
