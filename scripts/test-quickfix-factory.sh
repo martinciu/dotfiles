@@ -759,6 +759,13 @@ assert_eq "$(qff_denials "$T/ir.json" undecided)" $'1\tBash' "qff_denials: undec
 assert_eq "$(qff_denials "$T/ir.json" all)" $'2\tBash, Edit' "qff_denials: all, sorted unique"
 irj "$OK + {permission_denials:null}"
 assert_eq "$(qff_denials "$T/ir.json" all)" $'0\t' "qff_denials: null -> 0"
+# A marker in tool_input is text the model wrote: never an undecided denial.
+irj "$OK + {permission_denials:[{tool_name:\"Bash\", tool_input:{command:\"echo auto_mode_unchecked\"}}]}"
+assert_eq "$(qff_denials "$T/ir.json" undecided)" $'0\t' "qff_denials: a marker inside tool_input doesn't count"
+assert_eq "$(qff_denials "$T/ir.json" all)" $'1\tBash' "qff_denials: ... the entry is still a denial"
+assert_eq "$(ir 1 '')" "0|" "infra: a marker only inside tool_input -> not infra"
+irj "$OK + {permission_denials:[{tool_name:\"Bash\", tool_input:{command:\"Classifier unavailable\"}, reason:\"Auto mode could not evaluate\"}]}"
+assert_eq "$(qff_denials "$T/ir.json" undecided)" $'1\tBash' "qff_denials: a marker outside tool_input still counts beside one inside"
 assert_eq "$(qff_denials "$T/none.json" all)" $'0\t' "qff_denials: missing file -> 0"
 assert_eq "$(QFF_RETRY_DELAYS='1800 7200' qff_retry_max)" "3" "ladder: default length 3"
 assert_eq "$(QFF_RETRY_DELAYS='' qff_retry_max)" "1" "ladder: empty -> 1"
@@ -3943,14 +3950,16 @@ claude_says 'x' '.is_error = true | .api_error_status = 529'
 run_cli
 assert_eq "$(rec outcome)|$(rec infra)" "retry|infrastructure $EM API error 529" "retry: API error at rc 0 + is_error"
 
-# A Manual-mode start (rc 0, 3 plain denials, a stopped line): the infra reason
-# alone, without the pass's denial note (it already names the count).
+# A Manual-mode start (rc 0, 3 plain denials, a stopped line): the infra
+# reason names no tools, so the pass's denial note is appended as for any
+# outcome, and the record's infra carries it too.
+MANUAL="infrastructure $EM 3 actions denied (auto mode unavailable?) (3 permission denial(s): Bash, Edit)"
 cli_reset
-claude_says "FACTORY: stopped $EM Step 3: x" '.permission_denials = [{tool_name:"Bash"},{tool_name:"Bash"},{tool_name:"Edit"}]'
+claude_says "FACTORY: stopped $EM Step 3: x" '.permission_denials = [{tool_name:"Bash"},{tool_name:"Edit"},{tool_name:"Bash"}]'
 run_cli
-assert_eq "$(summary | sed 's/; resume at .*//')" "$P outcome=retry rc=0 reason=infrastructure $EM 3 actions denied (auto mode unavailable?)" \
-  "retry: Manual-mode start -> the infra reason, no denial note appended"
-assert_eq "$(rec infra)" "infrastructure $EM 3 actions denied (auto mode unavailable?)" "retry: ... and the record's infra is that one reason"
+assert_eq "$(summary | sed 's/; resume at .*//')" "$P outcome=retry rc=0 reason=$MANUAL" \
+  "retry: Manual-mode start -> the infra reason plus the denial note"
+assert_eq "$(rec outcome)|$(rec infra)" "retry|$MANUAL" "retry: ... and the record's infra carries the note"
 
 # Untrusted input since the claim still wins over an infrastructure failure.
 cli_reset
@@ -3972,6 +3981,26 @@ assert_not_contains "$(logf gh.log)" "--remove-label factory:working" "retry: la
 assert_eq "$(rec outcome)" "retry" "retry: label failed -> the record was written first (orphan recovery hands it over)"
 assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM factory:retry not added; factory:working kept for the next pass" \
   "retry: label failed -> logged"
+assert_eq "$(summary)" "$P outcome=retry rc=1 reason=$IR; factory:retry not added $EM the next pass hands it over (attempt 1 of 3)" \
+  "retry: label failed -> the summary promises no resume"
+assert_eq "$(logf osascript.args)" "" "retry: label failed (not the ladder's end) -> no notification"
+
+# A record whose attempts isn't a plain number. A first run can't reach this
+# (the claim resets attempts), so the record is changed during the run.
+RECF="$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json"
+cli_reset
+printf 1 >"$SHIM/claude.rc"
+claude_says 'gave up' "$UNCH"
+during_run "jq -c '.attempts = \"x\"' '$RECF' >'$RECF.t' && mv '$RECF.t' '$RECF'"
+run_cli
+assert_eq "$rc|$(rec outcome)|$(rec attempts)" "0|retry|1" "retry: a non-numeric attempts on record counts as 0 -> attempt 1"
+cli_reset
+printf 1 >"$SHIM/claude.rc"
+claude_says 'gave up' "$UNCH"
+during_run "jq -c '.attempts = \"08\"' '$RECF' >'$RECF.t' && mv '$RECF.t' '$RECF'"
+run_cli
+assert_eq "$rc|$(rec outcome)|$(rec attempts)" "0|retry|9" "retry: attempts 08 on record is decimal 8 (not octal) -> attempt 9"
+assert_contains "$(summary)" "; factory paused (attempt 9 of 3)" "retry: ... past the ladder's end -> paused"
 
 # The retry can't be recorded: no factory:retry (nothing would ever resume it);
 # factory:working stays for orphan recovery, the factory failed (exit 1).
@@ -4011,6 +4040,23 @@ assert_true "ladder end: retry_at = now" bash -c '[[ $1 =~ ^[0-9]+$ ]] && (( $2 
 assert_order "ladder end: factory:retry added, then factory:working comes off" \
   "--add-label factory:retry" "--remove-label factory:working"
 assert_contains "$(summary)" "$P outcome=retry rc=1 reason=$IR; factory paused (attempt 1 of 1)" "ladder end: summary"
+# Ladder end and factory:retry can't be added: the factory still pauses, but
+# the notification says the issue goes to the owner (orphan recovery hands it
+# over), never that it resumes.
+cli_reset
+CLI_ENV=(QFF_RETRY_DELAYS=)
+printf 1 >"$SHIM/claude.rc"
+claude_says 'gave up' "$UNCH"
+touch "$SHIM/add-label.factory:retry.fail"
+run_cli
+assert_eq "$rc" "0" "ladder end + label failed: exit 0"
+assert_true "ladder end + label failed: pause file written" test -s "$QFF_STATE_DIR/pause"
+assert_eq "$(sed -n 1p "$SHIM/osascript.args" 2>/dev/null)" "quick-fix factory paused" "ladder end + label failed: notification title"
+assert_eq "$(note_text)" "infrastructure failing $EM $IR. martinciu/ccpulse#547 goes to you next pass (factory:retry couldn't be added); the factory is paused: $QFF_STATE_DIR/pause." \
+  "ladder end + label failed: the notification says it goes to you next pass"
+assert_not_contains "$(note_text)" "resumes" "ladder end + label failed: ... no resume promised"
+assert_not_contains "$(logf gh.log)" "--remove-label factory:working" "ladder end + label failed: factory:working kept"
+assert_contains "$(summary)" "$P outcome=retry rc=1 reason=$IR; factory paused (attempt 1 of 1)" "ladder end + label failed: summary"
 # An owner's pause file created during the run is left as is.
 cli_reset
 CLI_ENV=(QFF_RETRY_DELAYS=)

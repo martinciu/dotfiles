@@ -273,17 +273,21 @@ qff_classify() {
 # The run JSON's permission denials: "<k>\t<names>". <mode> all counts every
 # entry; undecided only those whose JSON text holds a marker of auto mode
 # having been unable to check (auto_mode_unchecked, "Classifier unavailable",
-# "Auto mode could not evaluate"). <names> = the unique string tool_names,
-# sorted, "?" for an entry without one, control characters → spaces. rc 0
-# always: an unreadable file, an absent / null / non-array field is "0\t".
+# "Auto mode could not evaluate"), outside the entry's tool_input: that is
+# text the model wrote, so a marker in a command never counts (a run steered
+# by issue text could otherwise turn a stop into a retry, or a merge-ready
+# into ready). <names> = the unique string tool_names, sorted, "?" for an
+# entry without one, control characters → spaces. rc 0 always: an unreadable
+# file, an absent / null / non-array field is "0\t".
 qff_denials() {
   local file="${1-}" mode="${2-all}" out
   if ! out=$(jq -r --arg mode "$mode" '
       .permission_denials
       | if type == "array" then
-          [.[] | select($mode != "undecided" or (tojson
-                  | (contains("auto_mode_unchecked") or contains("Classifier unavailable")
-                     or contains("Auto mode could not evaluate"))))] as $d
+          [.[] | select($mode != "undecided"
+                  or ((if type == "object" then del(.tool_input) else . end) | tojson
+                      | (contains("auto_mode_unchecked") or contains("Classifier unavailable")
+                         or contains("Auto mode could not evaluate"))))] as $d
           | "\($d | length)\t\([$d[] | ((objects | .tool_name | strings) // "?")
                                 | gsub("[[:cntrl:]]"; " ")] | unique | join(", "))"
         else "0\t" end' "$file" 2>/dev/null); then

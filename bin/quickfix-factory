@@ -498,8 +498,9 @@ work_issue() {
 # comment, no tmux. Sets summary_tail ("; resume at HH:MM (attempt k of L)" /
 # "; factory paused (attempt k of L)") and keep_working: 1 when the record or
 # the label failed, so factory:working stays and the next pass's orphan
-# recovery hands the issue over as today. The caller removes factory:working
-# and writes the summary.
+# recovery hands the issue over as today (then neither the summary nor the
+# notification promises a resume). The caller removes factory:working and
+# writes the summary.
 retry_handoff() {
   local prev k max delay now at pause="$QFF_STATE_DIR/pause"
   prev=$(qff_record_get "$repo" "$n" attempts) || prev=""
@@ -518,7 +519,11 @@ retry_handoff() {
     keep_working=1
   fi
   if [[ $delay != pause ]]; then
-    summary_tail="; resume at $(date -r "$at" +%H:%M) (attempt $k of $max)"
+    if ((keep_working)); then
+      summary_tail="; factory:retry not added — the next pass hands it over (attempt $k of $max)"
+    else
+      summary_tail="; resume at $(date -r "$at" +%H:%M) (attempt $k of $max)"
+    fi
     return 0
   fi
 
@@ -528,8 +533,13 @@ retry_handoff() {
     printf '%s %s (%s#%s)\n' "$(date '+%F %T')" "${reason//[$'\n\r']/ }" "$repo" "$n" >"$pause") \
     2>/dev/null || true
   if [[ ! -e $pause ]]; then qff_log "pass: $repo#$n — pause file not written"; fi
-  qff_notify "quick-fix factory paused" \
-    "infrastructure failing — $reason. $repo#$n resumes when you remove $pause."
+  if ((keep_working)); then
+    qff_notify "quick-fix factory paused" \
+      "infrastructure failing — $reason. $repo#$n goes to you next pass (factory:retry couldn't be added); the factory is paused: $pause."
+  else
+    qff_notify "quick-fix factory paused" \
+      "infrastructure failing — $reason. $repo#$n resumes when you remove $pause."
+  fi
   summary_tail="; factory paused (attempt $k of $max)"
   return 0
 }
@@ -698,10 +708,7 @@ if ((internal)); then
   outcome=needs-you reason="run record unavailable"
 else
   work_issue
-  # A retry's reason stays the infrastructure reason alone (it names the
-  # denials that matter): the record, the pause file and the notification
-  # carry it as is.
-  if [[ -n $denied && $outcome != retry ]]; then reason+=" ($denied)"; fi
+  if [[ -n $denied ]]; then reason+=" ($denied)"; fi
 fi
 
 # Hand-off. Until the owner is told (label added), or a retry is recorded
