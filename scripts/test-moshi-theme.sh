@@ -7,6 +7,25 @@ set -uo pipefail
 
 DOTFILES="$(cd "$(dirname "$0")/.." && pwd)"
 
+SLUGS=(solarized mocha frappe dracula gruvbox tokyo-night nord latte rose-pine rose-pine-moon everforest kanagawa)
+
+# Tracked file: missing = FAIL; only a missing tool SKIPs (#431).
+# Needs no tool, so it runs ahead of the skip below. The artifact loop
+# further down checks existence a second time on purpose.
+tracked=()
+for slug in "${SLUGS[@]}"; do
+  tracked+=("$DOTFILES/.config/themes/moshi-$slug.json")
+done
+for fn in __theme_set_current __theme_set_names moshi-theme; do
+  tracked+=("$DOTFILES/.config/fish/functions/$fn.fish")
+done
+for f in "${tracked[@]}"; do
+  if [ ! -f "$f" ]; then
+    echo "❌ $f missing"
+    exit 1
+  fi
+done
+
 for tool in fish jq; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "⏭️  $tool not installed — skipping moshi-theme smoke"
@@ -19,8 +38,6 @@ fail=0
 fail_msgs=()
 ok()  { pass=$((pass+1)); echo "  PASS  $1"; }
 bad() { fail=$((fail+1)); fail_msgs+=("$1"); echo "  FAIL  $1"; }
-
-SLUGS=(solarized mocha frappe dracula gruvbox tokyo-night nord latte rose-pine rose-pine-moon everforest kanagawa)
 
 echo "— committed artifacts"
 for slug in "${SLUGS[@]}"; do
