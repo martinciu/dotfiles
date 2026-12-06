@@ -147,6 +147,13 @@ fi
 #        api repos/<repo>/pulls/<pr> --jq .changed_files
 #                       → $SHIM/pr-changed-files, else the number of entries in
 #                          pr-files.json (pr-changed.fail)
+#        api repos/<repo>/pulls/<pr>/comments --paginate (required)
+#                       → $SHIM/review-comments-<pr>.json as is, else []
+#                          (review-comments.fail)
+#        api repos/<repo>/pulls/<pr>/reviews --paginate (required)
+#                       → $SHIM/reviews-<pr>.json as is, else [] (reviews.fail)
+#        repo view <repo> --json visibility --jq .visibility
+#                       → $SHIM/visibility, else PUBLIC (visibility.fail)
 #        anything else  → exit 99 (extend the shim when a task needs more)
 #   sesh list -c -j     → $SHIM/sesh.json              (sesh.fail)
 #   bd -C <dir> status  → exit 0 unless <dir> is listed in $SHIM/bd.fail
@@ -274,6 +281,9 @@ case "$1 $2" in
                      *" --json defaultBranchRef --jq .defaultBranchRef.name "*)
                        [ -e "$d/repo-view.fail" ] && die "HTTP 502"
                        if [ -f "$d/default-branch" ]; then cat "$d/default-branch"; else echo main; fi ;;
+                     *" --json visibility --jq .visibility "*)
+                       [ -e "$d/visibility.fail" ] && die "HTTP 502"
+                       if [ -f "$d/visibility" ]; then cat "$d/visibility"; else echo PUBLIC; fi ;;
                      *) echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
                    esac ;;
   "api repos/"*/actions/workflows)
@@ -292,6 +302,24 @@ case "$1 $2" in
                    [ -e "$d/pr-files.fail" ] && die "HTTP 502"
                    if [ -f "$d/pr-files.json" ]; then cat "$d/pr-files.json"
                    else echo '[{"filename":"cmd/main.go","previous_filename":null,"status":"modified"}]'; fi ;;
+  "api repos/"*/pulls/*/comments)
+                   case $A in
+                     *" --paginate "*) ;;
+                     *) echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
+                   esac
+                   [ -e "$d/review-comments.fail" ] && die "HTTP 502"
+                   n=${2%/comments}; n=${n##*/}
+                   if [ -f "$d/review-comments-$n.json" ]; then cat "$d/review-comments-$n.json"
+                   else echo '[]'; fi ;;
+  "api repos/"*/pulls/*/reviews)
+                   case $A in
+                     *" --paginate "*) ;;
+                     *) echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
+                   esac
+                   [ -e "$d/reviews.fail" ] && die "HTTP 502"
+                   n=${2%/reviews}; n=${n##*/}
+                   if [ -f "$d/reviews-$n.json" ]; then cat "$d/reviews-$n.json"
+                   else echo '[]'; fi ;;
   "api repos/"*/pulls/*)
                    case $A in
                      *" --jq .changed_files "*) ;;
@@ -586,6 +614,12 @@ set_comments() {
   shift
   if [ -n "$suffix" ]; then f="$SHIM/comments-$suffix.json"; else f="$SHIM/comments.json"; fi
   jq -nc '$ARGS.positional | map({user:{login:.}, body:"x"})' --args "$@" >"$f"
+}
+
+# set_pr_thread <review-comments|reviews> <pr> <login>… → that PR endpoint's answer
+set_pr_thread() {
+  local kind="$1" pr="$2"; shift 2
+  jq -nc '$ARGS.positional | map({user:{login:.}, body:"x", state:"COMMENTED"})' --args "$@" >"$SHIM/$kind-$pr.json"
 }
 
 # set_graphql <jq-filter> → the edit-history answer: the clean fixture with
@@ -1552,6 +1586,7 @@ clear_fixtures() {
     "${SHIM:?}/pr-files.json" "${SHIM:?}/pr-changed-files" "${SHIM:?}/tmux-list-clients.queue" \
     "${SHIM:?}"/issue-live-*.json "${SHIM:?}/repo-name" "${SHIM:?}/gh.hook" \
     "${SHIM:?}/repo-name.rc" "${SHIM:?}/issue-state.rc" \
+    "${SHIM:?}"/review-comments*.json "${SHIM:?}"/reviews*.json "${SHIM:?}/visibility" \
     "${SHIM:?}/ccpulse.json" "${SHIM:?}/ccpulse.out" "${SHIM:?}/ccpulse.sleep" "${SHIM:?}/ccpulse.fork"
 }
 # claimed_issue → the world's default live issue: open, a claimed quick-fix
@@ -2269,6 +2304,39 @@ out=$(gate); rc=$?
 assert_eq "$rc:$out" "1:edit check failed" "gate: edit history unreadable -> 'edit check failed'"
 rm -f "$SHIM/graphql.fail"
 
+# The PR's own thread (qff_pr_comment_reason), checked last.
+set_pr; set_checks 0 "$GREEN"; reset_logs
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: nobody else on the PR -> pass"
+log=$(logf gh.log)
+assert_contains "$log" "repo view martinciu/ccpulse --json visibility --jq .visibility" "gate: reads the repo's visibility for the PR check"
+assert_contains "$log" "api repos/martinciu/ccpulse/issues/12/comments --paginate" "gate: re-reads the PR's conversation"
+assert_contains "$log" "api repos/martinciu/ccpulse/pulls/12/comments --paginate" "gate: re-reads the PR's review comments"
+assert_contains "$log" "api repos/martinciu/ccpulse/pulls/12/reviews --paginate" "gate: re-reads the PR's reviews"
+set_pr_thread reviews 12 bob; reset_logs
+out=$(gate_then_merge); rc=$?
+assert_eq "$rc:$out" "1:blocked: PR review by bob" "gate: bob reviewed the PR -> 'PR review by bob'"
+assert_not_contains "$(logf gh.log)" "pr merge" "gate: bob reviewed the PR -> no pr merge"
+rm -f "$SHIM/reviews-12.json"; set_comments 12 bob
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:PR comment by bob" "gate: bob commented on the PR -> 'PR comment by bob'"
+rm -f "$SHIM/comments-12.json"
+set_pr_thread reviews 12 mallory; set_comments 547 bob
+out=$(gate); assert_eq "$out" "comment by bob" "gate: the issue's comments before the PR's"
+rm -f "$SHIM/comments-547.json"
+set_pr_thread reviews 12 bob; set_graphql ".editor = $(actor mallory)"
+out=$(gate); assert_eq "$out" "edited by mallory" "gate: the issue's edits before the PR's thread"
+rm -f "$SHIM/graphql.json"
+set_pr '.mergeable = "CONFLICTING"'
+out=$(gate); assert_eq "$out" "mergeable CONFLICTING" "gate: the PR thread is the last check"
+set_pr; echo PRIVATE >"$SHIM/visibility"
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: a private repo -> the PR thread is not a failure"
+rm -f "$SHIM/visibility" "$SHIM/reviews-12.json"; touch "$SHIM/reviews.fail"
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:PR comments unavailable" "gate: the PR's reviews unreadable -> 'PR comments unavailable'"
+rm -f "$SHIM/reviews.fail"
+
 touch "$SHIM/pr-view.fail"
 out=$(gate 2>&1); rc=$?
 assert_eq "$rc:$out" "1:PR unavailable" "gate: gh pr view fails -> 'PR unavailable'"
@@ -2959,7 +3027,7 @@ cli_reset() {
   clear_fixtures; reset_logs
   rm -f "${SHIM:?}"/claude.* "${SHIM:?}/labels.json" "${SHIM:?}/issue-meta.json" \
     "${SHIM:?}/hostname" "${SHIM:?}/launchctl.loaded" "${SHIM:?}/search.json" "${SHIM:?}/issue-view.json" \
-    "${SHIM:?}/comments.after" "${SHIM:?}/graphql.after"
+    "${SHIM:?}/comments.after" "${SHIM:?}/graphql.after" "${SHIM:?}/reviews.after"
   rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
   echo Studio >"$SHIM/hostname"
   claimed_issue
@@ -2995,6 +3063,11 @@ during_run() { printf '#!/opt/homebrew/bin/bash\n%s\n' "$1" >"$SHIM/claude.hook"
 stranger_comments_during_run() {
   set_comments 547 bob; mv "$SHIM/comments-547.json" "$SHIM/comments.after"
   during_run "cp '$SHIM/comments.after' '$SHIM/comments-547.json'"
+}
+# stranger_reviews_during_run → bob reviews PR #12 while the run is going.
+stranger_reviews_during_run() {
+  set_pr_thread reviews 12 bob; mv "$SHIM/reviews-12.json" "$SHIM/reviews.after"
+  during_run "cp '$SHIM/reviews.after' '$SHIM/reviews-12.json'"
 }
 # stranger_edits_during_run → mallory edits #547's body while the run is going.
 stranger_edits_during_run() {
@@ -3480,6 +3553,7 @@ assert_eq "$(summary)" "pass: martinciu/gruppo#547 outcome=merged rc=0 reason=me
 # drives nothing.
 cli_reset
 cli_pr '.headRefName = "999-other"'
+stranger_reviews_during_run
 run_cli
 assert_eq "$rc" "0" "pass: merge-ready naming someone else's PR -> exit 0"
 assert_not_contains "$(logf gh.log)" "pr merge" "pass: ... no pr merge"
@@ -3488,6 +3562,10 @@ assert_contains "$(logf gh.log)" "--add-label factory:needs-you" "pass: ... need
 assert_contains "$(flog)" "pr #12 ignored: head 999-other" "pass: ... logged 'pr #<N> ignored: head <x>'"
 assert_eq "$(rec pr)" "" "pass: ... the record keeps no pr"
 assert_not_contains "$(comments)" "/pull/12" "pass: ... the comment links no PR"
+assert_not_contains "$(logf gh.log)" "pulls/12/" "pass: ... a PR the run merely named is never read (no pulls/12/ call)"
+assert_not_contains "$(logf gh.log)" "issues/12/comments" "pass: ... nor its issue-comment thread"
+assert_not_contains "$(comments)" "PR review by" "pass: ... a stranger's review on it is not the reason"
+assert_not_contains "$(comments)" "PR comments unavailable" "pass: ... and the PR thread is not reported unavailable"
 cli_reset
 cli_pr '.isCrossRepository = true'
 run_cli
@@ -3559,6 +3637,44 @@ run_cli
 assert_contains "$(comments)" "untrusted input since claim: comments unavailable" \
   "pass: the re-check can't read the comments -> needs-you (fails closed)"
 assert_not_contains "$(logf gh.log)" "pr merge" "pass: ... no pr merge"
+
+# The run's verified PR is re-checked too (public repos): a stranger's comment
+# or review on it hands the issue to the owner, whatever the run said.
+cli_reset
+stranger_reviews_during_run
+run_cli
+assert_eq "$rc" "0" "pass: a foreign review on the run's PR -> exit 0"
+assert_contains "$(comments)" "quickfix-factory: untrusted input since claim: PR review by bob" \
+  "pass: ... needs-you 'untrusted input since claim: PR review by bob'"
+assert_not_contains "$(logf gh.log)" "pr checks" "pass: ... the gate is never reached"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: ... no pr merge"
+assert_eq "$(rec outcome)" "needs-you" "pass: ... record outcome needs-you"
+cli_reset
+claude_says "FACTORY: needs-you PR #12 $EM x"
+stranger_reviews_during_run
+run_cli
+assert_contains "$(comments)" "untrusted input since claim: PR review by bob" \
+  "pass: a needs-you run + a foreign review on its PR -> the owner is told about the stranger"
+cli_reset
+claude_says "FACTORY: stopped $EM Step 1: x"
+stranger_reviews_during_run
+run_cli
+assert_not_contains "$(logf gh.log)" "pulls/12/reviews" "pass: a run that named no PR -> no PR thread read"
+assert_not_contains "$(comments)" "PR review by" "pass: ... and the reason says nothing about a PR"
+assert_not_contains "$(comments)" "PR comments unavailable" "pass: ... nor that PR comments were unavailable"
+cli_reset
+set_pr_thread reviews 12 mallory
+stranger_comments_during_run
+run_cli
+assert_contains "$(comments)" "untrusted input since claim: comment by bob" \
+  "pass: a foreign comment on the issue + a foreign review on the PR -> the issue is checked first"
+cli_reset
+echo PRIVATE >"$SHIM/visibility"
+stranger_reviews_during_run
+run_cli
+assert_contains "$(logf gh.log)" "pr merge" "pass: a private repo + a review by bob -> merged all the same"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=merged rc=0 reason=merged PR #12" \
+  "pass: ... summary: outcome=merged"
 
 # A pause that lands while the gate runs stops the merge.
 cli_reset
@@ -4828,6 +4944,111 @@ r=$(QFF_QUOTA_HEADROOM=100 QFF_QUOTA_RESERVE_PER_DAY=0 qff_quota_knobs_reason); 
 assert_eq "$rc:$r" "0:" "knobs: HEADROOM 100 and RESERVE_PER_DAY 0 are valid"
 
 rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
+
+# ─── section: qff_pr_comment_reason ─────────
+echo
+echo "qff_pr_comment_reason"
+
+new_world
+prc() { qff_pr_comment_reason martinciu/ccpulse 12; }
+out=$(prc); rc=$?
+assert_eq "$rc:$out" "0:" "pr comments: nothing on the PR -> clean (rc 0, silent)"
+assert_order "pr comments: visibility first, then the conversation, the review comments and the reviews, each --paginate" \
+  "repo view martinciu/ccpulse --json visibility --jq .visibility" \
+  "api repos/martinciu/ccpulse/issues/12/comments --paginate" \
+  "api repos/martinciu/ccpulse/pulls/12/comments --paginate" \
+  "api repos/martinciu/ccpulse/pulls/12/reviews --paginate"
+
+set_comments 12 martinciu "claude[bot]"
+set_pr_thread review-comments 12 martinciu "claude[bot]"
+set_pr_thread reviews 12 martinciu "claude[bot]"
+out=$(prc); rc=$?
+assert_eq "$rc:$out" "0:" "pr comments: owner + claude[bot] on all three endpoints -> clean"
+
+clear_fixtures; set_comments 12 martinciu bob
+out=$(prc); rc=$?
+assert_eq "$rc:$out" "1:PR comment by bob" "pr comments: a foreign conversation comment -> 'PR comment by bob'"
+clear_fixtures; set_pr_thread review-comments 12 bob
+out=$(prc); rc=$?
+assert_eq "$rc:$out" "1:PR review comment by bob" "pr comments: a foreign review comment -> 'PR review comment by bob'"
+clear_fixtures
+printf '%s' '[{"user":{"login":"bob"},"body":"","state":"APPROVED"}]' >"$SHIM/reviews-12.json"
+out=$(prc); rc=$?
+assert_eq "$rc:$out" "1:PR review by bob" "pr comments: a foreign APPROVED review with an empty body -> 'PR review by bob' (the author counts, not the text)"
+
+clear_fixtures; set_comments 12 mallory; set_pr_thread reviews 12 bob
+out=$(prc); rc=$?
+assert_eq "$rc:$out" "1:PR comment by mallory" "pr comments: the conversation is checked before the reviews"
+clear_fixtures; set_pr_thread review-comments 12 mallory; set_pr_thread reviews 12 bob
+out=$(prc); rc=$?
+assert_eq "$rc:$out" "1:PR review comment by mallory" "pr comments: the review comments are checked before the reviews"
+
+clear_fixtures
+printf '%s' '[{"user":{"login":"martinciu"}}][{"user":{"login":"bob"}}]' >"$SHIM/reviews-12.json"
+out=$(prc); rc=$?
+assert_eq "$rc:$out" "1:PR review by bob" "pr comments: a foreign review on a later page is found"
+
+clear_fixtures
+printf '%s' '[{"user":null}]' >"$SHIM/reviews-12.json"
+out=$(prc); rc=$?
+assert_eq "$rc:$out" "1:PR review by unknown" "pr comments: a review with no user (deleted account) -> 'unknown', not trusted"
+clear_fixtures
+printf '%s' '[{"user":{"login":""}}]' >"$SHIM/review-comments-12.json"
+out=$(prc); rc=$?
+assert_eq "$rc:$out" "1:PR review comment by unknown" "pr comments: an empty login -> 'unknown', not trusted"
+
+clear_fixtures; touch "$SHIM/visibility.fail"
+out=$(prc); rc=$?
+assert_eq "$rc:$out" "0:" "pr comments: visibility unreadable + a clean thread -> clean (not knowing never refuses)"
+set_pr_thread reviews 12 bob
+out=$(prc); rc=$?
+assert_eq "$rc:$out" "1:PR review by bob" "pr comments: visibility unreadable -> the check still runs (never skipped)"
+
+clear_fixtures; echo PRIVATE >"$SHIM/visibility"; set_pr_thread reviews 12 bob; reset_logs
+out=$(prc); rc=$?
+assert_eq "$rc:$out" "0:" "pr comments: a PRIVATE repo -> clean, whoever commented"
+assert_not_contains "$(logf gh.log)" "issues/12/comments" "pr comments: ... and the conversation is not read"
+assert_not_contains "$(logf gh.log)" "pulls/12/" "pr comments: ... nor the review comments or reviews"
+clear_fixtures; echo INTERNAL >"$SHIM/visibility"; set_pr_thread reviews 12 bob
+out=$(prc); rc=$?
+assert_eq "$rc:$out" "1:PR review by bob" "pr comments: an INTERNAL repo is checked like a public one"
+
+clear_fixtures; touch "$SHIM/review-comments.fail"
+out=$(prc 2>&1); rc=$?
+assert_eq "$rc:$out" "1:PR comments unavailable" "pr comments: review comments unreadable -> 'PR comments unavailable'"
+clear_fixtures; touch "$SHIM/reviews.fail"
+out=$(prc 2>&1); rc=$?
+assert_eq "$rc:$out" "1:PR comments unavailable" "pr comments: reviews unreadable -> 'PR comments unavailable'"
+clear_fixtures; printf '%s' 'not json' >"$SHIM/comments-12.json"
+out=$(prc); rc=$?
+assert_eq "$rc:$out" "1:PR comments unavailable" "pr comments: conversation answer 'not json' -> 'PR comments unavailable'"
+for bad in '' '{"message":"Not Found"}'; do
+  clear_fixtures; printf '%s' "$bad" >"$SHIM/reviews-12.json"
+  out=$(prc); rc=$?
+  assert_eq "$rc:$out" "1:PR comments unavailable" "pr comments: reviews answer '${bad:-<empty>}' -> 'PR comments unavailable' (never read as no reviews)"
+done
+
+clear_fixtures; reset_logs
+out=$(qff_pr_comment_reason martinciu 12); rc=$?
+assert_eq "$rc:$out" "1:PR comments unavailable" "pr comments: repo without an owner -> 'PR comments unavailable'"
+out=$(qff_pr_comment_reason martinciu/ccpulse 12x); rc=$?
+assert_eq "$rc:$out" "1:PR comments unavailable" "pr comments: non-numeric PR number -> 'PR comments unavailable'"
+assert_eq "$(logf gh.log)" "" "pr comments: ... and bad arguments reach no gh call"
+
+clear_fixtures; set_pr_thread reviews 12 "claude[bot]"
+out=$(QFF_TRUSTED_COMMENTERS="" prc); rc=$?
+assert_eq "$rc:$out" "1:PR review by claude[bot]" "pr comments: QFF_TRUSTED_COMMENTERS set-but-empty distrusts claude[bot]"
+clear_fixtures; set_pr_thread reviews 12 "helper[bot]"
+out=$(QFF_TRUSTED_COMMENTERS="helper[bot]" prc); rc=$?
+assert_eq "$rc:$out" "0:" "pr comments: QFF_TRUSTED_COMMENTERS names who is trusted"
+
+# The contract is rc 0 = clean, so the safe call shape is `if ! r=$(…)`.
+clear_fixtures; set_pr_thread reviews 12 bob
+if ! r=$(prc); then v="blocked: $r"; else v="clean"; fi
+assert_eq "$v" "blocked: PR review by bob" "pr comments: 'if ! r=\$(qff_pr_comment_reason …)' blocks a foreign reviewer"
+out=$("$BASH" -c 'set -euo pipefail; source "$1"; if ! r=$(qff_pr_comment_reason martinciu/ccpulse 12); then echo "blocked: $r"; fi' _ "$LIB" 2>&1)
+assert_eq "$out" "blocked: PR review by bob" "pr comments: ... and the same under the caller's set -euo pipefail"
+clear_fixtures
 
 # ─── section: locale (#477) ─────────────────
 echo
