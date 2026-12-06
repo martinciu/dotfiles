@@ -208,7 +208,7 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   resume mode. After a
   merge to `main`, the owner runs bootstrap, then `quickfix-factory install`
   (refuses off the Studio, or before bootstrap linked `~/.local/bin/quickfix-factory`).
-  Read-only `quickfix-factory status [--json]` (now: lock, quota, queue, waiting) and
+  Read-only `quickfix-factory status [--json]` (now: lock, quota, queue, waiting, retry) and
   `report [--since D] [--json]` (runs, wall time, cost).
   A locale switch in the library happens only at the top of a subshell-bodied
   function (`f() ( LC_ALL=C; … )`), never as `local LC_*` or a bare `LC_ALL=C`
