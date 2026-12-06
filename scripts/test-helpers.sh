@@ -271,6 +271,7 @@ else
   assert_eq "$(glamour_verdict "")"                                                   rejected "predicate: unresolved link rejected"
 
   glamour_target=$(cd "$(dirname "$glamour_json")" 2>/dev/null && readlink -f "$glamour_json" 2>/dev/null)
+  [ -e "$glamour_json" ] || glamour_target=""
   if glamour_link_ok "$glamour_target" "${glow_roots[@]}"; then
     pass=$((pass+1)); echo "  PASS  ~/.config/glow/glamour.json resolves to a tracked glamour-<theme>.json"
   else
