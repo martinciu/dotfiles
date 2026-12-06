@@ -1666,8 +1666,12 @@ _qff_waiting_json() {
 # log exists but can't be read, or the log dir can't be searched. `at` is null if
 # the stamp isn't a date. Matching is byte-wise (LC_ALL=C): a reason carries tool
 # stderr, and an invalid UTF-8 byte in it must not hide the line from the re-parse.
-_qff_last_pass_json() {
-  local LC_ALL=C
+# The body is a subshell on purpose: it switches to LC_ALL=C once and exits
+# without switching back. With no locale variable at all (launchd), bash's
+# restore of an unset LC_ALL in a forked child calls libintl's setlocale(""),
+# which asks CoreFoundation and sometimes SIGSEGVs (#477). Never `local LC_ALL`.
+_qff_last_pass_json() (
+  LC_ALL=C
   local f="$QFF_LOG_DIR/factory.log" raw line rc=0 epoch at="" stamp repo n outcome reason
   if _qff_log_dir_unsearchable; then return 1; fi
   if [[ ! -e $f ]]; then echo null; return 0; fi
@@ -1681,7 +1685,7 @@ _qff_last_pass_json() {
   jq -nc --arg at "$at" --arg repo "$repo" --arg n "$n" --arg outcome "$outcome" --arg reason "$reason" \
     '{at: (if $at == "" then null else $at end), repo: $repo, issue: ($n | tonumber),
       outcome: $outcome, reason: $reason}'
-}
+)
 
 # One JSON object, the factory's state right now:
 #   {now, paused, agent{loaded, last_exit}, running, today{started, cap}, quota,
@@ -1825,8 +1829,11 @@ _qff_report_run_json() {
 # and nothing on stdout, when runs.log or factory.log exists but can't be read
 # (a missing log is no rows) or the log dir can't be searched, or <since> isn't a
 # date shape. Matching is byte-wise (LC_ALL=C), as in _qff_last_pass_json.
-qff_report_json() {
-  local LC_ALL=C
+# The body is a subshell on purpose: it switches to LC_ALL=C once and exits
+# without switching back, so bash never restores an unset LC_ALL in a forked
+# child, which can SIGSEGV under launchd (see _qff_last_pass_json, #477).
+qff_report_json() (
+  LC_ALL=C
   local QFF_NO_LOG=1   # dynamic scope: the record reads stay silent too
   local since="${1-}" f rc line stamp day repo n epoch iso outcome reason key rkey rec_o rec_p run entry live=false
   local seen_window=0 starts_raw passes_raw
@@ -1938,7 +1945,7 @@ qff_report_json() {
                   cost_usd: ([$rows[].cost_usd | numbers] | add // 0 | (. * 1e6 | round) / 1e6),
                   wall_minutes: ([$rows[].wall_minutes | numbers] | add // 0) } }' \
     || { echo "quickfix-factory: report unavailable" >&2; return 1; }
-}
+)
 
 # qff_report_json's object on stdin, as a totals header and a table. Reasons
 # are model text: control characters become spaces, so nothing in them can

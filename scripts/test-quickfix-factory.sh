@@ -2,6 +2,8 @@
 # Smoke tests for bin/_quickfix-factory (the quickfix-factory library), the
 # bin/quickfix-factory CLI (run as a child process) and its launchd plist.
 # Invoked from scripts/test-helpers.sh; can also be run standalone.
+# QFF_TEST_STRESS=<n> runs `report --json` and `status --json` n times each
+# in a bare env (no LANG/LC_*); off by default.
 #
 # Harness: the library is SOURCED into this shell so the functions are
 # exercised in their real call shapes (`x=$(qff_fn …) || …`, and under
@@ -68,6 +70,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/qff-test.XXXXXX") || exit 1
 trap 'rm -rf "$T"' EXIT
 export HOME="$T/home"
 mkdir -p "$HOME"
+STRESS_RUNS=${QFF_TEST_STRESS-}   # read before the unset below: the locale stress loop's knob (#477)
 unset "${!QFF_@}"   # the caller's QFF_* knobs never leak in: a test sets the ones it needs
 export QFF_STATE_DIR="$T/state" QFF_LOG_DIR="$T/logs"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_TERMINAL_PROMPT=0
@@ -3042,6 +3045,15 @@ run_cli() {
     XDG_CONFIG_HOME="$HOME/.config" ${CLI_ENV[@]+"${CLI_ENV[@]}"} "$CLI" "$@" 2>"$SHIM/cli.err")
   rc=$?
 }
+# run_cli_bare [args…] → run_cli in a bare env: `env -i`, so no LANG/LC_* at
+# all, as under launchd (#477). Only the hermetic suite's own variables pass.
+run_cli_bare() {
+  out=$(cd "$CLI_CWD" && env -i HOME="$HOME" PATH="$SHIM:$ORIG_PATH" \
+    QFF_STATE_DIR="$QFF_STATE_DIR" QFF_LOG_DIR="$QFF_LOG_DIR" QFF_BIN_DIR="$SHIM/bin" QFF_MERGEABLE_WAIT=0 \
+    XDG_CONFIG_HOME="$HOME/.config" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+    GIT_TERMINAL_PROMPT=0 GIT_CEILING_DIRECTORIES="$T" ${CLI_ENV[@]+"${CLI_ENV[@]}"} "$CLI" "$@" 2>"$SHIM/cli.err")
+  rc=$?
+}
 rec() { qff_record_get martinciu/ccpulse 547 "$1"; }   # the run record's field
 comments() { grep '^issue comment' "$SHIM/gh.log" 2>/dev/null; }
 summary() { grep 'pass: martinciu/' "$QFF_LOG_DIR/factory.log" 2>/dev/null | tail -n1 | cut -d' ' -f3-; }
@@ -4457,6 +4469,9 @@ assert_eq "$rc:$(sj '.last_pass')" "0:null" "status: a log with no pass summary 
 CLI_ENV=(LC_ALL=en_US.UTF-8); run_cli status --json; CLI_ENV=()
 assert_eq "$rc:$(sj '.last_pass | [.issue, .outcome]')" '0:[547,"needs-you"]' "status: a last summary with an invalid UTF-8 byte in its reason is still last_pass (earlier ones don't take over)"
 assert_eq "$(sj '.last_pass.reason | startswith("bad ") and endswith(" byte")')" "true" "status: ... its reason kept around the byte"
+run_cli_bare status --json
+assert_eq "$rc:$(sj '.last_pass | [.issue, .outcome]')" '0:[547,"needs-you"]' "status: a last summary with an invalid UTF-8 byte in its reason is still last_pass (earlier ones don't take over) (bare env: no locale variable)"
+assert_eq "$(sj '.last_pass.reason | startswith("bad ") and endswith(" byte")')" "true" "status: ... its reason kept around the byte (bare env: no locale variable)"
 # A log dir without the search bit: its logs can't be told from none. Fail closed.
 chmod 000 "$QFF_LOG_DIR"
 run_cli status --json
@@ -4694,6 +4709,10 @@ CLI_ENV=(TZ=UTC)
 assert_eq "$rc:$(rj '[.runs[] | [.issue, .state, .outcome, .wall_minutes, .pr]]')" '0:[[1,"done","needs-you",10,null],[2,"done","merged",10,8]]' "report: a summary with an invalid UTF-8 byte in its reason pairs its run (done), and the one after it still pairs"
 assert_eq "$(rj '.runs[0].reason | startswith("bad ") and endswith(" byte")')" "true" "report: ... its reason kept around the byte"
 assert_eq "$(rj '.totals.by_outcome | [.merged, .["needs-you"], .unfinished]')" "[1,1,0]" "report: ... and no run is left unfinished"
+CLI_ENV=(TZ=UTC); run_cli_bare report --since 2026-11-01 --json; CLI_ENV=(TZ=UTC)
+assert_eq "$rc:$(rj '[.runs[] | [.issue, .state, .outcome, .wall_minutes, .pr]]')" '0:[[1,"done","needs-you",10,null],[2,"done","merged",10,8]]' "report: a summary with an invalid UTF-8 byte in its reason pairs its run (done), and the one after it still pairs (bare env: no locale variable)"
+assert_eq "$(rj '.runs[0].reason | startswith("bad ") and endswith(" byte")')" "true" "report: ... its reason kept around the byte (bare env: no locale variable)"
+assert_eq "$(rj '.totals.by_outcome | [.merged, .["needs-you"], .unfinished]')" "[1,1,0]" "report: ... and no run is left unfinished (bare env: no locale variable)"
 
 # Fresh machine: no state dir, no logs.
 rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
@@ -5030,6 +5049,84 @@ assert_eq "$v" "blocked: PR review by bob" "pr comments: 'if ! r=\$(qff_pr_comme
 out=$("$BASH" -c 'set -euo pipefail; source "$1"; if ! r=$(qff_pr_comment_reason martinciu/ccpulse 12); then echo "blocked: $r"; fi' _ "$LIB" 2>&1)
 assert_eq "$out" "blocked: PR review by bob" "pr comments: ... and the same under the caller's set -euo pipefail"
 clear_fixtures
+
+# ─── section: locale (#477) ─────────────────
+echo
+echo "locale (#477)"
+
+# A locale switch happens only at the top of a subshell-bodied function, which
+# exits without switching back: under launchd's bare env, bash's restore of an
+# unset LC_ALL in a forked child can SIGSEGV. Two facts make a function safe:
+# its source line is `fn() (` (a subshell body, so nothing sits outside the
+# subshell) and `declare -f` prints its first statement as `( LC_ALL=C;`.
+# The loop also counts the library's functions so a path mismatch can't make
+# the offender list vacuously empty.
+locale_re='(LC_[A-Z_]+|LANG)='
+locale_out=$(
+  shopt -s extdebug
+  off=() count=0
+  for fn in $(compgen -A function); do
+    read -r _ line file < <(declare -F "$fn")
+    [ "$file" = "$LIB" ] || continue
+    count=$((count+1))
+    body=$(declare -f "$fn")
+    [[ $body =~ $locale_re ]] || continue
+    third=$(sed -n 3p <<<"$body"); third=${third#"${third%%[! ]*}"}
+    [ "$(sed -n "${line}p" "$LIB")" = "$fn() (" ] && [ "$third" = "( LC_ALL=C;" ] || off+=("$fn")
+  done
+  echo "${off[*]}"
+  echo "$count"
+)
+locale_offenders=$(sed -n 1p <<<"$locale_out")
+locale_count=$(sed -n 2p <<<"$locale_out")
+assert_true "locale: the structural check walked the library's functions ($locale_count)" test "${locale_count:-0}" -gt 0
+assert_eq "$locale_offenders" "" "locale: no library function switches the locale outside a subshell body"
+for fn in _qff_last_pass_json qff_report_json; do
+  third=$(declare -f "$fn" | sed -n 3p); third=${third#"${third%%[! ]*}"}
+  assert_eq "$third" "( LC_ALL=C;" "locale: $fn runs in its own subshell, LC_ALL=C first"
+done
+
+# The stress loop: status and report in a bare env (no LANG/LC_* at all, as
+# under launchd), where bash's locale restore in a forked child can SIGSEGV.
+# new_world replaced $SHIM (Ruling R1): the CLI shims and the sesh mapping of
+# the CLI checkouts are set again.
+new_world; write_cli_shims; set_sesh ccpulse "$CCO" gruppo "$GCO"; QFF_MERGEABLE_WAIT=0
+cli_reset
+echo MacBook >"$SHIM/hostname"   # not the Studio: status and report run anywhere
+mkdir -p "$QFF_LOG_DIR"
+printf '2026-11-20 10:00:00 start martinciu/ccpulse#1\n2026-11-20 11:00:00 start martinciu/ccpulse#2\n2026-11-20 12:00:00 start martinciu/gruppo#3\n' \
+  >"$QFF_LOG_DIR/runs.log"
+{
+  printf '2026-11-20 10:10:00 pass: martinciu/ccpulse#1 outcome=merged rc=0 reason=merged PR #8\n'
+  printf '2026-11-20 11:10:00 pass: martinciu/ccpulse#2 outcome=ready rc=0 reason=ready to merge\n'
+  printf '2026-11-20 12:10:00 pass: martinciu/gruppo#3 outcome=needs-you rc=0 reason=bad \xff byte\n'
+} >"$QFF_LOG_DIR/factory.log"
+if [ -z "$STRESS_RUNS" ]; then
+  echo "  SKIP  locale stress loop (set QFF_TEST_STRESS=<n> to run it)"
+elif ! [[ $STRESS_RUNS =~ ^[0-9]+$ ]]; then
+  assert_true "locale stress: QFF_TEST_STRESS must be a non-negative integer (got: '$STRESS_RUNS')" false
+elif ((10#$STRESS_RUNS == 0)); then
+  echo "  SKIP  locale stress loop (set QFF_TEST_STRESS=<n> to run it)"
+else
+  # A run is bad when it exits non-zero or prints anything but one JSON object.
+  # report reads the logs above; status runs on a fresh machine (no state, no
+  # logs), where it crashed on the base commit (14/200), while with these logs
+  # it never did (0/260).
+  bad_report=0 bad_status=0
+  for ((i = 0; i < 10#$STRESS_RUNS; i++)); do
+    run_cli_bare report --since 2026-11-01 --json
+    { [ "$rc" = 0 ] && jq -se 'length == 1 and (.[0] | type) == "object"' <<<"$out" >/dev/null 2>&1; } || bad_report=$((bad_report+1))
+  done
+  rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
+  for ((i = 0; i < 10#$STRESS_RUNS; i++)); do
+    run_cli_bare status --json
+    { [ "$rc" = 0 ] && jq -se 'length == 1 and (.[0] | type) == "object"' <<<"$out" >/dev/null 2>&1; } || bad_status=$((bad_status+1))
+  done
+  assert_eq "$bad_report" "0" "locale stress: report --json, $STRESS_RUNS runs in a bare env, none failed"
+  assert_eq "$bad_status" "0" "locale stress: status --json, $STRESS_RUNS runs in a bare env on a fresh machine, none failed"
+fi
+
+rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
 
 # ─── sections end here — append new sections ABOVE this line ──
 
