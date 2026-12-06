@@ -1,0 +1,117 @@
+#!/opt/homebrew/bin/bash
+# Copy the state of every Claude Code session into tmux user options, so
+# tmux's own chooser (<prefix> s) can show which agents are working and which
+# wait for me. The `bind s` line in tmux.conf runs this right before the
+# chooser opens. Prints nothing and always exits 0.
+#
+#   window  @claude_glyph    that window's glyph
+#   session @claude_summary  one glyph per window, in window order; set only
+#                            when a Claude runs somewhere in the session
+#
+#   red ●    my turn   (registry status `idle` or `waiting`)
+#   green ◐  working   (`busy`, which also covers "only subagents are running")
+#   dim ·    no Claude in that window (in the summary only)
+#
+# Colours are ANSI names, so they follow theme-set with no per-theme file.
+#
+# The state comes from Claude Code's own session registry,
+# ${CLAUDE_CONFIG_DIR:-~/.claude}/sessions/<pid>.json. It is undocumented, so
+# only `pid` and `status` are read and an unknown status marks nothing.
+#
+# A session is tied to a window by process ancestry (its pid descends from the
+# pane's process), not by the registry's `tmux` field: pane ids repeat across
+# tmux servers, so a Claude on another server would mark this server's %0.
+#
+# Every run rewrites every option, so a missing or unreadable registry clears
+# the marks instead of leaving old ones.
+
+set -u
+
+TURN='#[fg=red]●#[default]'
+WORK='#[fg=green]◐#[default]'
+NONE='#[dim]·#[default]'
+
+registry="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions"
+
+# One row per pane. Sessions come out together and their windows in index
+# order, so the same rows later give each session's windows in order.
+panes=$(tmux list-panes -a -F '#{session_id} #{window_id} #{pane_pid}' 2>/dev/null) || exit 0
+[ -n "$panes" ] || exit 0
+
+declare -A pane_window=()   # pane's process → window id
+while read -r _ win pid; do
+  pane_window[$pid]=$win
+done <<<"$panes"
+
+declare -A parent=()        # pid → parent pid, one snapshot for all sessions
+while read -r pid ppid; do
+  parent[$pid]=$ppid
+done < <(ps -axo pid=,ppid= 2>/dev/null)
+
+# Registry files are one line each with no trailing newline (a pretty-printed
+# one is flattened), so jq reads one file per line and skips what won't parse.
+registry_rows() {
+  local f json
+  shopt -s nullglob
+  for f in "$registry"/*.json; do
+    json=$(<"$f") || continue
+    printf '%s\n' "${json//$'\n'/ }"
+  done 2>/dev/null |
+    jq -Rr 'fromjson? | objects | [(.pid | numbers), (.status | strings)] | @tsv' 2>/dev/null
+}
+
+declare -A state=()         # window id → turn | work
+while IFS=$'\t' read -r pid status; do
+  case "$status" in
+    busy)         new=work ;;
+    idle|waiting) new=turn ;;
+    *)            continue ;;
+  esac
+  win=""
+  for ((hops = 0; hops < 32; hops++)); do
+    [[ "$pid" =~ ^[0-9]+$ ]] && ((pid > 1)) || break
+    win="${pane_window[$pid]:-}"
+    [ -n "$win" ] && break
+    pid="${parent[$pid]:-}"
+  done
+  [ -n "$win" ] || continue
+  # Two Claudes in one window: the one waiting for me wins.
+  [ "${state[$win]:-}" = turn ] || state[$win]=$new
+done < <(registry_rows)
+
+cmds=()
+sess="" summary="" marked=0
+close_session() {
+  [ -n "$sess" ] || return 0
+  if ((marked)); then
+    cmds+=(set-option -t "$sess" @claude_summary "$summary" ';')
+  else
+    cmds+=(set-option -qu -t "$sess" @claude_summary ';')
+  fi
+}
+
+last_win=""
+while read -r row_sess win _; do
+  if [ "$row_sess" != "$sess" ]; then
+    close_session
+    sess=$row_sess summary="" marked=0 last_win=""
+  fi
+  [ "$win" = "$last_win" ] && continue   # further panes of the same window
+  last_win=$win
+  case "${state[$win]:-}" in
+    turn) glyph=$TURN ;;
+    work) glyph=$WORK ;;
+    *)    glyph="" ;;
+  esac
+  if [ -n "$glyph" ]; then
+    marked=1
+    cmds+=(set-option -w -t "$win" @claude_glyph "$glyph" ';')
+  else
+    cmds+=(set-option -wqu -t "$win" @claude_glyph ';')
+  fi
+  summary+="${summary:+ }${glyph:-$NONE}"
+done <<<"$panes"
+close_session
+
+tmux "${cmds[@]}" >/dev/null 2>&1
+exit 0
