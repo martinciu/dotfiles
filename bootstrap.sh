@@ -47,7 +47,8 @@ link() {
     return 0
   fi
   if [ -e "$dst" ] && [ ! -L "$dst" ]; then
-    local backup="$dst.bak.$(date +%s)"
+    local backup
+    backup="$dst.bak.$(date +%s)"
     echo "$G_BACKUP  $dst → $backup"
     mv "$dst" "$backup"
   fi
@@ -335,7 +336,7 @@ if [ ! -f "$HOME/.config/gh-dash/config.yml" ]; then
 fi
 
 # --- gh extensions (idempotent; needs `gh` from brew, no `gh auth` required)
-if ! gh extension list 2>/dev/null | grep -q '^gh dash'; then
+if ! grep -q '^gh dash' < <(gh extension list 2>/dev/null); then
   echo "$G_PLUGIN installing gh dash..."
   gh extension install dlvhdr/gh-dash || \
     echo "$G_WARN  gh extension install failed (network?) — re-run bootstrap when online"

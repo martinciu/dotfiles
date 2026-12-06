@@ -57,7 +57,6 @@ git_dir=$(git rev-parse --git-dir 2>/dev/null)
 common_dir=$(git rev-parse --git-common-dir 2>/dev/null)
 
 if [ "$git_dir" != "$common_dir" ]; then
-  is_worktree=1
   bg=$bg_wt
   branch_fg=$fg_text_wt
   ins_fg=$fg_ins_wt
@@ -70,7 +69,6 @@ if [ "$git_dir" != "$common_dir" ]; then
     label="$icon $branch · wt:$wt"
   fi
 else
-  is_worktree=0
   bg=$bg_main
   branch_fg=$fg_text_main
   ins_fg=$fg_ins_main
