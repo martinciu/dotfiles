@@ -16,7 +16,8 @@
 #            --issue naming another issue is refused (exit 0), naming it
 #            makes it due now; the issue is re-read (unreadable: exit 1);
 #            closed or factory:retry removed → the retry is dropped (record
-#            needs-you, a summary line), then on to step 4 as usual; still
+#            needs-you, a summary line), then the next waiting retry, or
+#            step 4 once none waits; still
 #            factory:working → left to orphan recovery (exit 0); a record it
 #            can't resume from or a worktree that is gone → factory:needs-you;
 #            before its time → one cooldown line, exit 0; then the quota check
@@ -664,7 +665,8 @@ finish_pass() {
 #      closed, or open without factory:retry (the owner removed it) → the
 #      retry is dropped: record needs-you (so the janitor cleans up once a PR
 #      merges), a summary line, nothing else, and back to the caller (the
-#      queue, this same pass); open and still factory:working (the retry
+#      next waiting retry, or the queue once none waits, this same pass);
+#      open and still factory:working (the retry
 #      label failed, or factory:working didn't come off, and orphan
 #      recovery's search lags) → left to orphan recovery, exit 0;
 #   3. a record it can't resume from (retry_at not a number, session_id not a
