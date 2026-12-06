@@ -103,8 +103,9 @@
 #   qff_janitor                    clean up after issues the owner took over
 #                                  once their PR is merged; always rc 0
 #   qff_status_json                the factory's state right now as one JSON object
-#                                  {now, paused, agent, running, today, quota,
-#                                  waiting, queue, last_pass}; read-only (QFF_NO_LOG
+#                                  {now, paused, paused_reason, agent, running,
+#                                  today, quota, waiting, retry, queue, last_pass};
+#                                  read-only (QFF_NO_LOG
 #                                  is forced on inside); rc 1 + one stderr line and
 #                                  nothing on stdout when a source can't be read
 #                                  (ccpulse is not one: quota says unavailable)
@@ -1832,12 +1833,26 @@ _qff_last_pass_json() {
 # refresh its own cache). rc 1, one line on stderr naming the source and nothing
 # on stdout, when a source can't be read: runs.log, factory.log, a waiting
 # search, the queue.
+# paused_reason is the pause file's first line (control characters become
+# spaces), null without a file or with an empty first line (an owner's touch).
+# retry is null, or the earliest waiting `retry` record (qff_retry_pending), from
+# the run records alone (no gh call): {repo, issue, attempts, max_attempts,
+# retry_at, due, after_unpause, reason}. attempts non-numeric counts as 0;
+# retry_at is ISO 8601, null with due true when it isn't an epoch (the next
+# pass hands that record over as unreadable); after_unpause is attempts >=
+# max_attempts (the ladder's end: only an unpause resumes it); reason is the
+# record's `infra` text, null when absent.
 qff_status_json() {
   local QFF_NO_LOG=1   # dynamic scope: the walk and the record reads stay silent too
   local now_epoch now_iso paused=false starts last_pass agent running waiting walk queue cap=null quota
+  local pause_line="" retry=null rline rrepo rn rat ratt rmax rreason
   now_epoch=$(date +%s)
   now_iso=$(_qff_iso "$now_epoch") || now_iso=""
-  if [[ -e $QFF_STATE_DIR/pause ]]; then paused=true; fi
+  if [[ -e $QFF_STATE_DIR/pause ]]; then
+    paused=true
+    IFS= read -r pause_line <"$QFF_STATE_DIR/pause" 2>/dev/null || true
+    pause_line=${pause_line//[[:cntrl:]]/ }
+  fi
   if [[ $QFF_DAILY_CAP =~ ^(0|[1-9][0-9]*)$ ]]; then cap=$QFF_DAILY_CAP; fi
 
   if ! starts=$(qff_today_starts); then
@@ -1857,11 +1872,31 @@ qff_status_json() {
     quota+='"updated_at":null,"age_minutes":null,"source":null,"reason":"quota unavailable (quota check failed)"}'
   fi
 
-  jq -nc --arg now "$now_iso" --argjson paused "$paused" --argjson agent "$agent" --argjson running "$running" \
+  rline=$(qff_retry_pending) || rline=""
+  if [[ -n $rline ]]; then
+    IFS=$'\t' read -r rrepo rn rat ratt <<<"$rline"
+    if [[ ! $ratt =~ ^[0-9]{1,9}$ ]]; then ratt=0; fi
+    rmax=$(qff_retry_max)
+    rreason=$(qff_record_get "$rrepo" "$rn" infra 2>/dev/null </dev/null) || rreason=""
+    rreason=${rreason//[[:cntrl:]]/ }
+    if [[ $rat =~ ^[0-9]{1,15}$ ]]; then rat=$((10#$rat)); else rat=""; fi
+    retry=$(jq -nc --arg repo "$rrepo" --arg n "$rn" --arg att "$ratt" --arg max "$rmax" --arg at "$rat" \
+      --arg at_iso "$([[ -n $rat ]] && _qff_iso "$rat")" --arg now "$now_epoch" --arg reason "$rreason" \
+      '($att | tonumber) as $a | ($max | tonumber) as $m
+       | {repo: $repo, issue: ($n | tonumber), attempts: $a, max_attempts: $m,
+          retry_at: (if $at == "" then null else $at_iso end),
+          due: ($at == "" or ($now | tonumber) >= ($at | tonumber)),
+          after_unpause: ($a >= $m), reason: (if $reason == "" then null else $reason end)}') \
+      || { echo "quickfix-factory: retry state unavailable" >&2; return 1; }
+  fi
+
+  jq -nc --arg now "$now_iso" --argjson paused "$paused" --arg pause_line "$pause_line" \
+    --argjson retry "$retry" --argjson agent "$agent" --argjson running "$running" \
     --argjson started "$starts" --argjson cap "$cap" --argjson waiting "$waiting" --argjson queue "$queue" \
     --argjson last_pass "$last_pass" --argjson quota "$quota" \
-    '{now: $now, paused: $paused, agent: $agent, running: $running, today: {started: $started, cap: $cap},
-      quota: $quota, waiting: $waiting, queue: $queue, last_pass: $last_pass}' \
+    '{now: $now, paused: $paused, paused_reason: (if $pause_line == "" then null else $pause_line end),
+      agent: $agent, running: $running, today: {started: $started, cap: $cap},
+      quota: $quota, waiting: $waiting, retry: $retry, queue: $queue, last_pass: $last_pass}' \
     || { echo "quickfix-factory: status unavailable" >&2; return 1; }
 }
 
@@ -1879,7 +1914,8 @@ qff_status_text() {
     "Agent:    " + (if .agent.loaded
                     then "loaded" + (if .agent.last_exit == null then "" else ", last exit code \(.agent.last_exit)" end)
                     else "not loaded" end),
-    "Paused:   " + (if .paused then "yes (pause file present)" else "no" end),
+    "Paused:   " + (if .paused then (if .paused_reason == null then "yes (pause file present)"
+                                    else "yes — \(.paused_reason | clean)" end) else "no" end),
     "Today:    " + (if .today.cap != null then "\(.today.started) of \(.today.cap) runs started"
                     elif $cap_knob == "" then "\(.today.started) runs started (no daily cap)"
                     else "\(.today.started) runs started (no valid cap)" end),
@@ -1893,6 +1929,15 @@ qff_status_text() {
                     else "\(.running | issue), \(.running.elapsed_minutes) min so far (since \(.running.started | clean))" end),
     (if .running == null then empty else
        (.running | "          branch \(.branch // "-" | clean), session \(.session_id // "-" | clean), worktree \(.worktree // "-" | clean)") end),
+    "",
+    "Retrying: " + (if .retry == null then "nothing" else
+                      (.retry | "\(issue) "
+                       + (if .after_unpause then "after you unpause"
+                          elif .retry_at == null then "next pass (record unreadable)"
+                          elif .due then "next pass (due since \(.retry_at[11:16]))"
+                          else "at \(.retry_at[11:16])" end)
+                       + " (attempt \(.attempts + 1) of \(.max_attempts))"
+                       + (if .reason == null then "" else ": \(.reason | clean)" end)) end),
     "",
     "Waiting for you (\(.waiting | length)):",
     (if (.waiting | length) == 0 then "  nothing" else

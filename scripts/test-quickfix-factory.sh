@@ -4784,13 +4784,17 @@ qff_record_write martinciu/aaa 1 outcome=running started=$(($(date +%s) - 7200))
 qff_record_write martinciu/zzz 2 outcome=running started=$(($(date +%s) - 3600))
 printf 'nope' >"$QFF_STATE_DIR/runs/zz.json"   # garbage next to the records
 printf '[]' >"$QFF_STATE_DIR/runs/zy.json"     # valid JSON, not a record
+# A waiting retry (not due): status shows it from the records alone.
+IR="infrastructure $EM auto mode couldn't check 1 action(s): Bash"
+RAT=$(( $(date +%s) + 600 ))
+qff_record_write martinciu/ccpulse 549 outcome=retry attempts=1 retry_at=$RAT infra="$IR"
 echo "gruppo/548" >"$SHIM/tmux-sessions"
 sleep 300 & LP=$!
 mkdir -p "$QFF_STATE_DIR/lock"; echo "$LP" >"$QFF_STATE_DIR/lock/pid"
 
 CLI_ENV=(QFF_DAILY_CAP=5); before=$(snap); run_cli status --json; after=$(snap); CLI_ENV=()
 assert_eq "$rc" "0" "status: exit 0 (not the Studio, lock held by a live pass)"
-assert_eq "$(sj 'keys')" '["agent","last_pass","now","paused","queue","quota","running","today","waiting"]' "status: exactly the documented keys"
+assert_eq "$(sj 'keys')" '["agent","last_pass","now","paused","paused_reason","queue","quota","retry","running","today","waiting"]' "status: exactly the documented keys"
 now=$(jq -r .now <<<"$out")
 [[ $now =~ $re_iso ]]; assert_eq "$?" "0" "status: now is ISO 8601 with offset ($now)"
 assert_eq "$(sj '.paused')" "false" "status: not paused"
@@ -4806,12 +4810,16 @@ assert_eq "$(sj '.queue[0]')" '{"repo":"martinciu/gruppo","issue":13,"title":"ol
 assert_eq "$(sj '.last_pass | [.repo, .issue, .outcome, .reason]')" '["martinciu/ccpulse",547,"needs-you","stopped — Step 1: x outcome=merged"]' "status: last_pass = last summary line (non-summary pass lines ignored)"
 lp_at=$(jq -r .last_pass.at <<<"$out")
 assert_eq "$lp_at" "$(date -r "$(date -j -f '%F %T' "$TODAY 08:40:00" +%s)" -Iseconds)" "status: last_pass.at is the log stamp as ISO 8601 with offset"
+assert_eq "$(sj '.retry | [.repo, .issue, .attempts, .max_attempts, .due, .after_unpause, .reason]')" \
+  "[\"martinciu/ccpulse\",549,1,3,false,false,\"$IR\"]" "status: retry field"
+assert_eq "$(sj '.retry.retry_at')" "\"$(date -r "$RAT" -Iseconds)\"" "status: retry_at is ISO 8601 with offset"
+assert_eq "$(sj '.paused_reason')" "null" "status: not paused -> paused_reason null"
 assert_eq "$after" "$before" "status: logs and state dir byte-identical"
 assert_eq "$(grep -cE '^(issue edit|issue comment|issue close|label create|pr merge)' "$SHIM/gh.log")" "0" "status: no gh write call"
 assert_true "status: no lock taken or replaced" test "$(cat "$QFF_STATE_DIR/lock/pid")" = "$LP"
 # The library function alone is silent too: QFF_NO_LOG is forced on inside it.
 before=$(snap); direct=$(qff_status_json); drc=$?; after=$(snap)
-assert_eq "$drc:$(jq -c 'keys' <<<"$direct")" '0:["agent","last_pass","now","paused","queue","quota","running","today","waiting"]' "status lib: qff_status_json prints the same object"
+assert_eq "$drc:$(jq -c 'keys' <<<"$direct")" '0:["agent","last_pass","now","paused","paused_reason","queue","quota","retry","running","today","waiting"]' "status lib: qff_status_json prints the same object"
 assert_eq "$after" "$before" "status lib: ... and, without QFF_NO_LOG, still writes no log line (the queue walk logs its skips)"
 
 # Agent
@@ -4835,9 +4843,38 @@ echo "gruppo/548" >"$SHIM/tmux-sessions"; echo denied >"$SHIM/tmux-server"; run_
 assert_eq "$rc:$(sj '[.waiting[].tmux_session]')" "0:[null,null]" "status: a tmux error -> tmux_session null, not a failure"
 rm -f "${SHIM:?}/tmux-server"
 
+# Retry states in text and JSON.
+run_cli status; assert_contains "$out" "Retrying: martinciu/ccpulse#549 at $(date -r "$RAT" +%H:%M) (attempt 2 of 3): $IR" "status text: retry line"
+assert_eq "$(grep -c '^Retrying: ' <<<"$out")" "1" "status text: one Retrying line"
+qff_record_write martinciu/ccpulse 549 retry_at=$(( $(date +%s) - 60 )); run_cli status --json
+assert_eq "$(sj '.retry.due')" "true" "status: retry_at in the past -> due"
+run_cli status; assert_contains "$out" "(attempt 2 of 3): $IR" "status text: a due retry still names the attempt"
+assert_contains "$out" "next pass (due since " "status text: a due retry acts next pass"
+qff_record_write martinciu/ccpulse 549 retry_at=soon; run_cli status --json
+assert_eq "$(sj '.retry | [.retry_at, .due]')" "[null,true]" "status: non-numeric retry_at -> null, due"
+run_cli status; assert_contains "$out" "Retrying: martinciu/ccpulse#549 next pass (record unreadable) (attempt 2 of 3)" "status text: unreadable retry_at"
+qff_record_write martinciu/ccpulse 549 retry_at=$RAT attempts=3 infra=; run_cli status --json
+assert_eq "$(sj '.retry | [.attempts, .after_unpause, .reason]')" "[3,true,null]" "status: attempts = max -> after_unpause, no reason -> null"
+run_cli status; assert_contains "$out" "Retrying: martinciu/ccpulse#549 after you unpause (attempt 4 of 3)" "status text: after unpause, no reason suffix"
+assert_not_contains "$out" "(attempt 4 of 3):" "status text: ... without a dangling colon"
+qff_record_write martinciu/ccpulse 549 attempts=x infra="$IR"; run_cli status --json
+assert_eq "$(sj '.retry.attempts')" "0" "status: non-numeric attempts -> 0"
+qff_record_delete martinciu/ccpulse 549; run_cli status --json
+assert_eq "$(sj '.retry')" "null" "status: no retry record -> retry null"
+run_cli status; assert_contains "$out" "Retrying: nothing" "status text: nothing to retry"
+
 # Paused / capped: status still answers.
 touch "$QFF_STATE_DIR/pause"; run_cli status --json
 assert_eq "$rc:$(sj '.paused')" "0:true" "status: paused -> still exit 0, paused true"
+assert_eq "$(sj '.paused_reason')" "null" "status: an empty pause file (owner's touch) -> paused_reason null"
+run_cli status; assert_contains "$out" "Paused:   yes (pause file present)" "status text: owner's pause renders as before"
+printf '2026-12-06 10:00:00 infrastructure %s x (martinciu/ccpulse#549)\nsecond line\n' "$EM" >"$QFF_STATE_DIR/pause"
+before=$(snap); run_cli status --json; after=$(snap)
+assert_eq "$(sj '.paused_reason')" "\"2026-12-06 10:00:00 infrastructure $EM x (martinciu/ccpulse#549)\"" "status: paused_reason = the pause file's first line"
+assert_eq "$after" "$before" "status: ... and the pause file is left alone"
+run_cli status; assert_contains "$out" "Paused:   yes $EM 2026-12-06 10:00:00 infrastructure $EM x (martinciu/ccpulse#549)" "status text: pause line"
+printf 'a\e[31mb\n' >"$QFF_STATE_DIR/pause"; run_cli status
+assert_not_contains "$out" $'\e' "status text: control characters of the pause line never reach the terminal"
 rm -f "${QFF_STATE_DIR:?}/pause"
 CLI_ENV=(QFF_DAILY_CAP=2); run_cli status --json
 assert_eq "$rc:$(sj '.today')" '0:{"started":2,"cap":2}' "status: at the cap -> still exit 0 (no brakes)"
@@ -4902,7 +4939,7 @@ assert_contains "$out" "Quota:    skip $EM quota 96% ≥ 95% (10h to reset)" "st
 touch "$SHIM/ccpulse.fail"; CLI_ENV=(QFF_DAILY_CAP=5); run_cli status --json; CLI_ENV=()
 assert_eq "$rc:$(sj '.quota | [.ok, .unavailable, .reason]')" '0:[false,true,"quota unavailable (ccpulse failed: rc 1)"]' \
   "status: ccpulse failing -> rc 0, quota unavailable"
-assert_eq "$(sj 'keys')" '["agent","last_pass","now","paused","queue","quota","running","today","waiting"]' \
+assert_eq "$(sj 'keys')" '["agent","last_pass","now","paused","paused_reason","queue","quota","retry","running","today","waiting"]' \
   "status: ... every key still there"
 assert_eq "$(sj '.today.cap')" "5" "status: ... every other key intact"
 run_cli status
