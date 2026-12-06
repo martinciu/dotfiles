@@ -2301,6 +2301,39 @@ out=$(gate); rc=$?
 assert_eq "$rc:$out" "1:edit check failed" "gate: edit history unreadable -> 'edit check failed'"
 rm -f "$SHIM/graphql.fail"
 
+# The PR's own thread (qff_pr_comment_reason), checked last.
+set_pr; set_checks 0 "$GREEN"; reset_logs
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: nobody else on the PR -> pass"
+log=$(logf gh.log)
+assert_contains "$log" "repo view martinciu/ccpulse --json visibility --jq .visibility" "gate: reads the repo's visibility for the PR check"
+assert_contains "$log" "api repos/martinciu/ccpulse/issues/12/comments --paginate" "gate: re-reads the PR's conversation"
+assert_contains "$log" "api repos/martinciu/ccpulse/pulls/12/comments --paginate" "gate: re-reads the PR's review comments"
+assert_contains "$log" "api repos/martinciu/ccpulse/pulls/12/reviews --paginate" "gate: re-reads the PR's reviews"
+set_pr_thread reviews 12 bob; reset_logs
+out=$(gate_then_merge); rc=$?
+assert_eq "$rc:$out" "1:blocked: PR review by bob" "gate: bob reviewed the PR -> 'PR review by bob'"
+assert_not_contains "$(logf gh.log)" "pr merge" "gate: bob reviewed the PR -> no pr merge"
+rm -f "$SHIM/reviews-12.json"; set_comments 12 bob
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:PR comment by bob" "gate: bob commented on the PR -> 'PR comment by bob'"
+rm -f "$SHIM/comments-12.json"
+set_pr_thread reviews 12 mallory; set_comments 547 bob
+out=$(gate); assert_eq "$out" "comment by bob" "gate: the issue's comments before the PR's"
+rm -f "$SHIM/comments-547.json"
+set_pr_thread reviews 12 bob; set_graphql ".editor = $(actor mallory)"
+out=$(gate); assert_eq "$out" "edited by mallory" "gate: the issue's edits before the PR's thread"
+rm -f "$SHIM/graphql.json"
+set_pr '.mergeable = "CONFLICTING"'
+out=$(gate); assert_eq "$out" "mergeable CONFLICTING" "gate: the PR thread is the last check"
+set_pr; echo PRIVATE >"$SHIM/visibility"
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: a private repo -> the PR thread is not a failure"
+rm -f "$SHIM/visibility" "$SHIM/reviews-12.json"; touch "$SHIM/reviews.fail"
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:PR comments unavailable" "gate: the PR's reviews unreadable -> 'PR comments unavailable'"
+rm -f "$SHIM/reviews.fail"
+
 touch "$SHIM/pr-view.fail"
 out=$(gate 2>&1); rc=$?
 assert_eq "$rc:$out" "1:PR unavailable" "gate: gh pr view fails -> 'PR unavailable'"

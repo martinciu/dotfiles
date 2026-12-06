@@ -1302,6 +1302,8 @@ _qff_ci_config_reason() {
 #                          $QFF_MERGEABLE_WAIT s apart (GitHub computes it lazily)
 #   comment by <login> …   see qff_comment_reason
 #   edited by <login> …    see qff_edit_reason
+#   PR comment by <login> …
+#                          see qff_pr_comment_reason (public repos only)
 # The PR number comes from the headless run, so it is untrusted: the identity
 # checks prove the PR is the one this run opened (<branch> = the branch
 # issue_prepare made, <started> = the run record's start epoch). One gh pr
@@ -1390,6 +1392,7 @@ qff_merge_gate() {
 
   if ! out=$(qff_comment_reason "$repo" "$n"); then echo "${out:-comments unavailable}"; return 1; fi
   if ! out=$(qff_edit_reason "$repo" "$n"); then echo "${out:-edit check failed}"; return 1; fi
+  if ! out=$(qff_pr_comment_reason "$repo" "$pr"); then echo "${out:-PR comments unavailable}"; return 1; fi
   printf '%s\n' "$oid"
   return 0
 }
