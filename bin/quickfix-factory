@@ -16,13 +16,15 @@
 #            --issue naming another issue is refused (exit 0), naming it
 #            makes it due now; the issue is re-read (unreadable: exit 1);
 #            closed or factory:retry removed → the retry is dropped (record
-#            needs-you, a summary line), then the next waiting retry, or
-#            step 4 once none waits; still
+#            needs-you, the issue unlocked, a summary line), then the next
+#            waiting retry, or step 4 once none waits; still
 #            factory:working → left to orphan recovery (exit 0); a record it
 #            can't resume from or a worktree that is gone → factory:needs-you;
 #            before its time → one cooldown line, exit 0; then the quota check
-#            (step 5) and the trust checks of step 8, the PR an earlier
-#            attempt recorded included (untrusted → factory:needs-you), the
+#            (step 5) and the trust checks of step 8 (the issue confirmed
+#            still locked first, never locked again: an issue unlocked during
+#            the wait goes to the owner), the PR an earlier attempt recorded
+#            included (untrusted → factory:needs-you), the
 #            re-claim (the labels checked first, as for a fresh claim:
 #            unavailable → exit 1; factory:working on, factory:retry off, a
 #            runs.log `resume` line, never a cap slot; factory:working can't
@@ -55,7 +57,8 @@
 #            infrastructure failure (an API error, actions auto mode couldn't
 #            check, a Manual-mode start) → factory:retry, no comment, no tmux:
 #            the issue waits out a cooldown (QFF_RETRY_DELAYS) for step 3,
-#            still locked; the failure that ends the ladder pauses the factory
+#            and stays locked while it waits (a retry hand-off never
+#            unlocks); the failure that ends the ladder pauses the factory
 #            (unless a pause file is there already) and notifies once;
 #         9. merge-ready → the merge gate, then (unless paused meanwhile) the
 #            merge → factory:merged (a failure to add it is logged, never
@@ -63,15 +66,16 @@
 #            no-merge repo (or with --no-merge, or paused) → factory:ready;
 #            anything else → factory:needs-you. Both hand-offs open a tmux
 #            session resuming the run and notify;
-#        10. the factory's lock comes off first, but never on factory:retry
-#            (the issue stays locked while a retry waits): a failed unlock
-#            keeps factory:working for the next pass (a waiting retry handed
-#            over before its re-claim holds factory:retry, which comes off all
-#            the same: there the failure is only logged); after a merge it is
-#            only logged and notified; then factory:working comes off (so a
-#            claimed issue ends with exactly one of factory:needs-you /
-#            factory:ready / factory:merged / factory:retry), and one summary
-#            line goes to factory.log.
+#        10. the factory's lock comes off first, when the claim ends for good
+#            (merged, handed to the owner, a waiting retry dropped in step 3),
+#            never at a retry hand-off (the issue stays locked while a retry
+#            waits): a failed unlock keeps factory:working for the next pass
+#            (a waiting retry handed over before its re-claim holds
+#            factory:retry, which comes off all the same: there the failure is
+#            only logged); after a merge it is only logged and notified; then
+#            factory:working comes off (so a claimed issue ends with exactly
+#            one of factory:needs-you / factory:ready / factory:merged /
+#            factory:retry), and one summary line goes to factory.log.
 #   quickfix-factory install
 #       Renders launchd/com.martinciu.quickfix-factory.plist into
 #       ~/Library/LaunchAgents and (re)loads it. Studio only, and only once
@@ -724,8 +728,11 @@ finish_pass() {
 #   2. the issue re-read: unreadable → exit 1, the retry keeps waiting;
 #      closed, or open without factory:retry (the owner removed it) → the
 #      retry is dropped: record needs-you (so the janitor cleans up once a PR
-#      merges), a summary line, nothing else, and back to the caller (the
-#      next waiting retry, or the queue once none waits, this same pass);
+#      merges), the factory's lock taken off (the issue stayed locked while
+#      the retry waited; a failed unlock is only logged and the record keeps
+#      locked=1 for the janitor), a summary line, no label touched, and back
+#      to the caller (the next waiting retry, or the queue once none waits,
+#      this same pass);
 #      open and still factory:working (the retry
 #      label failed, or factory:working didn't come off, and orphan
 #      recovery's search lags) → left to orphan recovery, exit 0;
@@ -779,6 +786,9 @@ resume_retry() {
       if ! qff_record_write "$repo" "$n" outcome=needs-you; then
         qff_log "pass: $id — run record update failed"
         exit 1
+      fi
+      if ! qff_issue_unlock "$repo" "$n"; then
+        qff_log "pass: $id — unlock failed"
       fi
       out="pass: $id outcome=needs-you rc=- reason=retry dropped: $live"
       qff_log "$out"
