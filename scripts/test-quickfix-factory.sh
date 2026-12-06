@@ -3024,7 +3024,7 @@ cli_reset() {
   clear_fixtures; reset_logs
   rm -f "${SHIM:?}"/claude.* "${SHIM:?}/labels.json" "${SHIM:?}/issue-meta.json" \
     "${SHIM:?}/hostname" "${SHIM:?}/launchctl.loaded" "${SHIM:?}/search.json" "${SHIM:?}/issue-view.json" \
-    "${SHIM:?}/comments.after" "${SHIM:?}/graphql.after"
+    "${SHIM:?}/comments.after" "${SHIM:?}/graphql.after" "${SHIM:?}/reviews.after"
   rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
   echo Studio >"$SHIM/hostname"
   claimed_issue
@@ -3051,6 +3051,11 @@ during_run() { printf '#!/opt/homebrew/bin/bash\n%s\n' "$1" >"$SHIM/claude.hook"
 stranger_comments_during_run() {
   set_comments 547 bob; mv "$SHIM/comments-547.json" "$SHIM/comments.after"
   during_run "cp '$SHIM/comments.after' '$SHIM/comments-547.json'"
+}
+# stranger_reviews_during_run → bob reviews PR #12 while the run is going.
+stranger_reviews_during_run() {
+  set_pr_thread reviews 12 bob; mv "$SHIM/reviews-12.json" "$SHIM/reviews.after"
+  during_run "cp '$SHIM/reviews.after' '$SHIM/reviews-12.json'"
 }
 # stranger_edits_during_run → mallory edits #547's body while the run is going.
 stranger_edits_during_run() {
@@ -3615,6 +3620,43 @@ run_cli
 assert_contains "$(comments)" "untrusted input since claim: comments unavailable" \
   "pass: the re-check can't read the comments -> needs-you (fails closed)"
 assert_not_contains "$(logf gh.log)" "pr merge" "pass: ... no pr merge"
+
+# The run's verified PR is re-checked too (public repos): a stranger's comment
+# or review on it hands the issue to the owner, whatever the run said.
+cli_reset
+stranger_reviews_during_run
+run_cli
+assert_eq "$rc" "0" "pass: a foreign review on the run's PR -> exit 0"
+assert_contains "$(comments)" "quickfix-factory: untrusted input since claim: PR review by bob" \
+  "pass: ... needs-you 'untrusted input since claim: PR review by bob'"
+assert_not_contains "$(logf gh.log)" "pr checks" "pass: ... the gate is never reached"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: ... no pr merge"
+assert_eq "$(rec outcome)" "needs-you" "pass: ... record outcome needs-you"
+cli_reset
+claude_says "FACTORY: needs-you PR #12 $EM x"
+stranger_reviews_during_run
+run_cli
+assert_contains "$(comments)" "untrusted input since claim: PR review by bob" \
+  "pass: a needs-you run + a foreign review on its PR -> the owner is told about the stranger"
+cli_reset
+claude_says "FACTORY: stopped $EM Step 1: x"
+stranger_reviews_during_run
+run_cli
+assert_not_contains "$(logf gh.log)" "pulls/12/reviews" "pass: a run that named no PR -> no PR thread read"
+assert_not_contains "$(comments)" "PR review by" "pass: ... and the reason says nothing about a PR"
+cli_reset
+set_pr_thread reviews 12 mallory
+stranger_comments_during_run
+run_cli
+assert_contains "$(comments)" "untrusted input since claim: comment by bob" \
+  "pass: a foreign comment on the issue + a foreign review on the PR -> the issue is checked first"
+cli_reset
+echo PRIVATE >"$SHIM/visibility"
+stranger_reviews_during_run
+run_cli
+assert_contains "$(logf gh.log)" "pr merge" "pass: a private repo + a review by bob -> merged all the same"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=merged rc=0 reason=merged PR #12" \
+  "pass: ... summary: outcome=merged"
 
 # A pause that lands while the gate runs stops the merge.
 cli_reset
