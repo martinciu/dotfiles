@@ -33,6 +33,11 @@
 #                                  rc 0 silent when the issue and its comments
 #                                  were only ever edited by trusted people; else
 #                                  rc 1 + reason (fails closed)
+#   qff_pr_comment_reason <owner/repo> <pr>
+#                                  rc 0 silent when the repo is private, or every
+#                                  PR comment, review comment and review is by
+#                                  the owner or a trusted commenter; else rc 1 +
+#                                  reason (fails closed)
 #   qff_skip_reason <owner/repo> <n> <checkout> <issue_json>
 #                                  rc 0, silent: eligible; else rc 1 + reason
 #   qff_queue_walk [--all] [--issue <owner/repo>#<n>]
@@ -110,11 +115,11 @@
 #     repo merges through the gate) and QFF_DAILY_CAP too (no daily cap);
 #     set-but-empty stays empty for both.
 #     Sourcing creates nothing on disk.
-#   • qff_comment_reason, qff_edit_reason and qff_skip_reason share one
-#     contract: rc 0 and silent when clean, else rc 1 and the reason on stdout.
-#     qff_merge_gate is the same on failure, but on success prints the head
-#     oid it verified. Call them as `if ! out=$(qff_…); then …` — never
-#     `if out=$(…)`.
+#   • qff_comment_reason, qff_edit_reason, qff_pr_comment_reason and
+#     qff_skip_reason share one contract: rc 0 and silent when clean, else
+#     rc 1 and the reason on stdout. qff_merge_gate is the same on failure,
+#     but on success prints the head oid it verified. Call them as
+#     `if ! out=$(qff_…); then …` — never `if out=$(…)`.
 #   • The library never calls `set -e` / `exit` — it `return`s. Every function
 #     is correct under the caller's `set -euo pipefail` AND when called as
 #     `x=$(qff_fn …) || …` (errexit is off inside both), so each command whose
@@ -305,8 +310,8 @@ qff_checkout_for() {
   return 1
 }
 
-# rc 0 when <login> may comment on a factory issue: the owner or one of the
-# words in $QFF_TRUSTED_COMMENTERS (literal compare, no globbing).
+# rc 0 when <login> may comment on a factory issue or its PR: the owner or
+# one of the words in $QFF_TRUSTED_COMMENTERS (literal compare, no globbing).
 _qff_trusted_login() {
   local login="${1-}" t
   local -a trusted
@@ -318,28 +323,73 @@ _qff_trusted_login() {
   return 1
 }
 
+# _qff_untrusted_author <api-path> → the first untrusted author of a GitHub
+# list (comments, review comments, reviews), read with `gh api <api-path>
+# --paginate`. rc 0 silent: every entry's user.login is trusted (or there are
+# none); rc 1 + that login on stdout ("unknown" for a null user or a missing /
+# empty login); rc 2 silent: gh failed or the answer is not a non-empty stream
+# of arrays (fails closed: an unreadable list is never an empty one).
+_qff_untrusted_author() {
+  local path="${1-}" raw logins login
+  raw=$(gh api "$path" --paginate 2>/dev/null </dev/null) || return 2
+  # The stream of pages must be non-empty and all arrays. An empty login maps
+  # to "unknown" here, inside jq: the loop below skips blank lines (zero
+  # entries still yield one), so a blank login must never reach it.
+  logins=$(printf '%s' "$raw" | jq -r -s \
+    'if length > 0 and all(.[]; type == "array")
+     then .[][] | (.user.login // "") | if type == "string" and . != "" then . else "unknown" end
+     else error("bad shape") end' \
+    2>/dev/null) || return 2
+  while IFS= read -r login; do
+    if [[ -z $login ]]; then continue; fi
+    if ! _qff_trusted_login "$login"; then printf '%s\n' "$login"; return 1; fi
+  done <<<"$logins"
+  return 0
+}
+
 # rc 0 and silent when every comment on <owner/repo>#<n> was written by the
 # owner or a trusted commenter. Else rc 1 + one reason: "comment by <login>"
 # (the first other author; a missing or empty login is "unknown") or
 # "comments unavailable" (API error or an odd answer: an unreadable thread is
 # never taken for an empty one).
 qff_comment_reason() {
-  local repo="${1-}" n="${2-}" raw logins login
+  local repo="${1-}" n="${2-}" login rc=0
   if [[ $repo != */* || ! $n =~ ^[0-9]+$ ]]; then echo "comments unavailable"; return 1; fi
-  raw=$(gh api "repos/$repo/issues/$n/comments" --paginate 2>/dev/null </dev/null) \
-    || { echo "comments unavailable"; return 1; }
-  # The stream of pages must be non-empty and all arrays. An empty login maps
-  # to "unknown" here, inside jq: the loop below skips blank lines (zero
-  # comments still yield one), so a blank login must never reach it.
-  logins=$(printf '%s' "$raw" | jq -r -s \
-    'if length > 0 and all(.[]; type == "array")
-     then .[][] | (.user.login // "") | if type == "string" and . != "" then . else "unknown" end
-     else error("bad shape") end' \
-    2>/dev/null) || { echo "comments unavailable"; return 1; }
-  while IFS= read -r login; do
-    if [[ -z $login ]]; then continue; fi
-    if ! _qff_trusted_login "$login"; then echo "comment by $login"; return 1; fi
-  done <<<"$logins"
+  login=$(_qff_untrusted_author "repos/$repo/issues/$n/comments") || rc=$?
+  case $rc in
+    0) return 0 ;;
+    1) echo "comment by $login"; return 1 ;;
+    *) echo "comments unavailable"; return 1 ;;
+  esac
+}
+
+# qff_pr_comment_reason <owner/repo> <pr> → reason contract. On a public repo
+# anyone can comment on or review the factory's PR, so an author other than the
+# owner / QFF_TRUSTED_COMMENTERS stops the run. Only a repo whose visibility
+# reads exactly PRIVATE skips the check (only people the owner let in can write
+# there); PUBLIC, INTERNAL, a gh error or any other answer runs it. The
+# conversation, the review comments and the reviews are read in that order;
+# the first untrusted author is the reason. Fails closed: an unreadable list
+# is "PR comments unavailable", never an empty one.
+qff_pr_comment_reason() {
+  local repo="${1-}" pr="${2-}" vis login rc i
+  if [[ $repo != */* || ! $pr =~ ^[0-9]+$ ]]; then echo "PR comments unavailable"; return 1; fi
+  vis=$(gh repo view "$repo" --json visibility --jq .visibility 2>/dev/null </dev/null) || vis=""
+  if [[ $vis == PRIVATE ]]; then return 0; fi
+  local -a checks=(
+    "PR comment"        "repos/$repo/issues/$pr/comments"
+    "PR review comment" "repos/$repo/pulls/$pr/comments"
+    "PR review"         "repos/$repo/pulls/$pr/reviews"
+  )
+  for ((i = 0; i < ${#checks[@]}; i += 2)); do
+    rc=0
+    login=$(_qff_untrusted_author "${checks[i+1]}") || rc=$?
+    case $rc in
+      0) ;;
+      1) echo "${checks[i]} by $login"; return 1 ;;
+      *) echo "PR comments unavailable"; return 1 ;;
+    esac
+  done
   return 0
 }
 
@@ -1252,6 +1302,8 @@ _qff_ci_config_reason() {
 #                          $QFF_MERGEABLE_WAIT s apart (GitHub computes it lazily)
 #   comment by <login> …   see qff_comment_reason
 #   edited by <login> …    see qff_edit_reason
+#   PR comment by <login> …
+#                          see qff_pr_comment_reason (public repos only)
 # The PR number comes from the headless run, so it is untrusted: the identity
 # checks prove the PR is the one this run opened (<branch> = the branch
 # issue_prepare made, <started> = the run record's start epoch). One gh pr
@@ -1340,6 +1392,7 @@ qff_merge_gate() {
 
   if ! out=$(qff_comment_reason "$repo" "$n"); then echo "${out:-comments unavailable}"; return 1; fi
   if ! out=$(qff_edit_reason "$repo" "$n"); then echo "${out:-edit check failed}"; return 1; fi
+  if ! out=$(qff_pr_comment_reason "$repo" "$pr"); then echo "${out:-PR comments unavailable}"; return 1; fi
   printf '%s\n' "$oid"
   return 0
 }

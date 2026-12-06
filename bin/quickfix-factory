@@ -24,8 +24,9 @@
 #            branch only; a failed pull is logged, never fatal) and the
 #            worktree;
 #         6. claude -p "/mc:factory <n>" in the worktree, under an alarm;
-#         7. the issue's comments and edit history are checked again: input
-#            from anyone untrusted since the claim → factory:needs-you,
+#         7. the issue's comments and edit history, and (public repos) the
+#            comments and reviews on the run's verified PR, are checked again:
+#            input from anyone untrusted since the claim → factory:needs-you,
 #            whatever the run said;
 #         8. merge-ready → the merge gate, then (unless paused meanwhile) the
 #            merge → factory:merged (a failure to add it is logged, never
@@ -427,6 +428,11 @@ work_issue() {
   fi
   if ! out=$(qff_edit_reason "$repo" "$n"); then
     reason="untrusted input since claim: ${out:-edit check failed}"; return 0
+  fi
+  # On a public repo anyone can comment on or review the run's PR (only the
+  # one gh verified as this run's: a PR the run merely named is never read).
+  if [[ -n $pr ]] && ! out=$(qff_pr_comment_reason "$repo" "$pr"); then
+    reason="untrusted input since claim: ${out:-PR comments unavailable}"; return 0
   fi
   if [[ $verdict != "merge-ready "* ]]; then return 0; fi
 
