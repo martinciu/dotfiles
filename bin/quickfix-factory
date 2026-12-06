@@ -4,9 +4,10 @@
 #
 #   quickfix-factory [--no-merge] [--issue <owner/repo>#<n>]
 #       One pass (launchd starts one every 10 min), on the Studio only:
-#         1. brakes: the pause file, the daily cap (a bad QFF_DAILY_CAP or
-#            QFF_TIMEOUT: exit 1), the pass lock; then every tool the pass
-#            needs must be on PATH (ccpulse is not one);
+#         1. brakes: the pause file, the daily cap when QFF_DAILY_CAP sets one
+#            (none by default; a bad QFF_DAILY_CAP or QFF_TIMEOUT: exit 1), the
+#            pass lock; then every tool the pass needs must be on PATH (ccpulse
+#            is not one);
 #         2. orphan recovery, then the janitor (the pass ends here, exit 1,
 #            when the orphan search failed);
 #         3. the oldest eligible issue (or the one --issue names: the search
@@ -178,9 +179,11 @@ install_agent() {
 
 # rc 0 when today's (local date) `start` lines in runs.log reach the cap (a
 # cap of 0 is always reached); rc 1 below it; rc 2 when runs.log exists but
-# can't be read.
+# can't be read. An empty cap is no cap: rc 1 at once, runs.log is not read
+# (checked first: arithmetic would read empty as 0).
 cap_reached() {
   local count
+  if [[ -z $QFF_DAILY_CAP ]]; then return 1; fi
   if ((QFF_DAILY_CAP == 0)); then return 0; fi
   count=$(qff_today_starts) || return 2
   if ((count >= QFF_DAILY_CAP)); then return 0; fi
@@ -474,7 +477,7 @@ fi
 
 # Brakes: none of them asks GitHub anything.
 if [[ -e $QFF_STATE_DIR/pause ]]; then qff_log "pass: paused"; exit 0; fi
-if [[ ! $QFF_DAILY_CAP =~ ^(0|[1-9][0-9]*)$ || ! $QFF_TIMEOUT =~ ^[1-9][0-9]*$ ]]; then
+if [[ ! $QFF_DAILY_CAP =~ ^(0|[1-9][0-9]*)?$ || ! $QFF_TIMEOUT =~ ^[1-9][0-9]*$ ]]; then   # empty: no cap
   qff_log "pass: bad QFF_DAILY_CAP ($QFF_DAILY_CAP) or QFF_TIMEOUT ($QFF_TIMEOUT)"
   exit 1
 fi

@@ -603,7 +603,7 @@ echo "defaults"
 
 out=$(env -i HOME=/nohome PATH="$ORIG_PATH" "$BASH" -c \
   'source "$1"; printf "%s|%s|%s|%s|%s|%s|%s" "$QFF_OWNER" "$QFF_NO_MERGE" "$QFF_DAILY_CAP" "$QFF_TIMEOUT" "$QFF_STATE_DIR" "$QFF_LOG_DIR" "$QFF_TRUSTED_COMMENTERS"' _ "$LIB")
-assert_eq "$out" "martinciu||5|7200|/nohome/.config/quickfix-factory|/nohome/Library/Logs/quickfix-factory|claude[bot]" \
+assert_eq "$out" "martinciu|||7200|/nohome/.config/quickfix-factory|/nohome/Library/Logs/quickfix-factory|claude[bot]" \
   "defaults: every QFF_* variable has its table default"
 out=$(env -i HOME=/nohome PATH="$ORIG_PATH" "$BASH" -c \
   'source "$1"; printf "%s|%s|%s|%s" "$QFF_QUOTA_RESERVE_PER_DAY" "$QFF_QUOTA_HEADROOM" "$QFF_QUOTA_MAX_AGE" "$QFF_QUOTA_TIMEOUT"' _ "$LIB")
@@ -613,10 +613,10 @@ out=$(env -i HOME=/nohome PATH="$ORIG_PATH" QFF_OWNER=bob QFF_NO_MERGE=foo QFF_D
   'source "$1"; printf "%s|%s|%s" "$QFF_OWNER" "$QFF_NO_MERGE" "$QFF_DAILY_CAP"' _ "$LIB")
 assert_eq "$out" "bob|foo|9" "defaults: env overrides win"
 
-out=$(env -i HOME=/nohome PATH="$ORIG_PATH" QFF_TRUSTED_COMMENTERS= QFF_NO_MERGE= QFF_OWNER= "$BASH" -c \
-  'source "$1"; printf "[%s][%s][%s]" "$QFF_TRUSTED_COMMENTERS" "$QFF_NO_MERGE" "$QFF_OWNER"' _ "$LIB")
-assert_eq "$out" "[][][martinciu]" \
-  "defaults: QFF_TRUSTED_COMMENTERS and QFF_NO_MERGE set-but-empty stay empty; other empty knobs (QFF_OWNER) get their default"
+out=$(env -i HOME=/nohome PATH="$ORIG_PATH" QFF_TRUSTED_COMMENTERS= QFF_NO_MERGE= QFF_OWNER= QFF_DAILY_CAP= "$BASH" -c \
+  'source "$1"; printf "[%s][%s][%s][%s]" "$QFF_TRUSTED_COMMENTERS" "$QFF_NO_MERGE" "$QFF_OWNER" "$QFF_DAILY_CAP"' _ "$LIB")
+assert_eq "$out" "[][][martinciu][]" \
+  "defaults: QFF_TRUSTED_COMMENTERS, QFF_NO_MERGE and QFF_DAILY_CAP set-but-empty stay empty; other empty knobs (QFF_OWNER) get their default"
 
 mkdir -p "$T/h2"
 env -i HOME="$T/h2" PATH="$ORIG_PATH" "$BASH" -c 'source "$1"' _ "$LIB"
@@ -3081,6 +3081,57 @@ run_cli
 assert_eq "$rc" "1" "pass: an unsearchable log dir -> exit 1 (runs.log unreadable), not a fresh start (with QFF_DAILY_CAP=5)"
 assert_eq "$(logf gh.log)" "" "pass: ... before any gh call"
 chmod 755 "$QFF_LOG_DIR"
+
+# No cap by default: today's starts don't stop the pass.
+cli_reset
+set_search
+mkdir -p "$QFF_LOG_DIR"
+for i in 1 2 3 4 5 6; do echo "$TODAY 0$i:00:00 start martinciu/ccpulse#$i"; done >"$QFF_LOG_DIR/runs.log"
+run_cli
+assert_contains "$(logf gh.log)" "search issues --owner martinciu --label quick-fix" \
+  "pass: QFF_DAILY_CAP unset, 6 starts today -> no cap, the pass goes on to the queue"
+assert_not_contains "$(flog)" "daily cap reached" "pass: ... no 'daily cap reached'"
+
+cli_reset
+set_search
+mkdir -p "$QFF_LOG_DIR"
+for i in 1 2 3 4 5 6; do echo "$TODAY 0$i:00:00 start martinciu/ccpulse#$i"; done >"$QFF_LOG_DIR/runs.log"
+CLI_ENV=(QFF_DAILY_CAP=)
+run_cli
+assert_contains "$(logf gh.log)" "search issues --owner martinciu --label quick-fix" \
+  "pass: QFF_DAILY_CAP= (set, empty), 6 starts today -> no cap, the pass goes on to the queue"
+assert_not_contains "$(flog)" "daily cap reached" "pass: ... no 'daily cap reached'"
+
+cli_reset
+mkdir -p "$QFF_LOG_DIR"
+for i in 1 2; do echo "$TODAY 0$i:00:00 start martinciu/ccpulse#$i"; done >"$QFF_LOG_DIR/runs.log"
+CLI_ENV=(QFF_DAILY_CAP=2)
+run_cli
+assert_eq "$rc" "0" "pass: QFF_DAILY_CAP=2 with 2 starts today -> exit 0"
+assert_eq "$(logf gh.log)" "" "pass: ... no gh calls"
+assert_contains "$(flog)" "pass: daily cap reached (2)" "pass: ... 'daily cap reached (2)' logged"
+
+cli_reset
+CLI_ENV=("QFF_DAILY_CAP= ")
+run_cli
+assert_eq "$rc" "1" "pass: QFF_DAILY_CAP=' ' (a space, not empty) -> exit 1 (bad knob)"
+assert_eq "$(logf gh.log)" "" "pass: ... before any gh call"
+
+# No cap → runs.log is never read by the brake: an unsearchable log dir
+# doesn't stop the pass there. A live lock stops it at the next brake (exit 0),
+# so the exit code tells which brake fired: the cap brake reading runs.log
+# would exit 1 (runs.log unreadable). The lock, not gh: with the log dir
+# unwritable the pass would stop at `mkdir runs` before its first gh call.
+cli_reset
+mkdir -p "$QFF_STATE_DIR/lock"
+sleep 30 & LPID=$!
+echo "$LPID" >"$QFF_STATE_DIR/lock/pid"
+mkdir -p "$QFF_LOG_DIR"; chmod 000 "$QFF_LOG_DIR"
+run_cli
+chmod 755 "$QFF_LOG_DIR"
+kill "$LPID" 2>/dev/null; wait "$LPID" 2>/dev/null
+assert_eq "$rc" "0" "pass: no cap + an unsearchable log dir -> the cap brake doesn't read runs.log (the pass reaches the lock brake: exit 0, not 1)"
+assert_eq "$(logf gh.log)" "" "pass: ... no gh calls"
 
 cli_reset
 echo Laptop >"$SHIM/hostname"

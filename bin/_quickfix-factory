@@ -106,7 +106,8 @@
 #     An empty value falls back to the default, except QFF_TRUSTED_COMMENTERS:
 #     set-but-empty means "trust nobody but the owner" (only an unset variable
 #     gets the default, claude[bot]). QFF_NO_MERGE is empty by default (every
-#     repo merges through the gate) and set-but-empty stays empty too.
+#     repo merges through the gate) and QFF_DAILY_CAP too (no daily cap);
+#     set-but-empty stays empty for both.
 #     Sourcing creates nothing on disk.
 #   • qff_comment_reason, qff_edit_reason and qff_skip_reason share one
 #     contract: rc 0 and silent when clean, else rc 1 and the reason on stdout.
@@ -136,7 +137,7 @@
 
 : "${QFF_OWNER:=martinciu}"
 : "${QFF_NO_MERGE=}"   # no colon: set-but-empty stays empty
-: "${QFF_DAILY_CAP:=5}"
+: "${QFF_DAILY_CAP=}"   # no colon: set-but-empty stays empty
 : "${QFF_TIMEOUT:=7200}"
 : "${QFF_STATE_DIR:=$HOME/.config/quickfix-factory}"
 : "${QFF_LOG_DIR:=$HOME/Library/Logs/quickfix-factory}"
