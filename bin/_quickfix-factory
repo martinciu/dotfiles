@@ -73,6 +73,13 @@
 #                                  the run record, $QFF_STATE_DIR/runs/
 #                                  <owner>__<repo>__<n>.json (get: rc 1 when
 #                                  there is no readable record)
+#                                  (fields: checkout project branch worktree
+#                                  session_id pr started outcome bead, plus
+#                                  attempts retry_at infra for outcome retry)
+#   qff_retry_pending              the run record waiting on outcome retry with the
+#                                  smallest retry_at, as <repo>\t<n>\t<retry_at>\t
+#                                  <attempts>; the others are logged; nothing when
+#                                  none; rc 0; read-only
 #   qff_notify <title> <text>      macOS notification; always rc 0
 #   qff_needs_you <owner/repo> <n> <label> <reason> <checkout> <branch|-> <session_id|-> <pr|->
 #                                  label (+ one comment for needs-you), tmux
@@ -988,7 +995,7 @@ _qff_record_path() {
 # into a filter). The file is replaced atomically (temp file + mv), so a
 # reader never sees half a record. rc 1 (stderr says why, nothing written)
 # for a bad id, an unknown field, an outcome other than running / needs-you /
-# ready / merged, or an existing record that isn't a JSON object.
+# ready / merged / retry, or an existing record that isn't a JSON object.
 qff_record_write() {
   local repo="${1-}" n="${2-}" f kv k v json tmp
   local -a named=()
@@ -1000,10 +1007,11 @@ qff_record_write() {
     if [[ $kv != *=* ]]; then echo "qff_record_write: not key=value: $kv" >&2; return 1; fi
     k=${kv%%=*} v=${kv#*=}
     case $k in
-      checkout | project | branch | worktree | session_id | pr | started | outcome | bead) ;;
+      checkout | project | branch | worktree | session_id | pr | started | outcome | bead \
+        | attempts | retry_at | infra) ;;
       *) echo "qff_record_write: unknown field: $k" >&2; return 1 ;;
     esac
-    if [[ $k == outcome && ! $v =~ ^(running|needs-you|ready|merged)$ ]]; then
+    if [[ $k == outcome && ! $v =~ ^(running|needs-you|ready|merged|retry)$ ]]; then
       echo "qff_record_write: bad outcome: $v" >&2; return 1
     fi
     named+=(--arg "$k" "$v")
@@ -1130,6 +1138,44 @@ qff_needs_you() {
   return "$rc"
 }
 
+# The run record that waits on outcome "retry" with the smallest retry_at,
+# printed as <repo>\t<n>\t<retry_at>\t<attempts>; every other waiting record
+# is logged ("retry: <repo>#<n> also waiting — later"). A non-numeric retry_at
+# sorts first and is printed as is (the caller treats it as unreadable).
+# Unreadable records and bad ids are skipped. Control characters in values
+# become spaces. Prints nothing when none waits. Always rc 0; writes nothing
+# but log lines.
+qff_retry_pending() {
+  local f raw repo n at att key best="" bestid="" bestkey=0 line
+  local -a v
+  local -a waiting=()
+  for f in "$QFF_STATE_DIR"/runs/*.json; do
+    if [[ ! -f $f ]]; then continue; fi
+    raw=$(jq -r 'if type != "object" then error("not an object") else
+        if .outcome == "retry" then
+          [.repo, .n, .retry_at, .attempts]
+          | map(if . == null then "" else tostring end | gsub("[[:cntrl:]]"; " "))
+          | (.[], ".")
+        else empty end end' "$f" 2>/dev/null) || continue
+    if [[ -z $raw ]]; then continue; fi
+    mapfile -t v <<<"$raw"
+    if ((${#v[@]} != 5)) || [[ ${v[4]} != . ]]; then continue; fi
+    repo=${v[0]} n=${v[1]} at=${v[2]} att=${v[3]}
+    if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]+$ ]]; then continue; fi
+    if [[ $at =~ ^[0-9]{1,15}$ ]]; then key=$((10#$at + 1)); else key=0; fi
+    line="$repo"$'\t'"$n"$'\t'"$at"$'\t'"$att"
+    if [[ -z $best ]] || ((key < bestkey)); then
+      if [[ -n $best ]]; then waiting+=("$bestid"); fi
+      best=$line bestid="$repo#$n" bestkey=$key
+    else
+      waiting+=("$repo#$n")
+    fi
+  done
+  for line in "${waiting[@]}"; do qff_log "retry: $line also waiting — later"; done
+  if [[ -n $best ]]; then printf '%s\n' "$best"; fi
+  return 0
+}
+
 # ─── orphans ─────────────────────────────────────
 
 # One factory:working issue left behind by a pass that died. The search
@@ -1139,11 +1185,15 @@ qff_needs_you() {
 # factory:<outcome> added, then factory:working removed — never a second
 # comment. The record is marked told as soon as qff_needs_you has run, even
 # when its label failed, so a failing label can't repeat the comment.
+# A record at outcome retry on an issue that also carries factory:retry is a
+# failure waiting on the clock, not an interruption: only factory:working
+# comes off, no needs-you, the record stays. Any other orphan carrying
+# factory:retry loses that label too once handed off (best effort, logged).
 # An issue that already carries factory:merged was merged by the factory (the
 # pass died, or failed to remove the label, after the merge): only
 # factory:working is removed and its run record deleted — no needs-you.
 _qff_recover_one() {
-  local repo="$1" n="$2" raw live outcome checkout branch sid pr labelled
+  local repo="$1" n="$2" raw live outcome checkout branch sid pr labelled retrylabel
   local -a extra=()
   raw=$(gh issue view "$n" -R "$repo" --json state,labels 2>/dev/null </dev/null) || raw=""
   live=$(jq -r -e 'if type == "object" and (.labels | type) == "array"
@@ -1163,6 +1213,8 @@ _qff_recover_one() {
     no) qff_log "orphan $repo#$n: no longer open with factory:working — left alone"; return 0 ;;
     *) qff_log "orphan $repo#$n: issue unreadable — left for the next pass"; return 0 ;;
   esac
+  retrylabel=$(jq -r 'if any(.labels[]; .name == "factory:retry") then 1 else 0 end' <<<"$raw" 2>/dev/null) \
+    || retrylabel=0
 
   if outcome=$(qff_record_get "$repo" "$n" outcome); then
     checkout=$(qff_record_get "$repo" "$n" checkout) || checkout=""
@@ -1175,6 +1227,16 @@ _qff_recover_one() {
     extra=(checkout="$checkout")
   fi
 
+  if [[ $outcome == retry && $retrylabel == 1 ]]; then
+    # Waiting on the clock, not interrupted: only the working label goes.
+    if gh issue edit "$n" -R "$repo" --remove-label factory:working >/dev/null 2>&1 </dev/null; then
+      qff_log "orphan $repo#$n: retry recorded — factory:working removed"
+    else
+      qff_log "orphan $repo#$n: removing factory:working failed"
+    fi
+    return 0
+  fi
+
   if [[ $outcome != needs-you && $outcome != ready ]]; then
     qff_needs_you "$repo" "$n" factory:needs-you "previous run interrupted" \
       "$checkout" "${branch:--}" "${sid:--}" "${pr:--}" && labelled=1 || labelled=0
@@ -1184,6 +1246,10 @@ _qff_recover_one() {
     labelled=1
   else
     labelled=0
+  fi
+  if ((labelled && retrylabel == 1)) \
+    && ! gh issue edit "$n" -R "$repo" --remove-label factory:retry >/dev/null 2>&1 </dev/null; then
+    qff_log "orphan $repo#$n: removing factory:retry failed"
   fi
   if ((!labelled)); then
     qff_log "orphan $repo#$n: needs-you label failed — factory:working kept, retried next pass"
@@ -2235,7 +2301,8 @@ _qff_janitor_one() {
 }
 
 # Clean up after issues the owner took over. A run record qualifies when:
-#   • its outcome is needs-you or ready, and its branch is the issue's own;
+#   • its outcome is needs-you or ready (retry, running and merged records
+#     are left alone), and its branch is the issue's own;
 #   • its PR is merged: the record's `pr` once gh shows it is this branch's
 #     same-repo PR, else `gh pr list -R <repo> --head <branch> --state merged`
 #     filtered to same-repo PRs with exactly that head;

@@ -1668,12 +1668,56 @@ assert_eq "$rc:$(wc -c <"$QFF_STATE_DIR/runs/martinciu__ccpulse__548.json" | tr 
   "record: an empty record file is unreadable too (never overwritten)"
 out=$(qff_record_get martinciu/ccpulse 548 outcome); rc=$?
 assert_eq "$rc:$out" "1:" "record: ... and reads as missing"
+# The waiting state: outcome retry + attempts / retry_at / infra.
+qff_record_write martinciu/ccpulse 547 outcome=retry attempts=1 retry_at=100 infra=x; rc=$?
+assert_eq "$rc:$(rget outcome)|$(rget attempts)|$(rget retry_at)|$(rget infra)" "0:retry|1|100|x" "record: outcome retry and its fields are stored"
+assert_eq "$(jq -r '[.[] | type] | unique | join(",")' "$REC")" "string" "record: ... all as JSON strings"
+
 qff_record_delete martinciu/ccpulse 547; rc=$?
 assert_true "record: delete -> rc 0, the file is gone" test "$rc" = 0 -a ! -e "$REC"
 out=$(rget branch); rc=$?
 assert_eq "$rc:$out" "1:" "record: ... and reads as missing"
 qff_record_delete martinciu/ccpulse 547; assert_eq "$?" "0" "record: deleting a missing record is fine"
 qff_record_delete ../etc 547; assert_eq "$?" "1" "record: delete with a bad id -> rc 1"
+
+# ─── section: qff_retry_pending ─────────────
+echo
+echo "qff_retry_pending"
+
+new_world
+out=$(qff_retry_pending); rc=$?
+assert_eq "$rc:$out" "0:" "pending: no runs dir -> rc 0, nothing"
+qff_record_write martinciu/ccpulse 547 outcome=needs-you
+out=$(qff_retry_pending); rc=$?
+assert_eq "$rc:$out" "0:" "pending: nothing waiting -> rc 0, nothing"
+qff_record_write martinciu/ccpulse 547 outcome=retry attempts=1 retry_at=100 infra=x
+reset_logs
+out=$(qff_retry_pending); rc=$?
+assert_eq "$rc:$out" "0:"$'martinciu/ccpulse\t547\t100\t1' "pending: one waiting -> repo, n, retry_at, attempts (tab-separated)"
+assert_eq "$(flog)" "" "pending: ... and nothing is logged"
+qff_record_write martinciu/gruppo 9 outcome=retry attempts=2 retry_at=50
+reset_logs
+out=$(qff_retry_pending)
+assert_eq "$out" $'martinciu/gruppo\t9\t50\t2' "pending: two waiting -> the earliest retry_at wins"
+assert_contains "$(flog)" "retry: martinciu/ccpulse#547 also waiting $EM later" "pending: ... the other is logged"
+qff_record_write martinciu/dotfiles 3 outcome=retry attempts=1 retry_at=1000
+out=$(qff_retry_pending)
+assert_eq "$out" $'martinciu/gruppo\t9\t50\t2' "pending: retry_at compares numerically (50 < 100 < 1000)"
+qff_record_write martinciu/dotfiles 3 retry_at=soon
+out=$(qff_retry_pending)
+assert_eq "$out" $'martinciu/dotfiles\t3\tsoon\t1' "pending: a non-numeric retry_at sorts first and prints as is"
+qff_record_write martinciu/dotfiles 3 retry_at=$'a\tb\nc' attempts=1
+out=$(qff_retry_pending)
+assert_eq "$out" $'martinciu/dotfiles\t3\ta b c\t1' "pending: control characters in a value become spaces"
+printf 'not json' >"$QFF_STATE_DIR/runs/martinciu__ccpulse__548.json"
+printf '[1]' >"$QFF_STATE_DIR/runs/martinciu__ccpulse__549.json"
+printf '%s' '{"repo":"../x","n":"1","outcome":"retry","retry_at":"1"}' >"$QFF_STATE_DIR/runs/bad__a__1.json"
+printf '%s' '{"repo":"martinciu/ccpulse","n":"x1","outcome":"retry","retry_at":"1"}' >"$QFF_STATE_DIR/runs/bad__b__1.json"
+rm -f "$QFF_STATE_DIR/runs/martinciu__dotfiles__3.json"
+out=$(qff_retry_pending); rc=$?
+assert_eq "$rc:$out" "0:"$'martinciu/gruppo\t9\t50\t2' "pending: corrupt / odd records are skipped, never fail the call"
+out=$(set -euo pipefail; x=$(qff_retry_pending) && printf '%s' "$x"); rc=$?
+assert_eq "$rc:$out" "0:"$'martinciu/gruppo\t9\t50\t2' "pending: fine under set -euo pipefail"
 
 # ─── section: qff_notify ────────────────────
 echo
@@ -1939,6 +1983,50 @@ assert_not_contains "$log" "issue comment" "orphans: already factory:merged -> n
 assert_eq "$(logf s.log)" "" "orphans: already factory:merged -> no tmux resume"
 qff_record_get martinciu/ccpulse 547 outcome >/dev/null 2>&1; assert_eq "$?" "1" "orphans: already factory:merged -> its run record is deleted"
 assert_contains "$(flog)" "orphan martinciu/ccpulse#547: already merged $EM factory:working removed" "orphans: ... logged"
+
+# A recorded retry (waiting on the clock): only factory:working comes off.
+orphan_547
+printf '%s' '{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:working"},{"name":"factory:retry"}]}' >"$SHIM/issue-state-547.json"
+qff_record_write martinciu/ccpulse 547 checkout="$OCO" branch=547-fix session_id="$SID" outcome=retry attempts=1 retry_at=100
+reset_logs
+qff_recover_orphans >/dev/null; rc=$?
+log=$(logf gh.log)
+assert_eq "$rc" "0" "orphans: retry recorded -> rc 0"
+assert_contains "$log" "issue edit 547 -R martinciu/ccpulse --remove-label factory:working" "orphans: retry recorded -> factory:working removed"
+assert_not_contains "$log" "factory:needs-you" "orphans: retry recorded -> no needs-you"
+assert_not_contains "$log" "--remove-label factory:retry" "orphans: retry recorded -> factory:retry kept"
+assert_not_contains "$log" "issue comment" "orphans: retry recorded -> no comment"
+assert_eq "$(logf s.log)" "" "orphans: retry recorded -> no tmux resume"
+assert_eq "$(qff_record_get martinciu/ccpulse 547 outcome)" "retry" "orphans: retry recorded -> the record stays retry"
+assert_contains "$(flog)" "orphan martinciu/ccpulse#547: retry recorded $EM factory:working removed" "orphans: ... logged"
+
+# Record says retry but the issue has no factory:retry: today's hand-off.
+orphan_547
+reset_logs
+qff_recover_orphans >/dev/null
+log=$(logf gh.log)
+assert_contains "$log" "--add-label factory:needs-you" "orphans: retry record, no factory:retry label -> needs-you"
+assert_contains "$(comment_line)" "previous run interrupted" "orphans: ... with today's comment"
+assert_eq "$(qff_record_get martinciu/ccpulse 547 outcome)" "needs-you" "orphans: ... record becomes needs-you"
+
+# A resume that died (record running) on an issue still labelled factory:retry.
+orphan_547
+printf '%s' '{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:working"},{"name":"factory:retry"}]}' >"$SHIM/issue-state-547.json"
+qff_record_write martinciu/ccpulse 547 checkout="$OCO" branch=547-fix session_id="$SID" outcome=running
+reset_logs
+qff_recover_orphans >/dev/null
+log=$(logf gh.log)
+assert_contains "$log" "--add-label factory:needs-you" "orphans: running record + factory:retry -> today's hand-off"
+assert_contains "$log" "issue edit 547 -R martinciu/ccpulse --remove-label factory:retry" "orphans: ... and factory:retry is removed too"
+assert_eq "$(qff_record_get martinciu/ccpulse 547 outcome)" "needs-you" "orphans: ... record becomes needs-you"
+orphan_547
+printf '%s' '{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:working"},{"name":"factory:retry"}]}' >"$SHIM/issue-state-547.json"
+qff_record_write martinciu/ccpulse 547 outcome=running
+touch "$SHIM/remove-label.fail"; reset_logs
+qff_recover_orphans >/dev/null; rc=$?
+assert_eq "$rc" "0" "orphans: removing factory:retry failing -> still rc 0"
+assert_contains "$(flog)" "factory:retry" "orphans: ... and it is logged"
+rm -f "$SHIM/remove-label.fail"
 
 touch "$SHIM/working.fail"; reset_logs
 out=$(qff_recover_orphans); rc=$?
@@ -2633,6 +2721,13 @@ assert_eq "$(awk '/^tmux list-clients/ {print "L"} /^git -C .* show-ref/ {print 
 assert_order "janitor: kill-session, wt remove, bd close, pull" \
   "tmux kill-session" "wt -C $JCO remove" "bd -C $JCO close" "git -C $JCO pull --ff-only"
 assert_eq "$(grep -- '-t ' "$SHIM/tmux.log" | grep -Evc -- '-t =[^ ]+:$')" "0" "janitor: every tmux target is exact (-t =<session>:)"
+
+# A waiting retry is not the janitor's: its record is left alone.
+fresh_jan
+qff_record_write martinciu/ccpulse 547 outcome=retry attempts=1 retry_at=100
+out=$(qff_janitor); rc=$?
+assert_eq "$rc:$out" "0:" "janitor: outcome retry -> rc 0, silent"
+untouched "outcome retry"
 
 # Exact targets matter: branch 547's session must not resolve to ccpulse/5470-other.
 fresh_jan
