@@ -102,7 +102,7 @@
     <h3>From inside tmux</h3>
     <table>
       <tr><td class="key"><span class="k prefix">C-a</span> <span class="k">d</span></td><td class="desc">detach</td></tr>
-      <tr><td class="key"><span class="k prefix">C-a</span> <span class="k">s</span></td><td class="desc">session picker (tree)</td></tr>
+      <tr><td class="key"><span class="k prefix">C-a</span> <span class="k">s</span></td><td class="desc">session picker (tree) with Claude state: one glyph per window after the session name, one before each window name when expanded — red <code>●</code> my turn, green <code>◐</code> working, dim <code>·</code> no Claude in that window <span class="muted">(state as of the key press; a session without Claude shows no glyphs)</span></td></tr>
       <tr><td class="key"><span class="k prefix">C-a</span> <span class="k">$</span></td><td class="desc">rename current session</td></tr>
       <tr><td class="key"><span class="k prefix">C-a</span> <span class="k">Tab</span> / <span class="k">S-Tab</span></td><td class="desc">next / prev session <span class="muted">(repeatable; defaults <code>(</code>/<code>)</code> unbound)</span></td></tr>
       <tr><td class="key"><span class="k prefix">C-a</span> <span class="k">Space</span></td><td class="desc">switch to last session <span class="muted">(default <code>L</code> unbound)</span></td></tr>
@@ -322,6 +322,7 @@
       <tr><td class="key"><code>~/.config/tmux/bin/tmux-git-status</code></td><td class="desc">git/worktree status segment, colors as args</td></tr>
       <tr><td class="key"><code>~/.config/tmux/bin/tmux-ssh-indicator</code></td><td class="desc">walks each attached client's <code>ps</code> ancestry; prints <code></code> + space when any ancestor is <code>sshd</code>/<code>sshd-session</code>/<code>mosh-server</code> — prepended inside the session chip</td></tr>
       <tr><td class="key"><code>~/.config/tmux/bin/tmux-claude-usage</code></td><td class="desc">parses <code>ccpulse status --json</code> and emits the violet 7d + yellow 5h fused chip pair on the left of the status bar; atomic hide when <code>ccpulse</code> is missing or fields are null</td></tr>
+      <tr><td class="key"><code>~/.config/tmux/bin/tmux-claude-status</code></td><td class="desc">not a status-bar helper: <code>bind s</code> runs it right before the session picker opens. Copies each Claude Code session's state (<code>~/.claude/sessions/&lt;pid&gt;.json</code>) into <code>@claude_summary</code> (session) and <code>@claude_glyph</code> (window); ties a session to a window by process ancestry</td></tr>
       <tr><td class="key"><code>scripts/test-helpers.sh</code></td><td class="desc">smoke-tests for the helpers</td></tr>
       <tr><td class="key"><code>scripts/test-tmux-pr-status.sh</code></td><td class="desc">smoke tests for <code>tmux-pr-detect</code> + <code>tmux-status-right</code> (uses a PATH-shimmed <code>gh</code>)</td></tr>
       <tr><td class="key"><code>scripts/test-tmux-claude-usage.sh</code></td><td class="desc">smoke tests for <code>tmux-claude-usage</code> (PATH-shimmed <code>ccpulse</code> stub; covers hide cases, formatter, threshold boundaries)</td></tr>
@@ -387,10 +388,11 @@
   <tr><td class="key"><span class="k prefix">C-a</span><span class="k">r</span></td><td class="desc">reload config inside running tmux</td></tr>
   <tr><td class="key"><code>scripts/test-helpers.sh</code></td><td class="desc">smoke-tests for status helpers</td></tr>
   <tr><td class="key"><code>scripts/test-tmux-ssh-indicator.sh</code></td><td class="desc">SSH-indicator tests (mocks <code>tmux</code>+<code>ps</code> via PATH shim, asserts globe glyph emission)</td></tr>
+  <tr><td class="key"><code>scripts/test-tmux-claude-status.sh</code></td><td class="desc">session-picker Claude state: real private tmux servers, fixture registry, a real <span class="k prefix">C-a</span><span class="k">s</span>-style key press read back with <code>capture-pane</code></td></tr>
 </table>
 
 <footer>
-  Built from <code>~/.config/tmux/tmux.conf</code> on 2026-12-03. Refresh after meaningful config changes.
+  Built from <code>~/.config/tmux/tmux.conf</code> on 2026-12-06. Refresh after meaningful config changes.
   <br>
   When in doubt: <span class="k prefix">C-a</span> <span class="k">?</span> for the live keymap list.
 </footer>
