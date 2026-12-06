@@ -1845,7 +1845,7 @@ _qff_last_pass_json() {
 qff_status_json() {
   local QFF_NO_LOG=1   # dynamic scope: the walk and the record reads stay silent too
   local now_epoch now_iso paused=false starts last_pass agent running waiting walk queue cap=null quota
-  local pause_line="" retry=null rline rrepo rn rat ratt rmax rreason
+  local pause_line="" retry=null rline rrepo rn rat rat_iso ratt rmax rreason
   now_epoch=$(date +%s)
   now_iso=$(_qff_iso "$now_epoch") || now_iso=""
   if [[ -e $QFF_STATE_DIR/pause ]]; then
@@ -1874,14 +1874,23 @@ qff_status_json() {
 
   rline=$(qff_retry_pending) || rline=""
   if [[ -n $rline ]]; then
-    IFS=$'\t' read -r rrepo rn rat ratt <<<"$rline"
+    # Only repo and n come off the line (never empty); the rest is read from the
+    # record, so an empty retry_at can't shift the tab-split fields.
+    IFS=$'\t' read -r rrepo rn _ <<<"$rline"
+    rat=$(qff_record_get "$rrepo" "$rn" retry_at 2>/dev/null </dev/null) || rat=""
+    ratt=$(qff_record_get "$rrepo" "$rn" attempts 2>/dev/null </dev/null) || ratt=""
     if [[ ! $ratt =~ ^[0-9]{1,9}$ ]]; then ratt=0; fi
     rmax=$(qff_retry_max)
     rreason=$(qff_record_get "$rrepo" "$rn" infra 2>/dev/null </dev/null) || rreason=""
     rreason=${rreason//[[:cntrl:]]/ }
-    if [[ $rat =~ ^[0-9]{1,15}$ ]]; then rat=$((10#$rat)); else rat=""; fi
+    rat_iso=""
+    if [[ $rat =~ ^[0-9]{1,15}$ ]]; then
+      rat=$((10#$rat))
+      rat_iso=$(_qff_iso "$rat") || rat_iso=""
+    else rat=""; fi
+    if [[ -z $rat_iso ]]; then rat=""; fi
     retry=$(jq -nc --arg repo "$rrepo" --arg n "$rn" --arg att "$ratt" --arg max "$rmax" --arg at "$rat" \
-      --arg at_iso "$([[ -n $rat ]] && _qff_iso "$rat")" --arg now "$now_epoch" --arg reason "$rreason" \
+      --arg at_iso "$rat_iso" --arg now "$now_epoch" --arg reason "$rreason" \
       '($att | tonumber) as $a | ($max | tonumber) as $m
        | {repo: $repo, issue: ($n | tonumber), attempts: $a, max_attempts: $m,
           retry_at: (if $at == "" then null else $at_iso end),

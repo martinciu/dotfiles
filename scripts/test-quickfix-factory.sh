@@ -4853,7 +4853,19 @@ assert_contains "$out" "next pass (due since " "status text: a due retry acts ne
 qff_record_write martinciu/ccpulse 549 retry_at=soon; run_cli status --json
 assert_eq "$(sj '.retry | [.retry_at, .due]')" "[null,true]" "status: non-numeric retry_at -> null, due"
 run_cli status; assert_contains "$out" "Retrying: martinciu/ccpulse#549 next pass (record unreadable) (attempt 2 of 3)" "status text: unreadable retry_at"
-qff_record_write martinciu/ccpulse 549 retry_at=$RAT attempts=3 infra=; run_cli status --json
+# retry_at never written / empty / a huge epoch: unreadable, attempts still read.
+for bad in none empty huge; do
+  case $bad in
+    none) qff_record_delete martinciu/ccpulse 549; qff_record_write martinciu/ccpulse 549 outcome=retry attempts=1 infra="$IR" ;;
+    empty) qff_record_write martinciu/ccpulse 549 outcome=retry attempts=1 retry_at= infra="$IR" ;;
+    huge) qff_record_write martinciu/ccpulse 549 outcome=retry attempts=1 retry_at=9999999999999999999 infra="$IR" ;;
+  esac
+  run_cli status --json
+  assert_eq "$(sj '.retry | [.retry_at, .due, .attempts]')" "[null,true,1]" "status: retry_at $bad -> null, due, attempts 1"
+  run_cli status
+  assert_contains "$out" "record unreadable) (attempt 2 of 3)" "status text: retry_at $bad -> record unreadable, attempt 2 of 3"
+done
+qff_record_write martinciu/ccpulse 549 outcome=retry retry_at=$RAT attempts=3 infra=; run_cli status --json
 assert_eq "$(sj '.retry | [.attempts, .after_unpause, .reason]')" "[3,true,null]" "status: attempts = max -> after_unpause, no reason -> null"
 run_cli status; assert_contains "$out" "Retrying: martinciu/ccpulse#549 after you unpause (attempt 4 of 3)" "status text: after unpause, no reason suffix"
 assert_not_contains "$out" "(attempt 4 of 3):" "status text: ... without a dangling colon"
