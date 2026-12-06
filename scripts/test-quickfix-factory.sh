@@ -5668,6 +5668,24 @@ assert_eq "$(rj '.totals')" \
   '{"runs":6,"by_outcome":{"merged":1,"ready":1,"needs-you":3,"unfinished":1,"running":0,"retrying":0},"cost_usd":3.75,"wall_minutes":310,"timed_out":3}' \
   "report: the totals count the timed-out rows; their unknown cost is not in cost_usd"
 assert_eq "$after" "$before" "report timed out: logs and state byte-identical"
+run_cli report --since 2026-11-20
+assert_eq "$rc" "0" "report text timed out: exit 0"
+tl() { grep "martinciu/ccpulse#$1 " <<<"$out" | tr -s ' '; }   # the row of #<n>, spaces squeezed
+assert_eq "$(tl 601)" "2026-11-24 09:00 martinciu/ccpulse#601 needs-you 1 90 - timed out run timed out" \
+  "report text: a timed-out row says 'timed out' where the cost would be"
+hdr=$(grep -E '^STARTED ' <<<"$out"); row=$(grep 'martinciu/ccpulse#601 ' <<<"$out"); pre=${hdr%%COST*}
+assert_eq "${row:${#pre}:9}" "timed out" "report text: ... under the COST heading"
+assert_eq "$(tl 602)" "2026-11-24 11:00 martinciu/ccpulse#602 merged 1 20 #21 \$1.50 merged PR #21" \
+  "report text: a priced row shows its cost as before"
+assert_eq "$(tl 603)" "2026-11-24 12:00 martinciu/ccpulse#603 needs-you 2 100 - timed out run timed out" \
+  "report text: a killed resume says 'timed out' too (its row's cost is incomplete)"
+assert_eq "$(tl 605)" "2026-11-24 18:00 martinciu/ccpulse#605 unfinished 1 - - - -" \
+  "report text: a row with no cost and no timeout still shows '-'"
+assert_eq "$(grep 'min of wall time' <<<"$out")" "310 min of wall time, \$3.75 spent, 3 timed-out run(s) not priced" \
+  "report text: the header says how many timed-out runs are not priced"
+run_cli report --since 2026-12-01
+assert_eq "$(grep 'min of wall time' <<<"$out")" "0 min of wall time, \$0.00 spent" \
+  "report text: no timed-out run -> the header ends at 'spent'"
 
 # Fresh machine: no state dir, no logs.
 rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"

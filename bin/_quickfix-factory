@@ -2282,7 +2282,8 @@ qff_report_json() (
 
 # qff_report_json's object on stdin, as a totals header and a table. Reasons
 # are model text: control characters become spaces, so nothing in them can
-# drive the terminal.
+# drive the terminal. A `timed_out` row's COST says `timed out`, and the header
+# then ends `, N timed-out run(s) not priced`.
 qff_report_text() {
   jq -r '
     def clean: tostring | gsub("[[:cntrl:]]"; " ");
@@ -2299,7 +2300,7 @@ qff_report_text() {
         (if .attempts == null then "-" else (.attempts | tostring) end),
         (if .wall_minutes == null then "-" else (.wall_minutes | tostring) end),
         (if .pr == null then "-" else "#\(.pr)" end),
-        (.cost_usd | money),
+        (if .timed_out == true then "timed out" else (.cost_usd | money) end),
         ((.reason // "-") | clean)])) as $rows
     | ([["STARTED", "ISSUE", "RESULT", "ATT", "MIN", "PR", "COST"]] + ($rows | map(.[0:7]))
        | transpose | map(map(length) | max)) as $w
@@ -2308,7 +2309,8 @@ qff_report_text() {
     "quickfix-factory report, since \(.since)",
     "",
     "\($t.runs) runs: \($t.by_outcome | to_entries | map("\(.value) \(.key)") | join(", "))",
-    "\($t.wall_minutes) min of wall time, \($t.cost_usd | money) spent",
+    ("\($t.wall_minutes) min of wall time, \($t.cost_usd | money) spent"
+     + (if ($t.timed_out // 0) > 0 then ", \($t.timed_out) timed-out run(s) not priced" else "" end)),
     "",
     (if ($rows | length) == 0 then "No runs in this window."
      else line(["STARTED", "ISSUE", "RESULT", "ATT", "MIN", "PR", "COST", "REASON"]), ($rows[] | line(.)) end)'
