@@ -5056,22 +5056,30 @@ echo "locale (#477)"
 
 # A locale switch happens only at the top of a subshell-bodied function, which
 # exits without switching back: under launchd's bare env, bash's restore of an
-# unset LC_ALL in a forked child can SIGSEGV. `declare -f` prints such a body
-# as `{` then `( LC_ALL=C;`.
+# unset LC_ALL in a forked child can SIGSEGV. Two facts make a function safe:
+# its source line is `fn() (` (a subshell body, so nothing sits outside the
+# subshell) and `declare -f` prints its first statement as `( LC_ALL=C;`.
+# The loop also counts the library's functions so a path mismatch can't make
+# the offender list vacuously empty.
 locale_re='(LC_[A-Z_]+|LANG)='
-locale_offenders=$(
+locale_out=$(
   shopt -s extdebug
-  off=()
+  off=() count=0
   for fn in $(compgen -A function); do
-    read -r _ _ file < <(declare -F "$fn")
+    read -r _ line file < <(declare -F "$fn")
     [ "$file" = "$LIB" ] || continue
+    count=$((count+1))
     body=$(declare -f "$fn")
     [[ $body =~ $locale_re ]] || continue
     third=$(sed -n 3p <<<"$body"); third=${third#"${third%%[! ]*}"}
-    [ "$third" = "( LC_ALL=C;" ] || off+=("$fn")
+    [ "$(sed -n "${line}p" "$LIB")" = "$fn() (" ] && [ "$third" = "( LC_ALL=C;" ] || off+=("$fn")
   done
   echo "${off[*]}"
+  echo "$count"
 )
+locale_offenders=$(sed -n 1p <<<"$locale_out")
+locale_count=$(sed -n 2p <<<"$locale_out")
+assert_true "locale: the structural check walked the library's functions ($locale_count)" test "${locale_count:-0}" -gt 0
 assert_eq "$locale_offenders" "" "locale: no library function switches the locale outside a subshell body"
 for fn in _qff_last_pass_json qff_report_json; do
   third=$(declare -f "$fn" | sed -n 3p); third=${third#"${third%%[! ]*}"}
@@ -5107,12 +5115,12 @@ else
   bad_report=0 bad_status=0
   for ((i = 0; i < 10#$STRESS_RUNS; i++)); do
     run_cli_bare report --since 2026-11-01 --json
-    { [ "$rc" = 0 ] && jq -e 'type == "object"' <<<"$out" >/dev/null 2>&1; } || bad_report=$((bad_report+1))
+    { [ "$rc" = 0 ] && jq -se 'length == 1 and (.[0] | type) == "object"' <<<"$out" >/dev/null 2>&1; } || bad_report=$((bad_report+1))
   done
   rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
   for ((i = 0; i < 10#$STRESS_RUNS; i++)); do
     run_cli_bare status --json
-    { [ "$rc" = 0 ] && jq -e 'type == "object"' <<<"$out" >/dev/null 2>&1; } || bad_status=$((bad_status+1))
+    { [ "$rc" = 0 ] && jq -se 'length == 1 and (.[0] | type) == "object"' <<<"$out" >/dev/null 2>&1; } || bad_status=$((bad_status+1))
   done
   assert_eq "$bad_report" "0" "locale stress: report --json, $STRESS_RUNS runs in a bare env, none failed"
   assert_eq "$bad_status" "0" "locale stress: status --json, $STRESS_RUNS runs in a bare env on a fresh machine, none failed"
