@@ -3541,6 +3541,7 @@ assert_eq "$(summary)" "pass: martinciu/gruppo#547 outcome=merged rc=0 reason=me
 # drives nothing.
 cli_reset
 cli_pr '.headRefName = "999-other"'
+stranger_reviews_during_run
 run_cli
 assert_eq "$rc" "0" "pass: merge-ready naming someone else's PR -> exit 0"
 assert_not_contains "$(logf gh.log)" "pr merge" "pass: ... no pr merge"
@@ -3549,6 +3550,10 @@ assert_contains "$(logf gh.log)" "--add-label factory:needs-you" "pass: ... need
 assert_contains "$(flog)" "pr #12 ignored: head 999-other" "pass: ... logged 'pr #<N> ignored: head <x>'"
 assert_eq "$(rec pr)" "" "pass: ... the record keeps no pr"
 assert_not_contains "$(comments)" "/pull/12" "pass: ... the comment links no PR"
+assert_not_contains "$(logf gh.log)" "pulls/12/" "pass: ... a PR the run merely named is never read (no pulls/12/ call)"
+assert_not_contains "$(logf gh.log)" "issues/12/comments" "pass: ... nor its issue-comment thread"
+assert_not_contains "$(comments)" "PR review by" "pass: ... a stranger's review on it is not the reason"
+assert_not_contains "$(comments)" "PR comments unavailable" "pass: ... and the PR thread is not reported unavailable"
 cli_reset
 cli_pr '.isCrossRepository = true'
 run_cli
@@ -3644,6 +3649,7 @@ stranger_reviews_during_run
 run_cli
 assert_not_contains "$(logf gh.log)" "pulls/12/reviews" "pass: a run that named no PR -> no PR thread read"
 assert_not_contains "$(comments)" "PR review by" "pass: ... and the reason says nothing about a PR"
+assert_not_contains "$(comments)" "PR comments unavailable" "pass: ... nor that PR comments were unavailable"
 cli_reset
 set_pr_thread reviews 12 mallory
 stranger_comments_during_run
