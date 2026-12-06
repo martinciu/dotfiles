@@ -229,20 +229,59 @@ else
   # `$HOME/.config/glow/glamour.json`, so that is what these check.
   glamour_json="$HOME/.config/glow/glamour.json"
 
-  # Shape: the active pointer must resolve to one of the repo's tracked
-  # per-theme files. Deliberately not pinned to a specific theme — theme-set
-  # repoints it on every flip, and any glamour-*.json in the repo is correct.
+  # Shape: the active pointer must resolve to one of the tracked per-theme
+  # files. Deliberately not pinned to a specific theme — theme-set repoints it
+  # on every flip, and any glamour-*.json is correct. What this checks is which
+  # checkout the link points into. bootstrap.sh links from the primary
+  # checkout (DOTFILES), while REPO may be a worktree under test, so a link
+  # into either root is correct. A link into any other checkout or path is
+  # not: one into another worktree dangles once that worktree is removed.
+  # Roots are physical paths (pwd -P), because readlink -f returns physical
+  # paths. If REPO is not a git checkout, only REPO is accepted.
+  repo_root=$(cd "$REPO" 2>/dev/null && pwd -P)
+  primary_root=""
+  common=$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+  if [ -n "$common" ]; then
+    primary_root=$(cd "$(dirname "$common")" 2>/dev/null && pwd -P)
+  fi
+  [ -n "$primary_root" ] || primary_root="$repo_root"
+  glow_roots=("$repo_root")
+  [ "$primary_root" = "$repo_root" ] || glow_roots+=("$primary_root")
+
+  # glamour_link_ok <target> <root>...: 0 iff the already-resolved <target>
+  # is <root>/.config/glow/glamour-*.json for some <root>. String matching
+  # only, no filesystem access. An empty target (unresolved link) fails.
+  glamour_link_ok() {
+    local target="$1" root
+    shift
+    [ -n "$target" ] || return 1
+    for root in "$@"; do
+      case "$target" in "$root/.config/glow/glamour-"*.json) return 0 ;; esac
+    done
+    return 1
+  }
+
+  # Synthetic checks on the predicate: string inputs only, the live pointer
+  # is never touched.
+  glamour_verdict() { glamour_link_ok "$1" "${glow_roots[@]}" && echo accepted || echo rejected; }
+  assert_eq "$(glamour_verdict "$repo_root/.config/glow/glamour-solarized.json")"    accepted "predicate: link into \$REPO accepted"
+  assert_eq "$(glamour_verdict "$primary_root/.config/glow/glamour-solarized.json")" accepted "predicate: link into primary checkout accepted"
+  assert_eq "$(glamour_verdict "/tmp/glamour-solarized.json")"                        rejected "predicate: link outside dotfiles rejected"
+  assert_eq "$(glamour_verdict "$primary_root/.claude/worktrees/__not-a-worktree__/.config/glow/glamour-solarized.json")" rejected "predicate: link into another worktree rejected"
+  assert_eq "$(glamour_verdict "")"                                                   rejected "predicate: unresolved link rejected"
+
   glamour_target=$(cd "$(dirname "$glamour_json")" 2>/dev/null && readlink -f "$glamour_json" 2>/dev/null)
-  case "$glamour_target" in
-    "$REPO/.config/glow/glamour-"*.json)
-      pass=$((pass+1)); echo "  PASS  ~/.config/glow/glamour.json resolves to a tracked glamour-<theme>.json"
-      ;;
-    *)
-      fail=$((fail+1))
-      fail_msgs+=("FAIL  ~/.config/glow/glamour.json does not resolve into dotfiles"$'\n'"        got:  '${glamour_target:-<unresolved>}'"$'\n'"        want: $REPO/.config/glow/glamour-<theme>.json")
-      echo "  FAIL  ~/.config/glow/glamour.json does not resolve into dotfiles"
-      ;;
-  esac
+  if glamour_link_ok "$glamour_target" "${glow_roots[@]}"; then
+    pass=$((pass+1)); echo "  PASS  ~/.config/glow/glamour.json resolves to a tracked glamour-<theme>.json"
+  else
+    glow_want=""
+    for glow_root in "${glow_roots[@]}"; do
+      glow_want+="${glow_want:+ or }$glow_root/.config/glow/glamour-<theme>.json"
+    done
+    fail=$((fail+1))
+    fail_msgs+=("FAIL  ~/.config/glow/glamour.json does not resolve into dotfiles"$'\n'"        got:  '${glamour_target:-<unresolved>}'"$'\n'"        want: $glow_want")
+    echo "  FAIL  ~/.config/glow/glamour.json does not resolve into dotfiles"
+  fi
 
   # JSON parse check (uses python3, available on macOS by default).
   if python3 -m json.tool "$glamour_json" >/dev/null 2>&1; then
