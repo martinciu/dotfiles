@@ -120,8 +120,10 @@
 #                                  only when the merge itself failed (nothing
 #                                  else ran)
 #   qff_janitor                    clean up after issues the owner took over
-#                                  once their PR is merged (the factory's own lock
-#                                  comes off first); always rc 0
+#                                  once their PR is merged; first retries a lock
+#                                  a record still says is the factory's (a dead
+#                                  pass's closed issue, a failed unlock); always
+#                                  rc 0
 #   qff_status_json                the factory's state right now as one JSON object
 #                                  {now, paused, paused_reason, agent, running,
 #                                  today, quota, waiting, retry, queue, last_pass};
@@ -2477,9 +2479,18 @@ _qff_session_idle() {
 }
 
 # One run record (see qff_janitor). Every early return leaves it in place.
+# First, before any other decision about the record: when it still says
+# locked=1 (its repo and number valid), the factory's own lock is retried, one
+# attempt per record per pass. Outcome retry keeps its lock (it is meant to be
+# on); needs-you / ready: the owner was told, so it comes off; any other
+# outcome is a pass that died, and only a closed issue is unlocked (an open one
+# is orphan recovery's, found by its factory:working label; one that can't be
+# read is left for the next pass). A failure is logged, and the record goes on
+# as it would have.
 _qff_janitor_one() {
   local file="$1" raw repo n outcome branch pr checkout project bead
   local view verdict merged="" merged_oid="" lookup=1 listed session live b src tip wtdirty have_branch=0
+  local valid=0 unlock=0 issue istate
   local -a v failed=()
   raw=$(jq -r 'if type != "object" then error("not an object") else
       [.repo, .n, .outcome, .branch, .pr, .checkout, .project, .bead]
@@ -2491,8 +2502,27 @@ _qff_janitor_one() {
   fi
   repo=${v[0]} n=${v[1]} outcome=${v[2]} branch=${v[3]} pr=${v[4]}
   checkout=${v[5]} project=${v[6]} bead=${v[7]}
+  if _qff_repo_ok "$repo" && [[ $n =~ ^[0-9]+$ ]]; then valid=1; fi
+  if ((valid)) && [[ $(qff_record_get "$repo" "$n" locked 2>/dev/null) == 1 ]]; then
+    case $outcome in
+      retry) ;;
+      needs-you | ready) unlock=1 ;;
+      *)
+        issue=$(gh issue view "$n" -R "$repo" --json state,labels 2>/dev/null </dev/null) || issue=""
+        istate=$(jq -r -e 'if type == "object" and (.state | type) == "string" and .state != ""
+                           then .state else error("bad issue") end' <<<"$issue" 2>/dev/null) || istate=""
+        case $istate in
+          "") qff_log "janitor: $repo#$n — issue unreadable, lock left for the next pass" ;;
+          OPEN) ;;
+          *) unlock=1 ;;
+        esac ;;
+    esac
+  fi
+  if ((unlock)) && ! qff_issue_unlock "$repo" "$n"; then
+    qff_log "janitor: $repo#$n — unlock failed"
+  fi
   case $outcome in needs-you | ready) ;; *) return 0 ;; esac
-  if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]+$ ]]; then
+  if ((!valid)); then
     qff_log "janitor: unreadable record $file"; return 0
   fi
   if ! _qff_issue_branch_ok "$n" "$branch"; then
@@ -2615,9 +2645,6 @@ _qff_janitor_one() {
   case " ${failed[*]} " in
     *" wt remove "*) return 0 ;;
   esac
-  if ! qff_issue_unlock "$repo" "$n"; then
-    qff_log "janitor: $repo#$n — unlock failed"
-  fi
   qff_record_delete "$repo" "$n" || qff_log "janitor: $repo#$n — record delete failed"
   qff_log "janitor: $repo#$n — cleaned up after PR #$merged"
   return 0
@@ -2639,11 +2666,17 @@ _qff_janitor_one() {
 # --foreground --force-delete <branch> (when the branch still exists), bd
 # close (the record's
 # bead, else <issue_prefix>-<n>), the primary fast-forward, and the record is
-# deleted, unless wt remove failed (then it stays for the next pass). Before the
-# record goes the factory's own lock comes off (the record says locked=1; a
-# failed unlock is logged and the record is deleted all the same). A record
-# without the issue's branch is never touched (logged each pass). Always rc 0;
-# problems are logged.
+# deleted, unless wt remove failed (then it stays for the next pass). A record
+# without the issue's branch is never touched (logged each pass).
+# Before any of that, for every record that still says locked=1 (any outcome):
+# the factory's own lock is retried, once per record per pass. outcome retry is
+# left locked (a waiting retry keeps its lock); needs-you / ready: unlocked
+# (the owner was told), whether the issue is open or closed; any other outcome
+# (a pass that died): unlocked only when the issue is closed — an open one is
+# orphan recovery's, one that can't be read is left for the next pass (logged).
+# A failed unlock is logged and tried again next pass; the record is still
+# cleaned up and deleted as above when it qualifies. Always rc 0; problems are
+# logged.
 qff_janitor() {
   local f
   if [[ ! -d $QFF_STATE_DIR/runs ]]; then return 0; fi

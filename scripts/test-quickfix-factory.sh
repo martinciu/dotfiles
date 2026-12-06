@@ -3124,6 +3124,54 @@ fresh_jan; qff_record_write martinciu/ccpulse 547 locked=1; echo true >"$SHIM/lo
 assert_contains "$(flog)" "janitor: martinciu/ccpulse#547 — unlock failed" "janitor: the unlock fails -> logged"
 assert_true "janitor: ... the record is deleted all the same (never stuck)" test ! -e "$JREC"
 
+# A leftover lock is retried from the record, before anything else.
+JDEL="api repos/martinciu/ccpulse/issues/547/lock -X DELETE"
+jan_locked() {   # jan_locked <outcome> → fresh_jan's record at <outcome>, still saying locked=1, on a locked issue
+  fresh_jan; qff_record_write martinciu/ccpulse 547 outcome="$1" locked=1; echo true >"$SHIM/locked-547"; reset_logs
+}
+
+# needs-you / ready: the owner was told, so the lock should be off, also when
+# the janitor otherwise leaves the record (here: a client is attached).
+jan_locked needs-you; attach ccpulse/547-fix; qff_janitor
+assert_eq "$(cat "$SHIM/locked-547")|$(qff_record_get martinciu/ccpulse 547 locked)" "false|" \
+  "janitor: a needs-you record that still says locked=1 -> unlocked, locked cleared"
+untouched "leftover lock + client attached"
+jan_locked ready; attach ccpulse/547-fix; qff_janitor
+assert_eq "$(cat "$SHIM/locked-547")" "false" "janitor: a ready record that still says locked=1 -> unlocked"
+jan_locked needs-you; attach ccpulse/547-fix; touch "$SHIM/unlock.fail"; qff_janitor
+assert_contains "$(flog)" "janitor: martinciu/ccpulse#547 — unlock failed" "janitor: the unlock fails -> logged"
+assert_eq "$(qff_record_get martinciu/ccpulse 547 locked)" "1" "janitor: ... locked=1 stays for the next pass"
+jan_locked needs-you; touch "$SHIM/unlock.fail"; qff_janitor
+assert_eq "$(grep -c -- "$JDEL" "$SHIM/gh.log")" "1" "janitor: one unlock attempt per record per pass, also on the way to the delete"
+assert_true "janitor: ... and the record is still deleted" test ! -e "$JREC"
+
+# A pass died after the merge. The record is still "running", the issue closed
+# and locked, and nothing else looks at a closed issue.
+jan_locked running
+printf '%s' '{"state":"CLOSED","labels":[{"name":"factory:working"},{"name":"factory:merged"}]}' >"$SHIM/issue-state-547.json"
+qff_janitor
+assert_eq "$(cat "$SHIM/locked-547")|$(qff_record_get martinciu/ccpulse 547 locked)" "false|" \
+  "janitor: a dead pass's record on a closed issue -> unlocked, locked cleared"
+untouched "dead pass, closed issue"
+reset_logs; qff_janitor
+assert_not_contains "$(logf gh.log)" "issue view 547" "janitor: ... and the issue is never asked about again"
+
+# Locks that aren't the janitor's to remove.
+jan_locked running
+printf '%s' '{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:working"}]}' >"$SHIM/issue-state-547.json"
+qff_janitor
+assert_not_contains "$(logf gh.log)" "/lock" "janitor: a dead pass's record on an open issue -> left to orphan recovery"
+assert_eq "$(cat "$SHIM/locked-547")" "true" "janitor: ... it stays locked"
+jan_locked retry; qff_record_write martinciu/ccpulse 547 attempts=1 retry_at=100; reset_logs; qff_janitor
+assert_not_contains "$(logf gh.log)" "/lock" "janitor: a waiting retry keeps its lock"
+assert_not_contains "$(logf gh.log)" "issue view 547" "janitor: ... its issue isn't even read"
+assert_eq "$(cat "$SHIM/locked-547")|$(qff_record_get martinciu/ccpulse 547 locked)" "true|1" "janitor: ... locked on GitHub and in the record"
+jan_locked running; touch "$SHIM/issue-state.fail"; qff_janitor; rm -f "$SHIM/issue-state.fail"
+assert_not_contains "$(logf gh.log)" "/lock" "janitor: the issue can't be read -> nothing unlocked blind"
+assert_contains "$(flog)" "janitor: martinciu/ccpulse#547 — issue unreadable, lock left for the next pass" "janitor: ... logged"
+fresh_jan; qff_record_write martinciu/ccpulse 547 outcome=running; reset_logs; qff_janitor
+assert_not_contains "$(logf gh.log)" "issue view 547" "janitor: a dead pass's record without locked=1 -> the issue isn't read"
+
 # ─── section: strict mode for the outcome functions ──
 echo
 echo "strict mode / call shapes (gate, merge, outcomes, janitor)"

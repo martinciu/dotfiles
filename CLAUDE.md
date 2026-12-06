@@ -206,10 +206,11 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   runs `claude -p "/mc:factory <n>"` in its own worktree, then merges only
   through the gate (→ `factory:merged`), else `factory:needs-you`/`factory:ready` +
   a tmux session resuming the run + a notification. A claimed issue's conversation
-  is locked for the run (lock → comments and edits re-checked → run; unlocked where
-  `factory:working` comes off, also by orphan recovery and the janitor; a lock the
-  owner set is left alone), so a comment can't be posted, read and deleted between
-  two checks (#486; the PR's thread is not locked, #492). Every repo merges only through
+  is locked for the run (lock → comments and edits re-checked → run) and stays locked
+  while a retry waits; the lock comes off when the claim ends (merged, handed to the
+  owner, a retry dropped), orphan recovery and the janitor retry a failed unlock, and
+  a lock the owner set is left alone. So a comment can't be posted, read and deleted
+  between two checks (#486; the PR's thread is not locked, #492). Every repo merges only through
   the gate; `QFF_NO_MERGE="<repo> …"` keeps a repo out (empty by default). Pause: `touch
   ~/.config/quickfix-factory/pause`. Env `QFF_*` overrides the defaults (timeout
   7200 s, owner, trusted commenters, state/log dirs); no daily cap by default
