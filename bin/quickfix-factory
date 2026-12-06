@@ -388,7 +388,11 @@ work_issue() {
   bead=$(_qff_bead_for "$checkout" "$n" "") || bead=""
 
   # The worktree (reused when the branch exists, as `s` does).
-  wt_err=$(mktemp "${TMPDIR:-/tmp}/qff-wt.XXXXXX")
+  if ! wt_err=$(mktemp "${TMPDIR:-/tmp}/qff-wt.XXXXXX" 2>/dev/null); then
+    record branch="$branch" bead="$bead"
+    reason="worktree failed: no temp file"
+    return 0
+  fi
   local -a create=(--create)
   if git -C "$checkout" show-ref --verify --quiet "refs/heads/$branch" 2>/dev/null; then
     create=()

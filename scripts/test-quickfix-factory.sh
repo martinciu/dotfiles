@@ -3800,6 +3800,16 @@ assert_contains "$(logf osascript.args)" "merged, but the issue is still locked 
 assert_contains "$(logf gh.log)" "--remove-label factory:working" "lock: ... factory:working comes off"
 assert_order "lock: after a merge the unlock is tried before the record is deleted" "$LOCK_DEL" "--remove-label factory:working"
 
+# A step after the lock that would end the pass leaves the issue locked: the
+# worktree's temp file is the one that can fail (an unwritable TMPDIR).
+cli_reset; CLI_ENV=(TMPDIR="$T/no-such-dir")
+run_cli
+assert_eq "$rc" "0" "lock: the worktree's temp file can't be made -> exit 0"
+assert_contains "$(comments)" "quickfix-factory: worktree failed: no temp file" "lock: ... needs-you 'worktree failed: no temp file'"
+assert_eq "$(logf claude.log)" "" "lock: ... the run never starts"
+assert_eq "$(cat "$SHIM/locked-547")" "false" "lock: ... and the issue is unlocked again"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "lock: ... factory:working removed"
+
 # ── the run stops ──
 cli_reset
 claude_says "FACTORY: stopped $EM Step 1: no usable sketch"
