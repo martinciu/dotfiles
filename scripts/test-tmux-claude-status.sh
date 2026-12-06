@@ -227,7 +227,8 @@ echo "──────────────────"
 # tmux's own config parser.
 awk '/^bind s /{p=1} p{print} p && !/\\$/{exit}' "$CONF" > "$TMP/bind.conf"
 "${T[@]}" source-file "$TMP/bind.conf"
-keys=$("${T[@]}" list-keys -T prefix s)
+# Filtered, not `list-keys -T prefix s`: a 3.7 server prints nothing for that.
+keys=$("${T[@]}" list-keys -T prefix | /usr/bin/grep -E -- '-T prefix +s ')
 assert_eq "$(printf '%s\n' "$keys" | /usr/bin/grep -c .)" "1" "prefix s has one binding"
 assert_contains "$keys" "tmux-claude-status" "binding runs the helper"
 assert_contains "$keys" "choose-tree -Zs -F" "…and then opens tmux's chooser with a format, in the same binding"
