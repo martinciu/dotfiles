@@ -200,10 +200,15 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   (`QFF_DAILY_CAP=<n>` sets one). Before a
   claim the pass reads `ccpulse status --json` and skips (claims nothing) when
   the 7-day quota is past `100 − max(5, 8 × days to reset)`%, older than 4 h
-  or unreadable (`QFF_QUOTA_*`). After a
+  or unreadable (`QFF_QUOTA_*`). An infrastructure failure (API error, an action
+  auto mode couldn't check, a Manual-mode start) goes to `factory:retry`: the
+  factory cools down, then resumes the session with `/mc:factory <n> resume`
+  (`QFF_RETRY_DELAYS`, default `1800 7200`; `QFF_INFRA_DENIALS`, default 3); the
+  ladder's end pauses the factory and notifies once; needs gruppo's factory.md
+  resume mode. After a
   merge to `main`, the owner runs bootstrap, then `quickfix-factory install`
   (refuses off the Studio, or before bootstrap linked `~/.local/bin/quickfix-factory`).
-  Read-only `quickfix-factory status [--json]` (now: lock, quota, queue, waiting) and
+  Read-only `quickfix-factory status [--json]` (now: lock, quota, queue, waiting, retry) and
   `report [--since D] [--json]` (runs, wall time, cost).
   A locale switch in the library happens only at the top of a subshell-bodied
   function (`f() ( LC_ALL=C; … )`), never as `local LC_*` or a bare `LC_ALL=C`
