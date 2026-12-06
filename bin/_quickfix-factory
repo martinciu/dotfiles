@@ -89,7 +89,8 @@
 #                                  is forced on inside); rc 1 + one stderr line and
 #                                  nothing on stdout when a source can't be read
 #                                  (ccpulse is not one: quota says unavailable)
-#   qff_status_text                that JSON on stdin, as a readable summary
+#   qff_status_text                that JSON on stdin, as a readable summary; also
+#                                  reads QFF_DAILY_CAP (no daily cap vs an invalid one)
 #   qff_report_json <since>        the runs since YYYY-MM-DD, one row per `start`
 #                                  line of runs.log paired with its pass summary
 #                                  (state, wall time, pr, cost), as one JSON
@@ -106,7 +107,8 @@
 #     An empty value falls back to the default, except QFF_TRUSTED_COMMENTERS:
 #     set-but-empty means "trust nobody but the owner" (only an unset variable
 #     gets the default, claude[bot]). QFF_NO_MERGE is empty by default (every
-#     repo merges through the gate) and set-but-empty stays empty too.
+#     repo merges through the gate) and QFF_DAILY_CAP too (no daily cap);
+#     set-but-empty stays empty for both.
 #     Sourcing creates nothing on disk.
 #   • qff_comment_reason, qff_edit_reason and qff_skip_reason share one
 #     contract: rc 0 and silent when clean, else rc 1 and the reason on stdout.
@@ -136,7 +138,7 @@
 
 : "${QFF_OWNER:=martinciu}"
 : "${QFF_NO_MERGE=}"   # no colon: set-but-empty stays empty
-: "${QFF_DAILY_CAP:=5}"
+: "${QFF_DAILY_CAP=}"   # no colon: set-but-empty stays empty
 : "${QFF_TIMEOUT:=7200}"
 : "${QFF_STATE_DIR:=$HOME/.config/quickfix-factory}"
 : "${QFF_LOG_DIR:=$HOME/Library/Logs/quickfix-factory}"
@@ -1634,8 +1636,9 @@ _qff_last_pass_json() {
 # (see the helpers above; queue = qff_queue_walk --all as {repo, issue, title,
 # created, eligible, reason}, created as GitHub gives it; every other stamp is
 # ISO 8601 local with offset). cap is a number when QFF_DAILY_CAP is a
-# non-negative integer, else null. quota is qff_quota_json's verdict (what
-# the next pass would decide); ccpulse failing never fails status: quota then
+# non-negative integer, else null: no cap (empty, the default) and an invalid
+# value alike. quota is qff_quota_json's verdict (what the next pass would
+# decide); ccpulse failing never fails status: quota then
 # says unavailable, and with no verdict at all its reason is "quota unavailable
 # (quota check failed)". Read-only: nothing is logged or written (ccpulse may
 # refresh its own cache). rc 1, one line on stderr naming the source and nothing
@@ -1676,9 +1679,11 @@ qff_status_json() {
 
 # qff_status_json's object on stdin, as a readable summary. Issue titles and
 # reasons are other people's text: control characters become spaces, so nothing
-# in them can drive the terminal.
+# in them can drive the terminal. It also reads QFF_DAILY_CAP: cap is null in
+# the JSON both for no cap (empty) and for an invalid value, and the Today line
+# tells them apart.
 qff_status_text() {
-  jq -r '
+  jq -r --arg cap_knob "$QFF_DAILY_CAP" '
     def clean: tostring | gsub("[[:cntrl:]]"; " ");
     def issue: "\(.repo | clean)#\(.issue)";
     "quickfix-factory status, \(.now)",
@@ -1687,8 +1692,9 @@ qff_status_text() {
                     then "loaded" + (if .agent.last_exit == null then "" else ", last exit code \(.agent.last_exit)" end)
                     else "not loaded" end),
     "Paused:   " + (if .paused then "yes (pause file present)" else "no" end),
-    "Today:    " + (if .today.cap == null then "\(.today.started) runs started (no valid cap)"
-                    else "\(.today.started) of \(.today.cap) runs started" end),
+    "Today:    " + (if .today.cap != null then "\(.today.started) of \(.today.cap) runs started"
+                    elif $cap_knob == "" then "\(.today.started) runs started (no daily cap)"
+                    else "\(.today.started) runs started (no valid cap)" end),
     "Quota:    " + (if .quota.ok
                     then "\(.quota.used_pct)% of the week used, limit \(.quota.limit_pct)%"
                          + " (\(.quota.minutes_to_reset / 60 | floor)h to reset)"

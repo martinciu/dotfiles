@@ -190,8 +190,9 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   through the gate (→ `factory:merged`), else `factory:needs-you`/`factory:ready` +
   a tmux session resuming the run + a notification. Every repo merges only through
   the gate; `QFF_NO_MERGE="<repo> …"` keeps a repo out (empty by default). Pause: `touch
-  ~/.config/quickfix-factory/pause`. Env `QFF_*` overrides the defaults (cap
-  5/day, timeout 7200 s, owner, trusted commenters, state/log dirs). Before a
+  ~/.config/quickfix-factory/pause`. Env `QFF_*` overrides the defaults (timeout
+  7200 s, owner, trusted commenters, state/log dirs); no daily cap by default
+  (`QFF_DAILY_CAP=<n>` sets one). Before a
   claim the pass reads `ccpulse status --json` and skips (claims nothing) when
   the 7-day quota is past `100 − max(5, 8 × days to reset)`%, older than 4 h
   or unreadable (`QFF_QUOTA_*`). After a
