@@ -1755,8 +1755,9 @@ _qff_report_run_json() {
 # - state: done (a summary was paired), running (the issue's latest start, a
 #   live pass lock and a run record saying `running`) or unfinished.
 # - wall_minutes: ended - started, rounded; never the run JSON's duration_ms.
-# - pr: N for outcome merged with the reason exactly "merged PR #N"; else, on
-#   the issue's latest start only, the run record's pr when it is a number;
+# - pr: N for outcome merged with the reason exactly "merged PR #N", optionally
+#   followed by the pass's denial note " (<k> permission denial(s): …)"; else,
+#   on the issue's latest start only, the run record's pr when it is a number;
 #   else null. Never read out of model text.
 # - cost_usd, tokens, session_id: _qff_report_run_json, on the issue's last
 #   start of that date only (a same-day rerun overwrites the file).
@@ -1860,8 +1861,9 @@ qff_report_json() {
                     elif $latest and $live and $s.rec_outcome == "running" then "running"
                     else "unfinished" end),
             wall_minutes: (if $done then ((($p.epoch - $s.epoch) / 60) | round) else null end),
-            pr: (if $done and $p.outcome == "merged" and ($p.reason | test("\\Amerged PR #[0-9]+\\z"))
-                 then ($p.reason | ltrimstr("merged PR #") | tonumber)
+            pr: (if $done and $p.outcome == "merged"
+                    and ($p.reason | test("\\Amerged PR #[0-9]+( \\([0-9]+ permission denial\\(s\\): .*\\))?\\z"))
+                 then ($p.reason | capture("\\Amerged PR #(?<n>[0-9]+)").n | tonumber)
                  elif $latest and $s.rec_pr != "" then ($s.rec_pr | tonumber)
                  else null end),
             cost_usd: (if $lastday then $s.run.cost_usd else null end),

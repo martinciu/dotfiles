@@ -4460,6 +4460,19 @@ assert_eq "$drc:$(jq -c '.totals.runs' <<<"$direct")" "0:5" "report lib: qff_rep
 assert_eq "$after" "$before" "report lib: ... and, without QFF_NO_LOG, still writes no log line"
 out=$(qff_report_json 'not a date' 2>/dev/null); rc=$?
 assert_eq "$rc:$out" "1:" "report lib: a malformed since -> rc 1, nothing on stdout"
+# A merged reason carrying the pass's denial note (#453) still gives its pr.
+cat >"$QFF_LOG_DIR/runs.log" <<'EOF'
+2026-11-21 10:00:00 start martinciu/ccpulse#7
+2026-11-21 11:00:00 start martinciu/ccpulse#8
+EOF
+{
+  printf '%s\n' '2026-11-21 10:10:00 pass: martinciu/ccpulse#7 outcome=merged rc=0 reason=merged PR #12 (1 permission denial(s): Bash)'
+  printf '%s\n' '2026-11-21 11:10:00 pass: martinciu/ccpulse#8 outcome=merged rc=0 reason=merged PR #13 (2 permission denial(s): Bash and more'
+} >"$QFF_LOG_DIR/factory.log"
+run_cli report --since 2026-11-01 --json
+assert_eq "$rc" "0" "report: merged reasons with a denial note -> exit 0"
+assert_eq "$(rj '[.runs[] | [.issue, .pr]]')" '[[7,12],[8,null]]' \
+  "report: a merged reason with the denial note keeps its pr; any other trailing text still gives null"
 # A cost total that isn't exact in binary floating point comes out rounded.
 printf '%s\n' '2026-11-20 10:00:00 start martinciu/ccpulse#1' '2026-11-20 11:00:00 start martinciu/ccpulse#2' >"$QFF_LOG_DIR/runs.log"
 : >"$QFF_LOG_DIR/factory.log"
