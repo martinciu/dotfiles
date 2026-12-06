@@ -5640,12 +5640,14 @@ run_json 602 "" '{total_cost_usd:1.5, modelUsage:{m:{inputTokens:1,outputTokens:
 log_start 12:00 603; log_pass 12:10 603 retry; log_resume 12:40 603; log_pass 14:10 603 needs-you "run timed out" 142
 run_json 603 "" '{total_cost_usd:2, modelUsage:{m:{inputTokens:1,outputTokens:1}}, session_id:"s603"}'
 : >"$QFF_LOG_DIR/runs/$RDAY-martinciu__ccpulse-603.r1.json"
-# 604: two claims on one day, the first timed out: the flag comes from the summary, not the run files.
-log_start 15:00 604; log_pass 16:30 604 needs-you "run timed out" 142
+# 604: two claims on one day, the first timed out and the trust check replaced its reason: the flag comes from the summary's rc, not the reason text or the run files.
+log_start 15:00 604; log_pass 16:30 604 needs-you "untrusted input since claim: comment by stranger" 142
 log_start 17:00 604; log_pass 17:10 604 ready "ready to merge"
 run_json 604 "" '{total_cost_usd:0.25, session_id:"s604"}'
 # 605: no summary at all.
 log_start 18:00 605
+# 606: a reason that mentions a timeout, with another rc: the rc decides, never the reason text.
+log_start 19:00 606; log_pass 19:05 606 needs-you "stopped — Step 2: the test run timed out"
 
 before=$(rsnap); run_cli report --since 2026-11-20 --json; after=$(rsnap)
 assert_eq "$rc" "0" "report timed out: exit 0"
@@ -5660,12 +5662,14 @@ assert_eq "$(rows 603 '[.attempts, .state, .outcome, .timed_out, .cost_usd, .tok
   "report: a resume killed by the alarm -> timed_out true, the earlier attempt's cost kept"
 assert_eq "$(rows 604 '[.state, .outcome, .timed_out, .cost_usd]')" \
   '[["done","needs-you",true,null],["done","ready",false,0.25]]' \
-  "report: an earlier same-day claim that timed out is timed_out too (from its summary, not the run files)"
+  "report: an earlier same-day claim that timed out is timed_out too (from its summary's rc, not the reason text or the run files)"
 assert_eq "$(rows 605 '[.state, .timed_out]')" '[["unfinished",false]]' "report: an unfinished row -> timed_out false"
+assert_eq "$(rows 606 '[.state, .outcome, .timed_out, .cost_usd]')" '[["done","needs-you",false,null]]' \
+  "report: a reason that mentions a timeout with another rc is not timed_out"
 assert_eq "$(rj '[.runs[] | [(.timed_out | type), (keys_unsorted | last)]] | unique')" '[["boolean","timed_out"]]' \
   "report: every row carries timed_out, a boolean, as its last key"
 assert_eq "$(rj '.totals')" \
-  '{"runs":6,"by_outcome":{"merged":1,"ready":1,"needs-you":3,"unfinished":1,"running":0,"retrying":0},"cost_usd":3.75,"wall_minutes":310,"timed_out":3}' \
+  '{"runs":7,"by_outcome":{"merged":1,"ready":1,"needs-you":4,"unfinished":1,"running":0,"retrying":0},"cost_usd":3.75,"wall_minutes":315,"timed_out":3}' \
   "report: the totals count the timed-out rows; their unknown cost is not in cost_usd"
 assert_eq "$after" "$before" "report timed out: logs and state byte-identical"
 run_cli report --since 2026-11-20
@@ -5681,7 +5685,9 @@ assert_eq "$(tl 603)" "2026-11-24 12:00 martinciu/ccpulse#603 needs-you 2 100 - 
   "report text: a killed resume says 'timed out' too (its row's cost is incomplete)"
 assert_eq "$(tl 605)" "2026-11-24 18:00 martinciu/ccpulse#605 unfinished 1 - - - -" \
   "report text: a row with no cost and no timeout still shows '-'"
-assert_eq "$(grep 'min of wall time' <<<"$out")" "310 min of wall time, \$3.75 spent, 3 timed-out run(s) not priced" \
+assert_eq "$(tl 606)" "2026-11-24 19:00 martinciu/ccpulse#606 needs-you 1 5 - - stopped — Step 2: the test run timed out" \
+  "report text: ... and its COST stays '-'"
+assert_eq "$(grep 'min of wall time' <<<"$out")" "315 min of wall time, \$3.75 spent, 3 timed-out run(s) not priced" \
   "report text: the header says how many timed-out runs are not priced"
 run_cli report --since 2026-12-01
 assert_eq "$(grep 'min of wall time' <<<"$out")" "0 min of wall time, \$0.00 spent" \

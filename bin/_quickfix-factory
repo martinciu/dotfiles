@@ -2128,11 +2128,14 @@ _qff_report_run_json() {
 #   then each resume's), on the issue's last start of that date only (a
 #   same-day claim overwrites the first run's file and drops the resumes').
 # - timed_out: true when the summary that ended the row says rc=142: the alarm
-#   (QFF_TIMEOUT) killed that run before it printed its JSON, so the factory
-#   has no cost or tokens for it and doesn't price it (cost_usd and tokens are
-#   null, or hold only what the claim's earlier attempts printed). Else false,
-#   a row with no closing summary included. totals.timed_out counts these
-#   rows; totals.cost_usd is without their unknown cost.
+#   (QFF_TIMEOUT) killed that run. The rc alone decides, never the reason (a
+#   trust check can replace it, and it is model text) and never the run files.
+#   As a rule the killed run printed no JSON, so the factory has no cost or
+#   tokens for it and doesn't price it: cost_usd and tokens are null, or hold
+#   only what the claim's earlier attempts printed (a run killed after it
+#   printed keeps its own). Else false, a row with no closing summary
+#   included. totals.timed_out counts these rows; totals.cost_usd is without
+#   the cost a killed run didn't print.
 # Stamps are ISO 8601 local with offset. Read-only: nothing is logged or
 # written, `gh`, tmux and launchctl are never called. rc 1, one line on stderr
 # and nothing on stdout, when runs.log or factory.log exists but can't be read
