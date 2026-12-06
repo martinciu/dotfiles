@@ -3578,6 +3578,122 @@ printf 3 >"$SHIM/claude.rc"
 run_cli
 assert_contains "$(comments)" "run failed: rc 3" "pass: claude rc 3 -> needs-you 'run failed: rc 3'"
 assert_not_contains "$(logf gh.log)" "pr merge" "pass: rc 3 (merge-ready printed) -> no merge"
+
+# ── a failed run still reports its denials and its verified PR (#453) ──
+P='pass: martinciu/ccpulse#547'
+DENY='.is_error = true | .permission_denials = [
+  {tool_name:"Bash", tool_use_id:"toolu_1", tool_input:{command:"rm -rf build"}, decision_reason_type:"auto_mode_unchecked"},
+  {tool_name:"Edit", tool_use_id:"toolu_2", tool_input:{file_path:"x"}},
+  {tool_name:"Bash", tool_use_id:"toolu_3", tool_input:{command:"git push"}}]'
+ONE='.permission_denials = [{tool_name:"Bash", tool_use_id:"toolu_1", tool_input:{command:"rm x"}}]'
+F1R="run failed: rc 1 $EM 3 action(s) not run: Bash, Edit (auto mode couldn't check them)"
+
+cli_reset
+printf 1 >"$SHIM/claude.rc"
+claude_says 'gave up' "$DENY"
+run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=$F1R" \
+  "pass: rc 1 + is_error + denials -> reason names the tools, auto mode couldn't check them"
+assert_contains "$(comments)" "quickfix-factory: $F1R" \
+  "pass: rc 1 + is_error + denials -> the needs-you comment names the tools"
+
+cli_reset
+printf 1 >"$SHIM/claude.rc"
+claude_says $'did the work\nFACTORY: merge-ready PR #12' "$DENY"
+run_cli
+assert_eq "$(rec pr)" "12" "pass: failed run naming its PR -> record pr = the verified PR"
+assert_eq "$(rec outcome)" "needs-you" "pass: failed run naming its PR -> still needs-you"
+assert_contains "$(comments)" "https://github.com/martinciu/ccpulse/pull/12" \
+  "pass: failed run naming its PR -> the needs-you comment links the PR"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: failed run naming its PR -> no merge"
+assert_not_contains "$(logf gh.log)" "pr checks" "pass: failed run naming its PR -> the gate never runs"
+assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=$F1R" \
+  "pass: failed run naming its PR -> reason stays run failed + denials"
+
+cli_reset
+printf 1 >"$SHIM/claude.rc"
+claude_says $'did the work\nFACTORY: merge-ready PR #12' "$DENY"
+cli_pr '.headRefName = "999-other"'
+run_cli
+assert_eq "$(rec pr)" "" "pass: failed run naming a PR that isn't its own -> record pr empty"
+assert_contains "$(flog)" "pr #12 ignored: head 999-other" "pass: failed run naming a foreign PR -> logged as ignored"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: failed run naming a foreign PR -> no merge"
+assert_not_contains "$(comments)" "/pull/12" "pass: failed run naming a foreign PR -> the comment doesn't link it"
+
+cli_reset
+claude_says $'did the work\nFACTORY: merge-ready PR #12' "$ONE"
+run_cli
+assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12 (1 permission denial(s): Bash)" \
+  "pass: rc 0 + denials + merge-ready -> merged, the final reason carries the denial note"
+
+cli_reset
+claude_says "FACTORY: stopped $EM Step 1: no usable sketch" "$ONE"
+run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=stopped $EM Step 1: no usable sketch (1 permission denial(s): Bash)" \
+  "pass: rc 0 + denials + stopped -> the stopped reason plus the denial note"
+
+cli_reset
+printf 1 >"$SHIM/claude.rc"
+: >"$SHIM/claude.out"
+run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=run failed: rc 1" \
+  "pass: rc 1 + empty output -> exactly run failed: rc 1"
+cli_reset
+printf 1 >"$SHIM/claude.rc"
+printf 'this is not json\n' >"$SHIM/claude.out"
+run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=run failed: rc 1" \
+  "pass: rc 1 + invalid JSON -> exactly run failed: rc 1"
+
+cli_reset
+printf 1 >"$SHIM/claude.rc"
+claude_says $'x\nFACTORY: merge-ready PR #12' '.permission_denials = null'
+run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=run failed: rc 1" \
+  "pass: rc 1 + null permission_denials -> exactly run failed: rc 1"
+cli_reset
+claude_says 'x' '.is_error = true | '"$ONE"
+run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=run failed: error result $EM 1 action(s) not run: Bash" \
+  "pass: rc 0 + is_error + a denial -> the failure suffix"
+assert_not_contains "$(summary)" "permission denial" "pass: rc 0 + is_error + a denial -> no rc-0 denial note as well"
+
+cli_reset
+printf 1 >"$SHIM/claude.rc"
+claude_says 'x' "$DENY"' | .result = null'
+run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=$F1R" \
+  "pass: rc 1 + denials + null result -> run failed + denials, never invalid JSON"
+assert_eq "$(rec pr)" "" "pass: rc 1 + null result -> no PR"
+
+cli_reset
+printf 1 >"$SHIM/claude.rc"
+claude_says 'x' '.permission_denials = "nope"'
+run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=run failed: rc 1" \
+  "pass: rc 1 + permission_denials not an array -> exactly run failed: rc 1"
+
+cli_reset
+printf 1 >"$SHIM/claude.rc"
+claude_says 'x' '.permission_denials = [{tool_use_id:"t"}, "garbage"]'
+run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=run failed: rc 1 $EM 2 action(s) not run: ?" \
+  "pass: rc 1 + denials without a string tool_name -> counted, shown as ?"
+
+cli_reset
+printf 1 >"$SHIM/claude.rc"
+claude_says "FACTORY: needs-you PR #12 $EM smoke test not run" "$ONE"
+run_cli
+assert_eq "$(rec pr)" "12" "pass: failed run ending needs-you PR #12 -> record pr = 12"
+assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=run failed: rc 1 $EM 1 action(s) not run: Bash" \
+  "pass: failed run ending needs-you -> reason stays run failed, never the run's own text"
+
+cli_reset
+claude_says $'did the work\nFACTORY: merge-ready PR #12' '.permission_denials = []'
+run_cli
+assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" \
+  "pass: rc 0 + empty permission_denials -> no denial note"
+
 cli_reset
 claude_says 'all done, no marker'
 run_cli

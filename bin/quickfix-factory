@@ -218,6 +218,7 @@ take_lock() {
 # The pass's issue: set by the queue, then filled in as the run goes.
 repo="" n="" checkout="" project="" started="" branch="" bead="" worktree="" sid="" pr=""
 outcome="" reason="" crc=- timed_out=0 internal=0 no_merge=0
+denied=""   # a successful run's permission denials, appended to the final reason
 
 # Update the run record; a failure is the factory's (exit 1), not the issue's.
 record() {
@@ -263,20 +264,56 @@ pr_is_ours() {
 
 # The headless run's verdict, from crc and $runbase.json (work_issue's
 # locals): sets verdict (empty when the run itself failed), result, cand (the
-# PR number it named) and reason.
+# PR number it named) and reason. A failed run (rc other than 0 and 142, or
+# is_error) whose JSON is one object is read too: its reason names the actions
+# it didn't run (.permission_denials) and the PR its FACTORY line names
+# becomes cand, for the record only (verdict stays empty: never the gate). A
+# successful run's denials go to the pass global denied, which the pass
+# appends to the final reason.
 read_run() {
-  local rest
+  local rest fail="" sum k=0 unchecked=0 names="" text v
   verdict="" result="" cand=""
   if ((crc == 142)); then timed_out=1; reason="run timed out"; return 0; fi
-  if ((crc != 0)); then reason="run failed: rc $crc"; return 0; fi
-  if [[ ! -s $runbase.json ]]; then reason="run failed: no output"; return 0; fi
+  if ((crc != 0)); then fail="run failed: rc $crc"; fi
+  if [[ ! -s $runbase.json ]]; then reason=${fail:-run failed: no output}; return 0; fi
   # Exactly one JSON object; anything else is garbage, not a verdict.
   if ! jq -e -s 'length == 1 and (.[0] | type) == "object"' "$runbase.json" >/dev/null 2>&1; then
-    reason="run failed: invalid JSON"; return 0
+    reason=${fail:-run failed: invalid JSON}; return 0
   fi
-  if jq -e '.is_error == true' "$runbase.json" >/dev/null 2>&1; then
-    reason="run failed: error result"; return 0
+  if [[ -z $fail ]] && jq -e '.is_error == true' "$runbase.json" >/dev/null 2>&1; then
+    fail="run failed: error result"
   fi
+
+  # The actions the run wasn't allowed: how many, whether auto mode couldn't
+  # check any (the marker anywhere in an entry), and the unique tool names
+  # (? for an entry without a string tool_name; control characters → spaces).
+  if sum=$(jq -r '.permission_denials | if type == "array" then
+        [length,
+         (if any(.[]; tojson | contains("auto_mode_unchecked")) then 1 else 0 end),
+         ([.[] | ((objects | .tool_name | strings) // "?") | gsub("[[:cntrl:]]"; " ")]
+          | unique | join(", "))]
+      else [0, 0, ""] end | "\(.[0]) \(.[1]) \(.[2])"' "$runbase.json" 2>/dev/null); then
+    read -r k unchecked names <<<"$sum" || true
+  fi
+  if [[ ! $k =~ ^[0-9]+$ ]]; then k=0; fi
+
+  if [[ -n $fail ]]; then
+    reason=$fail
+    if ((k > 0)); then
+      reason+=" — $k action(s) not run: $names"
+      if [[ $unchecked == 1 ]]; then reason+=" (auto mode couldn't check them)"; fi
+    fi
+    # The PR the run named, for the record: verdict stays empty.
+    if text=$(jq -r '.result | strings' "$runbase.json" 2>/dev/null); then
+      v=$(qff_classify "$text") || v=none
+      case $v in
+        "merge-ready "*) cand=${v#merge-ready } ;;
+        "needs-you "*) rest=${v#needs-you }; cand=${rest%% *} ;;
+      esac
+    fi
+    return 0
+  fi
+
   if ! result=$(jq -r '.result // "" | if type == "string" then . else error("not text") end' \
     "$runbase.json" 2>/dev/null); then
     result=""
@@ -293,6 +330,7 @@ read_run() {
     "stopped "*) reason="stopped — ${verdict#stopped }" ;;
     *) reason="no FACTORY line" ;;
   esac
+  if ((k > 0)); then denied="$k permission denial(s): $names"; fi
   return 0
 }
 
@@ -562,6 +600,7 @@ if ((internal)); then
   outcome=needs-you reason="run record unavailable"
 else
   work_issue
+  if [[ -n $denied ]]; then reason+=" ($denied)"; fi
 fi
 
 # Hand-off. Until the owner is told (label added), factory:working stays:
