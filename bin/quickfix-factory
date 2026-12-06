@@ -27,10 +27,11 @@
 #            branch only; a failed pull is logged, never fatal) and the
 #            worktree;
 #         6. claude -p "/mc:factory <n>" in the worktree, under an alarm;
-#         7. the issue's comments and edit history, and (public repos) the
-#            comments and reviews on the run's verified PR, are checked again:
-#            input from anyone untrusted since the claim → factory:needs-you,
-#            whatever the run said;
+#         7. the issue is confirmed still locked (issue unlocked / lock
+#            unavailable → factory:needs-you), then its comments and edit
+#            history, and (public repos) the comments and reviews on the run's
+#            verified PR, are checked again: input from anyone untrusted since
+#            the claim → factory:needs-you, whatever the run said;
 #         8. merge-ready → the merge gate, then (unless paused meanwhile) the
 #            merge → factory:merged (a failure to add it is logged, never
 #            undoes or blocks the merge and its cleanup); merge-ready in a
@@ -446,7 +447,12 @@ work_issue() {
 
   # The run read the issue: anyone untrusted who commented on or edited it
   # since the claim may have steered it. Whatever the run said, the owner
-  # takes over.
+  # takes over. The lock is what kept a comment from being posted and deleted
+  # before this check, so it is confirmed first: an issue that isn't locked
+  # any more can't vouch for its thread.
+  if ! out=$(qff_lock_reason "$repo" "$n"); then
+    reason="untrusted input since claim: ${out:-lock unavailable}"; return 0
+  fi
   if ! out=$(qff_comment_reason "$repo" "$n"); then
     reason="untrusted input since claim: ${out:-comments unavailable}"; return 0
   fi

@@ -1973,6 +1973,7 @@ echo
 echo "qff_merge_gate"
 
 new_world
+echo true >"$SHIM/locked"   # the pass locked the issue before the run; clear_fixtures keeps this
 claimed_issue
 QFF_MERGEABLE_WAIT=0
 GW=$(mk_repo "$T/gate" martinciu/ccpulse)     # stands in for the run's worktree
@@ -2301,6 +2302,17 @@ rm -f "$SHIM/mergeable.queue"
 set_pr '.mergeable = "CONFLICTING"'; set_checks 1 '[{"bucket":"fail"}]'
 out=$(gate); assert_eq "$out" "checks fail" "gate: checks before mergeable"
 set_pr; set_checks 0 "$GREEN"
+
+# The issue must still be locked (the pass locked it before the run): the lock
+# is confirmed right before the thread is read again.
+echo false >"$SHIM/locked-547"; out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:issue unlocked" "gate: the issue is no longer locked -> 'issue unlocked'"
+rm -f "$SHIM/locked-547"; touch "$SHIM/locked.fail"; out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:lock unavailable" "gate: the lock state can't be read -> 'lock unavailable'"
+rm -f "$SHIM/locked.fail"; reset_logs; out=$(gate); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: a locked issue passes"
+assert_order "gate: the lock is confirmed before the thread is read again" \
+  "api repos/martinciu/ccpulse/issues/547 --jq .locked" "api repos/martinciu/ccpulse/issues/547/comments --paginate"
 
 set_comments 547 martinciu "claude[bot]"
 out=$(gate); rc=$?
@@ -2910,6 +2922,7 @@ echo end
 CHILD
 
 new_world
+echo true >"$SHIM/locked"   # the pass locked the issue before the run; clear_fixtures keeps this
 claimed_issue
 QFF_MERGEABLE_WAIT=0
 SW=$(mk_repo "$T/strictops" martinciu/ccpulse)
@@ -3809,6 +3822,19 @@ assert_contains "$(comments)" "quickfix-factory: worktree failed: no temp file" 
 assert_eq "$(logf claude.log)" "" "lock: ... the run never starts"
 assert_eq "$(cat "$SHIM/locked-547")" "false" "lock: ... and the issue is unlocked again"
 assert_contains "$(logf gh.log)" "--remove-label factory:working" "lock: ... factory:working removed"
+
+# The lock is confirmed once more after the run, whatever the run said.
+cli_reset; during_run "echo false >'$SHIM/locked-547'"   # someone unlocks it mid-run
+run_cli
+assert_eq "$rc" "0" "lock: the issue is unlocked during the run -> exit 0"
+assert_contains "$(comments)" "quickfix-factory: untrusted input since claim: issue unlocked" "lock: ... needs-you 'untrusted input since claim: issue unlocked'"
+assert_not_contains "$(logf gh.log)" "pr merge" "lock: ... never merged, whatever the run said"
+
+cli_reset; during_run "touch '$SHIM/locked.fail'"
+run_cli
+assert_contains "$(comments)" "untrusted input since claim: lock unavailable" "lock: the lock can't be confirmed after the run -> needs-you"
+assert_not_contains "$(logf gh.log)" "pr merge" "lock: ... never merged"
+assert_not_contains "$(logf gh.log)" "--remove-label factory:working" "lock: ... and the unlock can't be confirmed either: factory:working stays"
 
 # ── the run stops ──
 cli_reset

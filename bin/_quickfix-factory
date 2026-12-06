@@ -1383,6 +1383,10 @@ _qff_ci_config_reason() {
 #   checks <bucket> | checks pending | checks unavailable | checks none
 #   mergeable <state>      not MERGEABLE; UNKNOWN is re-read up to 3 times,
 #                          $QFF_MERGEABLE_WAIT s apart (GitHub computes it lazily)
+#   issue unlocked | lock unavailable
+#                          see qff_lock_reason (the pass locked the issue before
+#                          the run: it must still be locked, so nobody could
+#                          add or delete a comment since)
 #   comment by <login> …   see qff_comment_reason
 #   edited by <login> …    see qff_edit_reason
 #   PR comment by <login> …
@@ -1473,6 +1477,7 @@ qff_merge_gate() {
   mergeable=${mergeable//[$'\n\r']/ }
   if [[ $mergeable != MERGEABLE ]]; then echo "mergeable ${mergeable:-unknown}"; return 1; fi
 
+  if ! out=$(qff_lock_reason "$repo" "$n"); then echo "${out:-lock unavailable}"; return 1; fi
   if ! out=$(qff_comment_reason "$repo" "$n"); then echo "${out:-comments unavailable}"; return 1; fi
   if ! out=$(qff_edit_reason "$repo" "$n"); then echo "${out:-edit check failed}"; return 1; fi
   if ! out=$(qff_pr_comment_reason "$repo" "$pr"); then echo "${out:-PR comments unavailable}"; return 1; fi
