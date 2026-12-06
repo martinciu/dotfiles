@@ -89,7 +89,8 @@
 #                                  is forced on inside); rc 1 + one stderr line and
 #                                  nothing on stdout when a source can't be read
 #                                  (ccpulse is not one: quota says unavailable)
-#   qff_status_text                that JSON on stdin, as a readable summary
+#   qff_status_text                that JSON on stdin, as a readable summary; also
+#                                  reads QFF_DAILY_CAP (no daily cap vs an invalid one)
 #   qff_report_json <since>        the runs since YYYY-MM-DD, one row per `start`
 #                                  line of runs.log paired with its pass summary
 #                                  (state, wall time, pr, cost), as one JSON

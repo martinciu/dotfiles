@@ -542,7 +542,8 @@ if ((rc != 0)); then
 fi
 
 # Claim: labels first, so every hand-off label exists before the issue is
-# taken; then the cap line and the run record.
+# taken; then the runs.log start line (status, report and an opt-in cap count
+# it) and the run record.
 if ! ensure_labels "$repo"; then
   qff_log "pass: $repo#$n — labels unavailable, not claimed"
   exit 1

@@ -3212,7 +3212,7 @@ assert_contains "$(flog)" "pass: quota 96% ≥ 95% (10h to reset) $EM skipping m
   "pass: ... logged with the picked issue"
 assert_not_contains "$(logf gh.log)" "issue edit" "pass: ... no claim, no label"
 assert_not_contains "$(logf gh.log)" "label list" "pass: ... no label list either"
-assert_true "pass: ... no runs.log start line (the cap is not consumed)" test ! -s "$QFF_LOG_DIR/runs.log"
+assert_true "pass: ... no runs.log start line (no start counted)" test ! -s "$QFF_LOG_DIR/runs.log"
 assert_true "pass: ... no run record" test ! -e "$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json"
 assert_eq "$(logf claude.log)" "" "pass: ... no headless run"
 assert_eq "$(summary)" "" "pass: ... no pass summary line"
