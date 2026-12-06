@@ -3695,6 +3695,13 @@ assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" \
   "pass: rc 0 + empty permission_denials -> no denial note"
 
 cli_reset
+printf 1 >"$SHIM/claude.rc"
+claude_says 'x' '.permission_denials = [{tool_name:"Ba\nsh"},{tool_name:"Ed\tit"}]'
+run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=run failed: rc 1 $EM 2 action(s) not run: Ba sh, Ed it" \
+  "pass: rc 1 + control characters in a tool name -> spaces, the reason stays one line"
+
+cli_reset
 claude_says 'all done, no marker'
 run_cli
 assert_contains "$(comments)" "quickfix-factory: no FACTORY line" "pass: no FACTORY line -> needs-you"
