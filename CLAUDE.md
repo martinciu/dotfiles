@@ -205,6 +205,10 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   (refuses off the Studio, or before bootstrap linked `~/.local/bin/quickfix-factory`).
   Read-only `quickfix-factory status [--json]` (now: lock, quota, queue, waiting) and
   `report [--since D] [--json]` (runs, wall time, cost).
+  A locale switch in the library happens only at the top of a subshell-bodied
+  function (`f() ( LC_ALL=C; … )`), never as `local LC_*` or a bare `LC_ALL=C`
+  prefix outside one: under launchd's bare env bash's locale restore SIGSEGVs
+  (#477). `QFF_TEST_STRESS=<n>` stress-loops status/report there.
   **Out of sandbox scope.** Smoke: `scripts/test-quickfix-factory.sh`.
 - **`vim`/`vimdiff` alias to nvim; `vi` is `command vim`** (legacy minimal vim,
   `.vimrc` + `solarized8`). All guarded on `command -v nvim`. Don't add

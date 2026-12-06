@@ -4833,6 +4833,30 @@ rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
 echo
 echo "locale (#477)"
 
+# A locale switch happens only at the top of a subshell-bodied function, which
+# exits without switching back: under launchd's bare env, bash's restore of an
+# unset LC_ALL in a forked child can SIGSEGV. `declare -f` prints such a body
+# as `{` then `( LC_ALL=C;`.
+locale_re='(LC_[A-Z_]+|LANG)='
+locale_offenders=$(
+  shopt -s extdebug
+  off=()
+  for fn in $(compgen -A function); do
+    read -r _ _ file < <(declare -F "$fn")
+    [ "$file" = "$LIB" ] || continue
+    body=$(declare -f "$fn")
+    [[ $body =~ $locale_re ]] || continue
+    third=$(sed -n 3p <<<"$body"); third=${third#"${third%%[! ]*}"}
+    [ "$third" = "( LC_ALL=C;" ] || off+=("$fn")
+  done
+  echo "${off[*]}"
+)
+assert_eq "$locale_offenders" "" "locale: no library function switches the locale outside a subshell body"
+for fn in _qff_last_pass_json qff_report_json; do
+  third=$(declare -f "$fn" | sed -n 3p); third=${third#"${third%%[! ]*}"}
+  assert_eq "$third" "( LC_ALL=C;" "locale: $fn runs in its own subshell, LC_ALL=C first"
+done
+
 # The stress loop: status and report in a bare env (no LANG/LC_* at all, as
 # under launchd), where bash's locale restore in a forked child can SIGSEGV.
 # new_world replaced $SHIM (Ruling R1): the CLI shims and the sesh mapping of
