@@ -771,6 +771,10 @@ r=$(QFF_INFRA_DENIALS=0 qff_retry_knobs_reason); rc=$?
 assert_eq "$r|$rc" "bad QFF_INFRA_DENIALS (0)|1" "knobs: bad denials"
 r=$(QFF_RETRY_DELAYS='' qff_retry_knobs_reason); rc=$?
 assert_eq "$r|$rc" "|0" "knobs: empty delays (no retries) valid"
+r=$(QFF_RETRY_DELAYS='08' qff_retry_knobs_reason); rc=$?
+assert_eq "$r|$rc" "bad QFF_RETRY_DELAYS (08)|1" "knobs: a leading-zero delay (octal to bash arithmetic) -> bad"
+r=$(QFF_RETRY_DELAYS='0 60' qff_retry_knobs_reason); rc=$?
+assert_eq "$r|$rc" "|0" "knobs: a zero delay is a number (valid)"
 
 # ─── section: qff_may_merge ─────────────────
 echo
@@ -3498,9 +3502,11 @@ assert_true "pass: ... '<date> <time> start <owner/repo>#<n>' dated today" \
 assert_contains "$(logf wt.log)" "-C $CCO switch --create --no-cd --format=json 547" \
   "pass: the worktree via wt switch --create --no-cd --format=json <branch>"
 assert_contains "$(logf gh.log)" "label list -R martinciu/ccpulse --json name --limit 200" "pass: labels listed in the claimed repo"
-assert_eq "$(grep -sc '^label create' "$SHIM/gh.log")" "4" "pass: the four missing labels created"
+assert_eq "$(grep -sc '^label create' "$SHIM/gh.log")" "5" "pass: the five missing labels created"
 assert_contains "$(logf gh.log)" "label create factory:merged -R martinciu/ccpulse --color 6f42c1 --description quickfix-factory merged the PR itself" \
   "pass: factory:merged created (purple, like GitHub's merged)"
+assert_contains "$(logf gh.log)" "label create factory:retry -R martinciu/ccpulse --color c5def5 --description quickfix-factory: infrastructure failure $EM resumes after a cooldown" \
+  "pass: factory:retry created (light blue)"
 assert_not_contains "$(logf gh.log)" "label edit" "pass: never edits a label"
 assert_true "pass: the run's JSON saved under runs/<date>-<owner>__<repo>-<n>.json" cmp -s "$RUNJSON" "$SHIM/claude.out"
 assert_true "pass: ... and its stderr beside it (.err)" test -f "${RUNJSON%.json}.err"
@@ -3535,7 +3541,7 @@ rec outcome >/dev/null 2>&1; assert_eq "$?" "1" "pass: factory:merged failing ->
 cli_reset
 echo '[{"name":"factory:working"},{"name":"bug"},{"name":"factory:ready"}]' >"$SHIM/labels.json"
 run_cli
-assert_eq "$(grep -s '^label create' "$SHIM/gh.log" | cut -d' ' -f3 | tr '\n' ' ')" "factory:needs-you factory:merged " \
+assert_eq "$(grep -s '^label create' "$SHIM/gh.log" | cut -d' ' -f3 | tr '\n' ' ')" "factory:needs-you factory:merged factory:retry " \
   "pass: labels -> only the missing ones are created"
 cli_reset
 touch "$SHIM/label-list.fail"
@@ -3784,25 +3790,27 @@ assert_not_contains "$(logf gh.log)" "pr merge" "pass: rc 3 (merge-ready printed
 
 # ── a failed run still reports its denials and its verified PR (#453) ──
 P='pass: martinciu/ccpulse#547'
-DENY='.is_error = true | .permission_denials = [
-  {tool_name:"Bash", tool_use_id:"toolu_1", tool_input:{command:"rm -rf build"}, decision_reason_type:"auto_mode_unchecked"},
+# Plain denials (no auto-mode marker): at rc 1 that is no infrastructure
+# signal, so these runs still end needs-you (#454's marker cases are below).
+DENY_PLAIN='.is_error = true | .permission_denials = [
+  {tool_name:"Bash", tool_use_id:"toolu_1", tool_input:{command:"rm -rf build"}},
   {tool_name:"Edit", tool_use_id:"toolu_2", tool_input:{file_path:"x"}},
   {tool_name:"Bash", tool_use_id:"toolu_3", tool_input:{command:"git push"}}]'
 ONE='.permission_denials = [{tool_name:"Bash", tool_use_id:"toolu_1", tool_input:{command:"rm x"}}]'
-F1R="run failed: rc 1 $EM 3 action(s) not run: Bash, Edit (auto mode couldn't check them)"
+F1R="run failed: rc 1 $EM 3 action(s) not run: Bash, Edit"
 
 cli_reset
 printf 1 >"$SHIM/claude.rc"
-claude_says 'gave up' "$DENY"
+claude_says 'gave up' "$DENY_PLAIN"
 run_cli
 assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=$F1R" \
-  "pass: rc 1 + is_error + denials -> reason names the tools, auto mode couldn't check them"
+  "pass: rc 1 + is_error + plain denials -> reason names the tools"
 assert_contains "$(comments)" "quickfix-factory: $F1R" \
   "pass: rc 1 + is_error + denials -> the needs-you comment names the tools"
 
 cli_reset
 printf 1 >"$SHIM/claude.rc"
-claude_says $'did the work\nFACTORY: merge-ready PR #12' "$DENY"
+claude_says $'did the work\nFACTORY: merge-ready PR #12' "$DENY_PLAIN"
 run_cli
 assert_eq "$(rec pr)" "12" "pass: failed run naming its PR -> record pr = the verified PR"
 assert_eq "$(rec outcome)" "needs-you" "pass: failed run naming its PR -> still needs-you"
@@ -3815,7 +3823,7 @@ assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=$F1R" \
 
 cli_reset
 printf 1 >"$SHIM/claude.rc"
-claude_says $'did the work\nFACTORY: merge-ready PR #12' "$DENY"
+claude_says $'did the work\nFACTORY: merge-ready PR #12' "$DENY_PLAIN"
 cli_pr '.headRefName = "999-other"'
 run_cli
 assert_eq "$(rec pr)" "" "pass: failed run naming a PR that isn't its own -> record pr empty"
@@ -3863,7 +3871,7 @@ assert_not_contains "$(summary)" "permission denial" "pass: rc 0 + is_error + a 
 
 cli_reset
 printf 1 >"$SHIM/claude.rc"
-claude_says 'x' "$DENY"' | .result = null'
+claude_says 'x' "$DENY_PLAIN"' | .result = null'
 run_cli
 assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=$F1R" \
   "pass: rc 1 + denials + null result -> run failed + denials, never invalid JSON"
@@ -3903,6 +3911,146 @@ claude_says 'x' '.permission_denials = [{tool_name:"Ba\nsh"},{tool_name:"Ed\tit"
 run_cli
 assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=run failed: rc 1 $EM 2 action(s) not run: Ba sh, Ed it" \
   "pass: rc 1 + control characters in a tool name -> spaces, the reason stays one line"
+
+# ── an infrastructure failure releases the claim into factory:retry (#454) ──
+UNCH='.is_error = true | .permission_denials = [{tool_name:"Bash", decision_reason_type:"auto_mode_unchecked"}]'
+IR="infrastructure $EM auto mode couldn't check 1 action(s): Bash"
+
+cli_reset
+printf 1 >"$SHIM/claude.rc"
+claude_says 'gave up' "$UNCH"
+run_cli
+ra=$(rec retry_at); now=$(date +%s)
+hm=none; if [[ $ra =~ ^[0-9]+$ ]]; then hm=$(date -r "$ra" +%H:%M); fi
+assert_eq "$rc" "0" "retry: exit 0"
+assert_eq "$(rec outcome)|$(rec attempts)|$(rec infra)" "retry|1|$IR" "retry: record outcome retry, attempt 1, infra = the reason"
+assert_true "retry: retry_at = now + 1800 (the first delay)" \
+  bash -c '[[ $1 =~ ^[0-9]+$ ]] && (( $1 - $2 >= 1790 && $1 - $2 <= 1800 ))' _ "$ra" "$now"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --add-label factory:retry" "retry: factory:retry added"
+assert_order "retry: added before working comes off" "--add-label factory:retry" "--remove-label factory:working"
+assert_not_contains "$(logf gh.log)" "--add-label factory:needs-you" "retry: no factory:needs-you"
+assert_eq "$(comments)" "" "retry: no comment"
+assert_eq "$(logf osascript.args)" "" "retry: no notification"
+assert_eq "$(logf s.log)" "" "retry: no tmux session"
+assert_true "retry: no pause file" test ! -e "$QFF_STATE_DIR/pause"
+assert_eq "$(cat "$SHIM/cli.err")" "" "retry: nothing on stderr"
+assert_contains "$(summary)" "$P outcome=retry rc=1 reason=$IR; resume at " "retry: summary"
+assert_contains "$(summary)" "; resume at $hm (attempt 1 of 3)" "retry: resume at retry_at's HH:MM (attempt 1 of 3)"
+assert_contains "$out" "$P outcome=retry rc=1 reason=$IR; resume at $hm (attempt 1 of 3)" "retry: ... the summary on stdout too"
+
+cli_reset
+claude_says 'x' '.is_error = true | .api_error_status = 529'
+run_cli
+assert_eq "$(rec outcome)|$(rec infra)" "retry|infrastructure $EM API error 529" "retry: API error at rc 0 + is_error"
+
+# A Manual-mode start (rc 0, 3 plain denials, a stopped line): the infra reason
+# alone, without the pass's denial note (it already names the count).
+cli_reset
+claude_says "FACTORY: stopped $EM Step 3: x" '.permission_denials = [{tool_name:"Bash"},{tool_name:"Bash"},{tool_name:"Edit"}]'
+run_cli
+assert_eq "$(summary | sed 's/; resume at .*//')" "$P outcome=retry rc=0 reason=infrastructure $EM 3 actions denied (auto mode unavailable?)" \
+  "retry: Manual-mode start -> the infra reason, no denial note appended"
+assert_eq "$(rec infra)" "infrastructure $EM 3 actions denied (auto mode unavailable?)" "retry: ... and the record's infra is that one reason"
+
+# Untrusted input since the claim still wins over an infrastructure failure.
+cli_reset
+printf 1 >"$SHIM/claude.rc"
+claude_says 'gave up' "$UNCH"
+stranger_comments_during_run
+run_cli
+assert_contains "$(comments)" "untrusted input since claim: comment by bob" "retry: a foreign comment during the run -> needs-you, not a retry"
+assert_not_contains "$(logf gh.log)" "--add-label factory:retry" "retry: ... no factory:retry"
+assert_eq "$(rec outcome)" "needs-you" "retry: ... record needs-you"
+
+cli_reset
+printf 1 >"$SHIM/claude.rc"
+claude_says 'gave up' "$UNCH"
+touch "$SHIM/add-label.factory:retry.fail"
+run_cli
+assert_eq "$rc" "0" "retry: factory:retry can't be added -> exit 0"
+assert_not_contains "$(logf gh.log)" "--remove-label factory:working" "retry: label failed -> factory:working kept"
+assert_eq "$(rec outcome)" "retry" "retry: label failed -> the record was written first (orphan recovery hands it over)"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM factory:retry not added; factory:working kept for the next pass" \
+  "retry: label failed -> logged"
+
+# The retry can't be recorded: no factory:retry (nothing would ever resume it);
+# factory:working stays for orphan recovery, the factory failed (exit 1).
+cli_reset
+printf 1 >"$SHIM/claude.rc"
+claude_says 'gave up' "$UNCH"
+during_run "printf garbage >'$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json'"
+run_cli
+assert_eq "$rc" "1" "retry: the record can't be written -> exit 1"
+assert_not_contains "$(logf gh.log)" "--add-label factory:retry" "retry: record failed -> no factory:retry"
+assert_not_contains "$(logf gh.log)" "--remove-label factory:working" "retry: record failed -> factory:working kept"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM run record update failed" "retry: record failed -> logged"
+assert_eq "$(logf osascript.args)" "" "retry: record failed -> no notification"
+
+# Ladder end on a first run: an empty QFF_RETRY_DELAYS makes the ladder 1 long
+# (the resumes that reach the default ladder's end come with the waiting step).
+cli_reset
+CLI_ENV=(QFF_RETRY_DELAYS=)
+printf 1 >"$SHIM/claude.rc"
+claude_says 'gave up' "$UNCH"
+run_cli
+ra=$(rec retry_at); now=$(date +%s)
+assert_eq "$rc" "0" "ladder end: exit 0"
+assert_true "ladder end: pause file written" test -s "$QFF_STATE_DIR/pause"
+assert_eq "$(wc -l <"$QFF_STATE_DIR/pause" 2>/dev/null | tr -d ' ')" "1" "ladder end: the pause file is one line"
+assert_contains "$(cat "$QFF_STATE_DIR/pause" 2>/dev/null)" "$IR (martinciu/ccpulse#547)" "ladder end: pause line"
+assert_true "ladder end: the pause line starts with a stamp" \
+  grep -sEq "^$TODAY [0-9]{2}:[0-9]{2}:[0-9]{2} " "$QFF_STATE_DIR/pause"
+assert_eq "$(sed -n 1p "$SHIM/osascript.args" 2>/dev/null)" "quick-fix factory paused" "ladder end: notification title"
+assert_eq "$(note_text)" "infrastructure failing $EM $IR. martinciu/ccpulse#547 resumes when you remove $QFF_STATE_DIR/pause." \
+  "ladder end: notification text"
+assert_eq "$(grep -c . "$SHIM/osascript.args" 2>/dev/null)" "2" "ladder end: one notification"
+assert_eq "$(comments)" "" "ladder end: no comment"
+assert_eq "$(logf s.log)" "" "ladder end: no tmux session"
+assert_eq "$(rec outcome)|$(rec attempts)|$(rec infra)" "retry|1|$IR" "ladder end: the issue keeps waiting (record retry)"
+assert_true "ladder end: retry_at = now" bash -c '[[ $1 =~ ^[0-9]+$ ]] && (( $2 - $1 >= 0 && $2 - $1 <= 10 ))' _ "$ra" "$now"
+assert_order "ladder end: factory:retry added, then factory:working comes off" \
+  "--add-label factory:retry" "--remove-label factory:working"
+assert_contains "$(summary)" "$P outcome=retry rc=1 reason=$IR; factory paused (attempt 1 of 1)" "ladder end: summary"
+# An owner's pause file created during the run is left as is.
+cli_reset
+CLI_ENV=(QFF_RETRY_DELAYS=)
+printf 1 >"$SHIM/claude.rc"
+claude_says 'gave up' "$UNCH"
+during_run "mkdir -p '$QFF_STATE_DIR'; echo mine >'$QFF_STATE_DIR/pause'"
+run_cli
+assert_eq "$(cat "$QFF_STATE_DIR/pause" 2>/dev/null)" "mine" "ladder end: owner's pause file untouched"
+assert_contains "$(note_text)" "infrastructure failing $EM $IR." "ladder end: ... the notification is sent anyway"
+assert_eq "$(cat "$SHIM/cli.err")" "" "ladder end: ... nothing on stderr (the refused overwrite is silent)"
+
+cli_reset
+CLI_ENV=(QFF_RETRY_DELAYS="30 x")
+run_cli
+assert_eq "$rc" "1" "knobs: bad QFF_RETRY_DELAYS -> exit 1"
+assert_eq "$(logf calls.log | grep -c 'claude ')" "0" "knobs: nothing claimed"
+assert_eq "$(logf gh.log)" "" "knobs: ... before any gh call"
+assert_contains "$(flog)" "pass: bad QFF_RETRY_DELAYS (30 x)" "knobs: ... logged"
+cli_reset
+CLI_ENV=(QFF_INFRA_DENIALS=0)
+run_cli
+assert_eq "$rc" "1" "knobs: bad QFF_INFRA_DENIALS -> exit 1"
+assert_eq "$(logf gh.log)" "" "knobs: ... before any gh call"
+
+# A fresh claim resets the ladder and clears stale resume files (a stopped run
+# keeps the record, so the reset fields are visible).
+cli_reset
+qff_record_write martinciu/ccpulse 547 outcome=needs-you attempts=2 retry_at=1 infra=old
+mkdir -p "$QFF_LOG_DIR/runs"
+: >"$QFF_LOG_DIR/runs/$TODAY-martinciu__ccpulse-547.r1.json"
+: >"$QFF_LOG_DIR/runs/$TODAY-martinciu__ccpulse-547.r1.err"
+: >"$QFF_LOG_DIR/runs/$TODAY-martinciu__ccpulse-54.r1.json"
+claude_says "FACTORY: stopped $EM Step 1: no usable sketch"
+run_cli
+assert_eq "$(rec outcome)" "needs-you" "fresh claim: the run went ahead (stopped -> needs-you)"
+assert_eq "$(rec attempts)|$(rec retry_at)|$(rec infra)" "||" "fresh claim: ladder fields reset"
+assert_true "fresh claim: stale .r1.json removed" test ! -e "$QFF_LOG_DIR/runs/$TODAY-martinciu__ccpulse-547.r1.json"
+assert_true "fresh claim: stale .r1.err removed" test ! -e "$QFF_LOG_DIR/runs/$TODAY-martinciu__ccpulse-547.r1.err"
+assert_true "fresh claim: another issue's resume file stays" test -e "$QFF_LOG_DIR/runs/$TODAY-martinciu__ccpulse-54.r1.json"
+assert_true "fresh claim: the run's own JSON is kept" test -s "$RUNJSON"
 
 cli_reset
 claude_says 'all done, no marker'

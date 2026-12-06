@@ -332,7 +332,8 @@ qff_infra_reason() {
   return 0
 }
 
-# rc 0 silent when QFF_RETRY_DELAYS (words of seconds, may be empty) and
+# rc 0 silent when QFF_RETRY_DELAYS (words of seconds, may be empty; no
+# leading zero, which bash arithmetic would read as octal) and
 # QFF_INFRA_DENIALS (an integer ≥ 1) are valid; else rc 1 and "bad <NAME>
 # (<value>)" for the first bad one.
 qff_retry_knobs_reason() {
@@ -340,7 +341,7 @@ qff_retry_knobs_reason() {
   local -a words
   read -ra words <<<"$val" || true
   for w in "${words[@]}"; do
-    if [[ ! $w =~ ^[0-9]+$ ]]; then
+    if [[ ! $w =~ ^(0|[1-9][0-9]*)$ ]]; then
       echo "bad QFF_RETRY_DELAYS (${val//[$'\n\r']/ })"
       return 1
     fi
