@@ -3035,21 +3035,23 @@ assert_eq "$(logf gh.log)" "" "pass: pause file -> no gh calls"
 assert_contains "$(flog)" "pass: paused" "pass: pause file -> logged"
 
 cli_reset
+CLI_ENV=(QFF_DAILY_CAP=5)
 mkdir -p "$QFF_LOG_DIR"
 for i in 1 2 3 4 5; do echo "$TODAY 0$i:00:00 start martinciu/ccpulse#$i"; done >"$QFF_LOG_DIR/runs.log"
 run_cli
-assert_eq "$rc" "0" "pass: cap reached -> exit 0"
+assert_eq "$rc" "0" "pass: cap reached -> exit 0 (QFF_DAILY_CAP=5)"
 assert_eq "$(logf gh.log)" "" "pass: cap reached -> no gh calls"
 assert_contains "$(flog)" "pass: daily cap reached" "pass: cap reached -> logged"
 
 cli_reset
+CLI_ENV=(QFF_DAILY_CAP=5)
 set_search
 mkdir -p "$QFF_LOG_DIR"
 { for i in 1 2 3 4 5 6; do echo "$YESTERDAY 0$i:00:00 start martinciu/ccpulse#$i"; done
   for i in 1 2 3 4; do echo "$TODAY 0$i:00:00 start martinciu/ccpulse#$i"; done
   echo "$TODAY 05:00:00 note martinciu/ccpulse#9"; } >"$QFF_LOG_DIR/runs.log"
 run_cli
-assert_eq "$rc" "0" "pass: cap counts only today's start lines -> 4 today (+ yesterday's 6) -> not capped"
+assert_eq "$rc" "0" "pass: QFF_DAILY_CAP=5, cap counts only today's start lines -> 4 today (+ yesterday's 6) -> not capped"
 assert_contains "$(logf gh.log)" "search issues --owner martinciu --label quick-fix" \
   "pass: ... and the pass goes on to the queue"
 
@@ -3073,9 +3075,10 @@ assert_contains "$(flog)" "pass: daily cap reached" "pass: ... logged"
 # A log dir that can't be searched hides runs.log: unreadable (rc 2 of the cap
 # check), never "no starts today".
 cli_reset
+CLI_ENV=(QFF_DAILY_CAP=5)
 mkdir -p "$QFF_LOG_DIR"; chmod 000 "$QFF_LOG_DIR"
 run_cli
-assert_eq "$rc" "1" "pass: an unsearchable log dir -> exit 1 (runs.log unreadable), not a fresh start"
+assert_eq "$rc" "1" "pass: an unsearchable log dir -> exit 1 (runs.log unreadable), not a fresh start (with QFF_DAILY_CAP=5)"
 assert_eq "$(logf gh.log)" "" "pass: ... before any gh call"
 chmod 755 "$QFF_LOG_DIR"
 
@@ -3975,7 +3978,7 @@ echo "gruppo/548" >"$SHIM/tmux-sessions"
 sleep 300 & LP=$!
 mkdir -p "$QFF_STATE_DIR/lock"; echo "$LP" >"$QFF_STATE_DIR/lock/pid"
 
-before=$(snap); run_cli status --json; after=$(snap)
+CLI_ENV=(QFF_DAILY_CAP=5); before=$(snap); run_cli status --json; after=$(snap); CLI_ENV=()
 assert_eq "$rc" "0" "status: exit 0 (not the Studio, lock held by a live pass)"
 assert_eq "$(sj 'keys')" '["agent","last_pass","now","paused","queue","quota","running","today","waiting"]' "status: exactly the documented keys"
 now=$(jq -r .now <<<"$out")
@@ -4073,7 +4076,7 @@ assert_contains "$out" "Quota:    60% of the week used, limit 95% (14h to reset)
 assert_eq "$(grep -A1 '^Today:' <<<"$out" | tail -n1 | cut -c1-6)" "Quota:" "status text: ... right after Today"
 set_quota '.percent_7d = 96 | .minutes_to_reset_7d = 600'; run_cli status
 assert_contains "$out" "Quota:    skip $EM quota 96% ≥ 95% (10h to reset)" "status text: skip verdict"
-touch "$SHIM/ccpulse.fail"; run_cli status --json
+touch "$SHIM/ccpulse.fail"; CLI_ENV=(QFF_DAILY_CAP=5); run_cli status --json; CLI_ENV=()
 assert_eq "$rc:$(sj '.quota | [.ok, .unavailable, .reason]')" '0:[false,true,"quota unavailable (ccpulse failed: rc 1)"]' \
   "status: ccpulse failing -> rc 0, quota unavailable"
 assert_eq "$(sj 'keys')" '["agent","last_pass","now","paused","queue","quota","running","today","waiting"]' \
