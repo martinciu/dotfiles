@@ -20,6 +20,18 @@
 #   qff_classify <result_text>     the run's last `FACTORY:` line, parsed:
 #                                  merge-ready <PR> | needs-you <PR> <reason>
 #                                  | stopped <reason> | none
+#   qff_denials <file> <all|undecided>
+#                                  "<k>\t<names>": the run JSON's permission
+#                                  denials (undecided: auto mode couldn't check
+#                                  them); rc 0 always
+#   qff_infra_reason <crc> <file> <verdict>
+#                                  rc 0 silent: not an infrastructure failure;
+#                                  rc 1 + "infrastructure — <why>" (API error,
+#                                  undecided denial, Manual-mode start)
+#   qff_retry_knobs_reason         rc 0 silent when QFF_RETRY_DELAYS and
+#                                  QFF_INFRA_DENIALS are valid; else rc 1 + "bad <NAME> (<value>)"
+#   qff_retry_max                  the retry ladder's length: delays + 1
+#   qff_retry_next <attempts>      the delay (s) after attempt N, or `pause`
 #   qff_may_merge <repo_name>      rc 0 unless the repo is on QFF_NO_MERGE (an
 #                                  empty name is never mergeable)
 #   qff_project_for <checkout>     sesh project Name for a checkout Path
@@ -107,8 +119,9 @@
 #     An empty value falls back to the default, except QFF_TRUSTED_COMMENTERS:
 #     set-but-empty means "trust nobody but the owner" (only an unset variable
 #     gets the default, claude[bot]). QFF_NO_MERGE is empty by default (every
-#     repo merges through the gate) and QFF_DAILY_CAP too (no daily cap);
-#     set-but-empty stays empty for both.
+#     repo merges through the gate), QFF_DAILY_CAP too (no daily cap) and
+#     QFF_RETRY_DELAYS keeps its two-step ladder only when unset (set-but-empty
+#     means no retries); set-but-empty stays empty for all three.
 #     Sourcing creates nothing on disk.
 #   • qff_comment_reason, qff_edit_reason and qff_skip_reason share one
 #     contract: rc 0 and silent when clean, else rc 1 and the reason on stdout.
@@ -150,6 +163,8 @@
 : "${QFF_QUOTA_HEADROOM:=5}"          # the reserve never goes below this
 : "${QFF_QUOTA_MAX_AGE:=14400}"       # seconds; older quota data is a skip
 : "${QFF_QUOTA_TIMEOUT:=60}"          # seconds ccpulse may take
+: "${QFF_RETRY_DELAYS=1800 7200}"   # no colon: set-but-empty stays empty (no retries)
+: "${QFF_INFRA_DENIALS:=3}"      # denials on a clean run that mean auto mode is off
 
 # Append "<date> <time> <msg>" to $QFF_LOG_DIR/factory.log. A diagnostic must
 # never break the caller: an unwritable log dir is silently ignored. With
@@ -244,6 +259,108 @@ qff_classify() {
     echo none
   fi
   return 0
+}
+
+# ── infrastructure failures and the retry ladder ──────────────────────────
+
+# The run JSON's permission denials: "<k>\t<names>". <mode> all counts every
+# entry; undecided only those whose JSON text holds a marker of auto mode
+# having been unable to check (auto_mode_unchecked, "Classifier unavailable",
+# "Auto mode could not evaluate"). <names> = the unique string tool_names,
+# sorted, "?" for an entry without one, control characters → spaces. rc 0
+# always: an unreadable file, an absent / null / non-array field is "0\t".
+qff_denials() {
+  local file="${1-}" mode="${2-all}" out
+  if ! out=$(jq -r --arg mode "$mode" '
+      .permission_denials
+      | if type == "array" then
+          [.[] | select($mode != "undecided" or (tojson
+                  | (contains("auto_mode_unchecked") or contains("Classifier unavailable")
+                     or contains("Auto mode could not evaluate"))))] as $d
+          | "\($d | length)\t\([$d[] | ((objects | .tool_name | strings) // "?")
+                                | gsub("[[:cntrl:]]"; " ")] | unique | join(", "))"
+        else "0\t" end' "$file" 2>/dev/null); then
+    out=$'0\t'
+  fi
+  printf '%s\n' "${out:-$'0\t'}"
+  return 0
+}
+
+# Is a finished run an infrastructure failure (spec §1)? rc 0 silent: no;
+# rc 1 + "infrastructure — <why>": yes. <crc> is the run's exit code, <file>
+# its JSON, <verdict> what read_run made of it. Never infrastructure: a
+# timeout (142), a clean merge-ready, a file that isn't exactly one object.
+# Signals in order: API error, an undecided denial, a Manual-mode start (many
+# denials on a clean, unfinished run).
+qff_infra_reason() {
+  local crc="${1-}" file="${2-}" verdict="${3-}" head api is_error k names min
+  [[ $crc =~ ^[0-9]+$ ]] || crc=-1
+  if ((crc == 142)); then return 0; fi
+  if ! head=$(jq -r -s 'if length == 1 and (.[0] | type) == "object" then .[0] |
+        "\(.is_error == true)\t\(if .terminal_reason == "api_error" or (.api_error_status | type) == "number"
+                                  then "\(.api_error_status // "?")" | gsub("[[:cntrl:]]"; " ") else "" end)"
+      else empty end' "$file" 2>/dev/null) || [[ -z $head ]]; then
+    return 0
+  fi
+  is_error=${head%%$'\t'*} api=${head#*$'\t'}
+  if ((crc == 0)) && [[ $is_error == false && $verdict == "merge-ready "* ]]; then return 0; fi
+  if [[ -n $api ]]; then
+    echo "infrastructure — API error $api"
+    return 1
+  fi
+  IFS=$'\t' read -r k names <<<"$(qff_denials "$file" undecided)" || true
+  if [[ $k =~ ^[0-9]+$ ]] && ((k > 0)); then
+    echo "infrastructure — auto mode couldn't check $k action(s): $names"
+    return 1
+  fi
+  min=${QFF_INFRA_DENIALS:-3}
+  [[ $min =~ ^[1-9][0-9]*$ ]] || min=3
+  if ((crc == 0)) && [[ $is_error == false ]]; then
+    IFS=$'\t' read -r k names <<<"$(qff_denials "$file" all)" || true
+    if [[ $k =~ ^[0-9]+$ ]] && ((k >= min)); then
+      echo "infrastructure — $k actions denied (auto mode unavailable?)"
+      return 1
+    fi
+  fi
+  return 0
+}
+
+# rc 0 silent when QFF_RETRY_DELAYS (words of seconds, may be empty) and
+# QFF_INFRA_DENIALS (an integer ≥ 1) are valid; else rc 1 and "bad <NAME>
+# (<value>)" for the first bad one.
+qff_retry_knobs_reason() {
+  local w val=${QFF_RETRY_DELAYS-}
+  local -a words
+  read -ra words <<<"$val" || true
+  for w in "${words[@]}"; do
+    if [[ ! $w =~ ^[0-9]+$ ]]; then
+      echo "bad QFF_RETRY_DELAYS (${val//[$'\n\r']/ })"
+      return 1
+    fi
+  done
+  val=${QFF_INFRA_DENIALS-}
+  if [[ ! $val =~ ^[1-9][0-9]*$ ]]; then
+    echo "bad QFF_INFRA_DENIALS (${val//[$'\n\r']/ })"
+    return 1
+  fi
+  return 0
+}
+
+# The ladder's length L: the retry delays plus the first attempt.
+qff_retry_max() {
+  local -a words
+  read -ra words <<<"${QFF_RETRY_DELAYS-}" || true
+  echo $((${#words[@]} + 1))
+}
+
+# What follows attempt <attempts> (1-based): the delay in seconds before the
+# next one, or "pause" once the ladder is spent (attempts >= L).
+qff_retry_next() {
+  local n="${1-}"
+  local -a words
+  read -ra words <<<"${QFF_RETRY_DELAYS-}" || true
+  if [[ ! $n =~ ^[0-9]+$ ]] || ((n < 1 || n > ${#words[@]})); then echo pause; return 0; fi
+  echo "${words[n - 1]}"
 }
 
 # rc 1 when <repo_name> is a word of $QFF_NO_MERGE (repos the factory may

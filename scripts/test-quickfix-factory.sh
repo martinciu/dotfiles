@@ -608,6 +608,12 @@ assert_eq "$out" "martinciu|||7200|/nohome/.config/quickfix-factory|/nohome/Libr
 out=$(env -i HOME=/nohome PATH="$ORIG_PATH" "$BASH" -c \
   'source "$1"; printf "%s|%s|%s|%s" "$QFF_QUOTA_RESERVE_PER_DAY" "$QFF_QUOTA_HEADROOM" "$QFF_QUOTA_MAX_AGE" "$QFF_QUOTA_TIMEOUT"' _ "$LIB")
 assert_eq "$out" "8|5|14400|60" "defaults: quota knobs"
+out=$(env -i HOME=/nohome PATH="$ORIG_PATH" "$BASH" -c \
+  'source "$1"; printf "%s|%s" "$QFF_RETRY_DELAYS" "$QFF_INFRA_DENIALS"' _ "$LIB")
+assert_eq "$out" "1800 7200|3" "defaults: retry knobs"
+out=$(env -i HOME=/nohome PATH="$ORIG_PATH" QFF_RETRY_DELAYS= QFF_INFRA_DENIALS= "$BASH" -c \
+  'source "$1"; printf "[%s][%s]" "$QFF_RETRY_DELAYS" "$QFF_INFRA_DENIALS"' _ "$LIB")
+assert_eq "$out" "[][3]" "defaults: QFF_RETRY_DELAYS set-but-empty stays empty; QFF_INFRA_DENIALS gets its default"
 
 out=$(env -i HOME=/nohome PATH="$ORIG_PATH" QFF_OWNER=bob QFF_NO_MERGE=foo QFF_DAILY_CAP=9 "$BASH" -c \
   'source "$1"; printf "%s|%s|%s" "$QFF_OWNER" "$QFF_NO_MERGE" "$QFF_DAILY_CAP"' _ "$LIB")
@@ -717,6 +723,54 @@ out=$(env -i HOME="$HOME" PATH="$ORIG_PATH" LC_ALL=C "$BASH" -c \
   'source "$1"; qff_classify "FACTORY: needs-you PR #2 — CI réd"; qff_classify "FACTORY: stopped — Step 1: x"; qff_classify $'"'"'FACTORY: merge-ready PR #12  \r'"'"'; qff_classify "FACTORY: needs-you PR #2 - ascii"' _ "$LIB")
 assert_eq "$out" $'needs-you 2 CI réd\nstopped Step 1: x\nmerge-ready 12\nnone' \
   "classify: same results in the C locale (launchd has no LANG)"
+
+# ─── section: qff_infra_reason ──────────────
+echo
+echo "infra classification + retry ladder"
+irj() { jq -nc "$1" >"$T/ir.json"; }                       # irj <jq expr> → the run JSON
+ir() { local o r=0; o=$(qff_infra_reason "$1" "$T/ir.json" "${2-}") || r=$?; printf '%s|%s' "$r" "$o"; }
+OK='{type:"result",subtype:"success",is_error:false,result:"x"}'
+irj "$OK + {terminal_reason:\"api_error\", is_error:true}"
+assert_eq "$(ir 1)" "1|infrastructure $EM API error ?" "infra: terminal_reason api_error"
+irj "$OK + {is_error:true, api_error_status:529}"
+assert_eq "$(ir 1)" "1|infrastructure $EM API error 529" "infra: api_error_status"
+for m in auto_mode_unchecked "Classifier unavailable" "Auto mode could not evaluate"; do
+  irj "$OK + {permission_denials:[{tool_name:\"Bash\", reason:\"$m\"},{tool_name:\"Edit\"}]}"
+  assert_eq "$(ir 0 'stopped Step 3: x')" "1|infrastructure $EM auto mode couldn't check 1 action(s): Bash" "infra: marker $m"
+done
+irj "$OK + {permission_denials:[{tool_name:\"Bash\"},{tool_name:\"Bash\"},{tool_name:\"Edit\"}]}"
+assert_eq "$(ir 0 'stopped Step 3: x')" "1|infrastructure $EM 3 actions denied (auto mode unavailable?)" "infra: 3 plain denials at rc 0"
+assert_eq "$(ir 0 none)" "1|infrastructure $EM 3 actions denied (auto mode unavailable?)" "infra: 3 plain denials, no FACTORY line"
+assert_eq "$(ir 1 '')" "0|" "infra: 3 plain denials at rc 1 -> not infra (Manual-mode needs rc 0)"
+assert_eq "$(ir 0 'merge-ready 12')" "0|" "infra: clean merge-ready with 3 denials -> not infra"
+assert_eq "$(ir x 'stopped Step 3: x')" "0|" "infra: non-numeric rc -> not infra, no arithmetic error"
+irj "$OK + {permission_denials:[{tool_name:\"Bash\"},{tool_name:\"Edit\"}]}"
+assert_eq "$(ir 0 'stopped Step 3: x')" "0|" "infra: 2 plain denials -> not infra"
+assert_eq "$(ir 142 '')" "0|" "infra: rc 142 -> never"
+: >"$T/ir.json";              assert_eq "$(ir 1 '')" "0|" "infra: empty file -> not infra"
+echo nope >"$T/ir.json";      assert_eq "$(ir 1 '')" "0|" "infra: invalid JSON -> not infra"
+irj "$OK";                    assert_eq "$(ir 0 'stopped Step 1: fixed')" "0|" "infra: stopped, no signal -> not infra"
+irj "$OK + {permission_denials:[{tool_name:\"Bash\", x:\"auto_mode_unchecked\"}]}"
+assert_eq "$(ir 0 'merge-ready 12')" "0|" "infra: merge-ready + undecided denial -> not infra (§6 handles it)"
+irj "$OK + {permission_denials:[{tool_name:\"Bash\"},{tool_name:\"Edit\"}]}"
+assert_eq "$(QFF_INFRA_DENIALS=2 ir 0 'stopped Step 3: x')" "1|infrastructure $EM 2 actions denied (auto mode unavailable?)" "infra: QFF_INFRA_DENIALS=2 -> 2 plain denials count"
+irj "$OK + {permission_denials:[{tool_name:\"Edit\"},{tool_name:\"Bash\", x:\"Classifier unavailable\"}]}"
+assert_eq "$(qff_denials "$T/ir.json" undecided)" $'1\tBash' "qff_denials: undecided count + names"
+assert_eq "$(qff_denials "$T/ir.json" all)" $'2\tBash, Edit' "qff_denials: all, sorted unique"
+irj "$OK + {permission_denials:null}"
+assert_eq "$(qff_denials "$T/ir.json" all)" $'0\t' "qff_denials: null -> 0"
+assert_eq "$(qff_denials "$T/none.json" all)" $'0\t' "qff_denials: missing file -> 0"
+assert_eq "$(QFF_RETRY_DELAYS='1800 7200' qff_retry_max)" "3" "ladder: default length 3"
+assert_eq "$(QFF_RETRY_DELAYS='' qff_retry_max)" "1" "ladder: empty -> 1"
+assert_eq "$(qff_retry_next 1)|$(qff_retry_next 2)|$(qff_retry_next 3)|$(qff_retry_next 4)" "1800|7200|pause|pause" "ladder: delays then pause"
+r=$(qff_retry_knobs_reason); rc=$?
+assert_eq "$r|$rc" "|0" "knobs: retry defaults valid"
+r=$(QFF_RETRY_DELAYS='30 x' qff_retry_knobs_reason); rc=$?
+assert_eq "$r|$rc" "bad QFF_RETRY_DELAYS (30 x)|1" "knobs: bad delay"
+r=$(QFF_INFRA_DENIALS=0 qff_retry_knobs_reason); rc=$?
+assert_eq "$r|$rc" "bad QFF_INFRA_DENIALS (0)|1" "knobs: bad denials"
+r=$(QFF_RETRY_DELAYS='' qff_retry_knobs_reason); rc=$?
+assert_eq "$r|$rc" "|0" "knobs: empty delays (no retries) valid"
 
 # ─── section: qff_may_merge ─────────────────
 echo
