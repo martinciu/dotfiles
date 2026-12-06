@@ -76,10 +76,12 @@
 #       paused, capped or locked (no Studio guard, no brakes).
 #   quickfix-factory report [--since YYYY-MM-DD] [--json]
 #       What the factory did since a date (default: 7 days ago): one row per
-#       run with its start and end, outcome and reason, wall time (the stamps'
-#       difference, not the run JSON's duration_ms), PR, cost, tokens and session,
-#       plus totals. A readable table, or one JSON object with --json. Read-only
-#       like `status`, and it makes no network call at all.
+#       claim, its resumes included, with its start and end, outcome and
+#       reason, attempts, wall time (each attempt's stamps to its summary, so
+#       cooldowns don't count; not the run JSON's duration_ms), PR, cost,
+#       tokens and session (across the resumes), plus totals; a claim waiting
+#       out a cooldown is `retrying`. A readable table, or one JSON object with
+#       --json. Read-only like `status`, and it makes no network call at all.
 #
 # Exit: 0 ok (paused, capped, locked, nothing to do, over the quota line,
 # merged, handed to the owner, a retry recorded or still cooling down, --issue

@@ -112,8 +112,10 @@
 #   qff_status_text                that JSON on stdin, as a readable summary; also
 #                                  reads QFF_DAILY_CAP (no daily cap vs an invalid one)
 #   qff_report_json <since>        the runs since YYYY-MM-DD, one row per `start`
-#                                  line of runs.log paired with its pass summary
-#                                  (state, wall time, pr, cost), as one JSON
+#                                  line of runs.log (a claim, its `resume` lines
+#                                  counted as attempts) paired with the first
+#                                  pass summary that isn't `retry` (state,
+#                                  attempts, wall time, pr, cost), as one JSON
 #                                  object {since, runs, totals}; read-only (like
 #                                  status, no gh / tmux / launchctl call); rc 1 +
 #                                  one stderr line and nothing on stdout when a
@@ -1965,50 +1967,94 @@ qff_status_text() {
 # A `start` line of runs.log, "<date> <time> start <repo>#<n>": groups 1 date,
 # 2 time, 3 repo, 4 issue.
 _QFF_START_LINE_RE='^([0-9-]+) ([0-9:]+) start ([^ #]+/[^ #]+)#([0-9]+)$'
+# A `resume` line of runs.log (a waiting retry re-claimed), same groups.
+_QFF_RESUME_LINE_RE='^([0-9-]+) ([0-9:]+) resume ([^ #]+/[^ #]+)#([0-9]+)$'
 
-# What the headless run of <repo>#<n> started on <day> printed, from
-# $QFF_LOG_DIR/runs/<day>-<owner>__<repo>-<n>.json: {cost_usd, tokens,
-# session_id}, each null on its own when that field is missing or not what it
-# should be (tokens: per model, in = input + cache read + cache creation tokens,
-# out = output tokens). The whole answer is `null` when the file is missing,
-# unreadable, empty (a live run's file is 0 bytes) or not exactly one JSON
-# object, and when <repo> isn't a plain slug (it is part of a file name).
+# What the headless runs of the claim of <repo>#<n> started on <day> printed:
+# $QFF_LOG_DIR/runs/<day>-<owner>__<repo>-<n>.json (the first run), then each
+# <same>.r<k>.json (resume k) in numeric k order, as {cost_usd, tokens,
+# session_id}. Each file on its own: cost_usd, tokens and session_id are null
+# on their own when missing or not what they should be (tokens: per model,
+# in = input + cache read + cache creation tokens, out = output tokens); a
+# file that is missing, unreadable, empty (a live run's file is 0 bytes) or
+# not exactly one JSON object is skipped. A resumed run prints its session's
+# totals, so the files are walked with a running total, never summed blindly:
+# a file whose cost is >= the total replaces it (its figure already holds the
+# earlier attempts), a lower one (the session's totals weren't carried over)
+# is added to it; tokens take the same choice as the cost of that file (per
+# model when added; null when either side is). While the total has no number
+# the next file replaces it; after that, a file with no number for a cost
+# changes neither. session_id: the latest file's that has one. The whole
+# answer is `null` when no file is read, and when <repo> isn't a plain slug
+# (it is part of a file name).
 _qff_report_run_json() {
-  local day="${1-}" repo="${2-}" n="${3-}" f out
+  local day="${1-}" repo="${2-}" n="${3-}" base f k one
+  local -a files=() each=()
   if ! _qff_repo_ok "$repo"; then echo null; return 0; fi
-  f="$QFF_LOG_DIR/runs/$day-${repo%%/*}__${repo#*/}-$n.json"
-  out=$(jq -c -s '
-    if length == 1 and (.[0] | type) == "object" then .[0] | {
-      cost_usd: (.total_cost_usd | if type == "number" then . else null end),
-      tokens: (try (.modelUsage | if type == "object"
-                      then with_entries(.value |= {in: ((.inputTokens // 0) + (.cacheReadInputTokens // 0)
-                                                         + (.cacheCreationInputTokens // 0)),
-                                                   out: (.outputTokens // 0)})
-                      else null end) catch null),
-      session_id: (.session_id | if type == "string" then . else null end)}
-    else null end' "$f" 2>/dev/null </dev/null) || out=""
-  echo "${out:-null}"
+  base="$QFF_LOG_DIR/runs/$day-${repo%%/*}__${repo#*/}-$n"
+  files[0]="$base.json"
+  for f in "$base".r*.json; do   # no match: the pattern itself, which isn't .r<k>.json
+    k=${f#"$base".r} k=${k%.json}
+    if [[ $k =~ ^[1-9][0-9]{0,5}$ ]]; then files[k]=$f; fi   # an indexed array walks k in numeric order
+  done
+  for f in "${files[@]}"; do
+    one=$(jq -c -s '
+      if length == 1 and (.[0] | type) == "object" then .[0] | {
+        cost_usd: (.total_cost_usd | if type == "number" then . else null end),
+        tokens: (try (.modelUsage | if type == "object"
+                        then with_entries(.value |= {in: ((.inputTokens // 0) + (.cacheReadInputTokens // 0)
+                                                           + (.cacheCreationInputTokens // 0)),
+                                                     out: (.outputTokens // 0)})
+                        else null end) catch null),
+        session_id: (.session_id | if type == "string" then . else null end)}
+      else empty end' "$f" 2>/dev/null </dev/null) || one=""
+    if [[ -n $one ]]; then each+=("$one"); fi
+  done
+  one=$(printf '%s\n' ${each[@]+"${each[@]}"} | jq -c -s '
+    def plus($a; $b): if $a == null or $b == null then null
+      else try (reduce ($b | to_entries[]) as $e ($a;
+                  .[$e.key] = {in: ((.[$e.key].in // 0) + $e.value.in),
+                               out: ((.[$e.key].out // 0) + $e.value.out)})) catch null end;
+    if length == 0 then null else
+      reduce .[1:][] as $f (.[0];
+        if (.cost_usd | type) != "number" then .cost_usd = $f.cost_usd | .tokens = $f.tokens
+        elif ($f.cost_usd | type) != "number" then .
+        elif $f.cost_usd >= .cost_usd then .cost_usd = $f.cost_usd | .tokens = $f.tokens
+        else .cost_usd = ((.cost_usd + $f.cost_usd) * 1e6 | round) / 1e6 | .tokens = plus(.tokens; $f.tokens) end
+        | .session_id = ($f.session_id // .session_id))
+    end' 2>/dev/null) || one=""
+  echo "${one:-null}"
 }
 
 # The runs of the last days, as one JSON object (<since> is YYYY-MM-DD):
 #   {since, runs[], totals{runs, by_outcome{merged, ready, needs-you, unfinished,
-#    running}, cost_usd, wall_minutes}}
-# One row per `start` line of runs.log dated on or after <since>, in file order:
-#   {repo, issue, started, ended, outcome, reason, state, wall_minutes, pr,
-#    cost_usd, tokens, session_id}
-# - ended / outcome / reason: the first pass summary of factory.log (see
-#   _QFF_PASS_LINE_RE) for that repo and issue stamped at or after the start and
-#   before the next start of the same issue, else null (a run that died, then
-#   rerun, never takes the rerun's summary).
-# - state: done (a summary was paired), running (the issue's latest start, a
-#   live pass lock and a run record saying `running`) or unfinished.
-# - wall_minutes: ended - started, rounded; never the run JSON's duration_ms.
+#    running, retrying}, cost_usd, wall_minutes}}
+# One row per `start` line of runs.log (one claim) dated on or after <since>,
+# in file order:
+#   {repo, issue, started, ended, outcome, reason, state, attempts,
+#    wall_minutes, pr, cost_usd, tokens, session_id}
+# A row's window is its issue's lines from its start up to the issue's next
+# start: in runs.log by file order, in factory.log (pass summaries, see
+# _QFF_PASS_LINE_RE) stamped at or after the start and before that next start
+# (a run that died, then rerun, never takes the rerun's summary).
+# - ended / outcome / reason: the window's first summary whose outcome isn't
+#   `retry` (a retry summary never ends a row), else null.
+# - state: done (a summary ended it), running (the issue's latest start, a live
+#   pass lock and a run record saying `running`), retrying (the issue's latest
+#   start, its record waiting on `retry`) or unfinished.
+# - attempts: 1 + the window's `resume` lines (_QFF_RESUME_LINE_RE).
+# - wall_minutes: the run time of the attempts, rounded: each attempt (the
+#   start, each resume) to the first summary after it, before the next attempt;
+#   so a cooldown or a pause never counts. An attempt with no summary (running,
+#   or died) adds nothing; null when no attempt has one. Never the run JSON's
+#   duration_ms.
 # - pr: N for outcome merged with the reason exactly "merged PR #N", optionally
 #   followed by the pass's denial note " (<k> permission denial(s): …)"; else,
 #   on the issue's latest start only, the run record's pr when it is a number;
 #   else null. Never read out of model text.
-# - cost_usd, tokens, session_id: _qff_report_run_json, on the issue's last
-#   start of that date only (a same-day rerun overwrites the file).
+# - cost_usd, tokens, session_id: _qff_report_run_json (the first run's file,
+#   then each resume's), on the issue's last start of that date only (a
+#   same-day claim overwrites the first run's file and drops the resumes').
 # Stamps are ISO 8601 local with offset. Read-only: nothing is logged or
 # written, `gh`, tmux and launchctl are never called. rc 1, one line on stderr
 # and nothing on stdout, when runs.log or factory.log exists but can't be read
@@ -2030,7 +2076,8 @@ qff_report_json() {
   f="$QFF_LOG_DIR/runs.log" starts_raw=""
   if [[ -e $f ]]; then
     rc=0
-    starts_raw=$(LC_ALL=C grep -a -E -- "$_QFF_START_LINE_RE" "$f" 2>/dev/null </dev/null) || rc=$?
+    starts_raw=$(LC_ALL=C grep -a -E -e "$_QFF_START_LINE_RE" -e "$_QFF_RESUME_LINE_RE" "$f" 2>/dev/null </dev/null) \
+      || rc=$?
     if ((rc > 1)); then echo "quickfix-factory: runs.log unreadable" >&2; return 1; fi
   fi
   f="$QFF_LOG_DIR/factory.log" passes_raw=""
@@ -2041,10 +2088,20 @@ qff_report_json() {
   fi
   if qff_lock_live; then live=true; fi
 
-  # Starts, from the first one in the window on: a row's pairing bound is the
-  # next start of its issue LATER IN THE FILE, so nothing before the window's
-  # first row matters. Later lines stay even when dated before <since>.
+  # Starts and resumes, in file order, from the first start in the window on: a
+  # row's window ends at the next start of its issue LATER IN THE FILE, so
+  # nothing before the window's first row matters. Later lines stay even when
+  # dated before <since>.
   while IFS= read -r line; do
+    if [[ $line =~ $_QFF_RESUME_LINE_RE ]]; then
+      if ((!seen_window)); then continue; fi
+      if ! epoch=$(_qff_stamp_epoch "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"); then continue; fi
+      entry=$(jq -nc --arg repo "${BASH_REMATCH[3]}" --arg n "${BASH_REMATCH[4]}" --argjson epoch "$epoch" \
+        '{kind: "resume", repo: $repo, issue: ($n | tonumber), epoch: $epoch}') \
+        || { echo "quickfix-factory: report unavailable" >&2; return 1; }
+      entries+=("$entry")
+      continue
+    fi
     if [[ ! $line =~ $_QFF_START_LINE_RE ]]; then continue; fi
     day=${BASH_REMATCH[1]} stamp="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}" repo=${BASH_REMATCH[3]} n=${BASH_REMATCH[4]}
     if ((!seen_window)); then
@@ -2055,7 +2112,7 @@ qff_report_json() {
     iso="" rec_o="" rec_p="" run=null
     if [[ ! $day < $since ]]; then
       iso=$(_qff_iso "$epoch") || iso=""
-      if _qff_repo_ok "$repo"; then   # the run record per issue, the run JSON per issue and day: read once
+      if _qff_repo_ok "$repo"; then   # the run record per issue, the run JSONs per issue and day: read once
         key="$repo#$n" rkey="$day $repo#$n"
         if [[ -z ${recs_outcome[$key]+x} ]]; then
           recs_outcome[$key]=$(qff_record_get "$repo" "$n" outcome) || recs_outcome[$key]=""
@@ -2092,14 +2149,22 @@ qff_report_json() {
 
   # Stdin, not arguments: the entries can outgrow the argument limit.
   printf '%s\n' ${entries[@]+"${entries[@]}"} | jq -sc --arg since "$since" --argjson live "$live" '
-    map(select(.kind == "start")) as $S
+    map(select(.kind != "pass")) as $L
     | map(select(.kind == "pass")) as $P
-    | [ range(0; $S | length) as $i
-        | $S[$i] as $s
-        | select($s.date >= $since)
-        | [ $S[$i + 1:][] | select(.repo == $s.repo and .issue == $s.issue) ] as $later
-        | ( first($P[] | select(.repo == $s.repo and .issue == $s.issue and .epoch >= $s.epoch
-                                and (($later | length) == 0 or .epoch < $later[0].epoch))) // null ) as $p
+    | [ range(0; $L | length) as $i
+        | $L[$i] as $s
+        | select($s.kind == "start" and $s.date >= $since)
+        | [ $L[$i + 1:][] | select(.repo == $s.repo and .issue == $s.issue) ] as $after
+        | [ $after[] | select(.kind == "start") ] as $later
+        # the attempts: the start, then the resumes up to the next start
+        | ([$s] + [ $after | .[0:(map(.kind == "start") | index(true)) // length][] ]) as $tries
+        | [ $P[] | select(.repo == $s.repo and .issue == $s.issue and .epoch >= $s.epoch
+                          and (($later | length) == 0 or .epoch < $later[0].epoch)) ] as $mine
+        | (first($mine[] | select(.outcome != "retry")) // null) as $p
+        | [ range(0; $tries | length) as $k
+            | ($tries[$k + 1].epoch // null) as $next
+            | first($mine[] | select(.epoch >= $tries[$k].epoch and ($next == null or .epoch < $next)))
+            | .epoch - $tries[$k].epoch ] as $spans
         | (($later | length) == 0) as $latest
         | ([ $later[] | select(.date == $s.date) ] | length == 0) as $lastday
         | ($p != null) as $done
@@ -2107,8 +2172,10 @@ qff_report_json() {
             ended: $p.iso, outcome: $p.outcome, reason: $p.reason,
             state: (if $done then "done"
                     elif $latest and $live and $s.rec_outcome == "running" then "running"
+                    elif $latest and $s.rec_outcome == "retry" then "retrying"
                     else "unfinished" end),
-            wall_minutes: (if $done then ((($p.epoch - $s.epoch) / 60) | round) else null end),
+            attempts: ($tries | length),
+            wall_minutes: (if ($spans | length) == 0 then null else (($spans | add) / 60 | round) end),
             pr: (if $done and $p.outcome == "merged"
                     and ($p.reason | test("\\Amerged PR #[0-9]+( \\([0-9]+ permission denial\\(s\\): .*\\))?\\z"))
                  then ($p.reason | capture("\\Amerged PR #(?<n>[0-9]+)").n | tonumber)
@@ -2120,9 +2187,9 @@ qff_report_json() {
     | . as $rows
     | { since: $since, runs: $rows,
         totals: { runs: ($rows | length),
-                  # the five keys only: a summary with any other outcome counts in `runs` alone
+                  # the six keys only: a summary with any other outcome counts in `runs` alone
                   by_outcome: (reduce ($rows[] | if .state == "done" then .outcome else .state end) as $k
-                                 ({merged: 0, ready: 0, "needs-you": 0, unfinished: 0, running: 0};
+                                 ({merged: 0, ready: 0, "needs-you": 0, unfinished: 0, running: 0, retrying: 0};
                                   if has($k) then .[$k] += 1 else . end)),
                   cost_usd: ([$rows[].cost_usd | numbers] | add // 0 | (. * 1e6 | round) / 1e6),
                   wall_minutes: ([$rows[].wall_minutes | numbers] | add // 0) } }' \
@@ -2145,21 +2212,22 @@ qff_report_text() {
         (.started | if . == null then "?" else .[0:10] + " " + .[11:16] end),
         "\(.repo | clean)#\(.issue)",
         (if .state == "done" then (.outcome | clean) else .state end),
+        (if .attempts == null then "-" else (.attempts | tostring) end),
         (if .wall_minutes == null then "-" else (.wall_minutes | tostring) end),
         (if .pr == null then "-" else "#\(.pr)" end),
         (.cost_usd | money),
         ((.reason // "-") | clean)])) as $rows
-    | ([["STARTED", "ISSUE", "RESULT", "MIN", "PR", "COST"]] + ($rows | map(.[0:6]))
+    | ([["STARTED", "ISSUE", "RESULT", "ATT", "MIN", "PR", "COST"]] + ($rows | map(.[0:7]))
        | transpose | map(map(length) | max)) as $w
-    | def line($r): [range(0; 6) as $i | $r[$i] | if $i == 3 then padl($w[$i]) else padr($w[$i]) end]
-                    | join("  ") + "  " + $r[6];
+    | def line($r): [range(0; 7) as $i | $r[$i] | if $i == 3 or $i == 4 then padl($w[$i]) else padr($w[$i]) end]
+                    | join("  ") + "  " + $r[7];
     "quickfix-factory report, since \(.since)",
     "",
     "\($t.runs) runs: \($t.by_outcome | to_entries | map("\(.value) \(.key)") | join(", "))",
     "\($t.wall_minutes) min of wall time, \($t.cost_usd | money) spent",
     "",
     (if ($rows | length) == 0 then "No runs in this window."
-     else line(["STARTED", "ISSUE", "RESULT", "MIN", "PR", "COST", "REASON"]), ($rows[] | line(.)) end)'
+     else line(["STARTED", "ISSUE", "RESULT", "ATT", "MIN", "PR", "COST", "REASON"]), ($rows[] | line(.)) end)'
 }
 
 # ─── janitor ─────────────────────────────────────
