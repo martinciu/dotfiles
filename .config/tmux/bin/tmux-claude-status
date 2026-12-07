@@ -1,18 +1,28 @@
 #!/opt/homebrew/bin/bash
 # Copy the state of every Claude Code session into tmux user options, so
-# tmux's own chooser (<prefix> s) can show which agents are working and which
-# wait for me. The `bind s` line in tmux.conf runs this right before the
-# chooser opens. Prints nothing and always exits 0.
+# tmux's own chooser (<prefix> s) can show which agents are free, which are
+# working and which ask me something. The `bind s` line in tmux.conf runs this
+# right before the chooser opens. Prints nothing and always exits 0.
 #
 #   window  @claude_glyph    that window's glyph
 #   session @claude_summary  one glyph per window, in window order; set only
 #                            when a Claude runs somewhere in the session
 #
-#   red ●    my turn   (registry status `idle` or `waiting`)
-#   green ◐  working   (`busy`, which also covers "only subagents are running")
-#   dim ·    no Claude in that window (in the summary only)
+#   green ✓    free      (registry status `idle`: it stopped, the next move is mine)
+#   orange ◐   working   (`busy`, which also covers "only subagents are running")
+#   magenta ?  asks      (`waiting`: a question or a prompt is open in that session)
+#   dim ·      no Claude in that window (in the summary only)
 #
-# Colours are ANSI names, so they follow theme-set with no per-theme file.
+# Green and magenta are ANSI names, so they follow theme-set with no per-theme
+# file. ANSI has no orange: it is the active palette's @color_accent_orange,
+# read on every run. Red is left out on purpose: it reads as an error, and
+# none of the three statuses is one. So the working glyph is ANSI yellow when
+# no palette is loaded, and also in a palette that gives its red the name
+# orange (rose-pine).
+#
+# The shapes differ as well as the colours: on the selected row tmux 3.8
+# draws the glyphs in the row's own text colour, so there the shape is all
+# there is.
 #
 # The state comes from Claude Code's own session registry,
 # ${CLAUDE_CONFIG_DIR:-~/.claude}/sessions/<pid>.json. It is undocumented, so
@@ -27,8 +37,15 @@
 
 set -u
 
-TURN='#[fg=red]●#[default]'
-WORK='#[fg=green]◐#[default]'
+orange=$(tmux show-options -gqv @color_accent_orange 2>/dev/null)
+red=$(tmux show-options -gqv @color_accent_red 2>/dev/null)
+if ! [[ "$orange" =~ ^#[0-9a-fA-F]{6}$ ]] || [ "${orange,,}" = "${red,,}" ]; then
+  orange=yellow
+fi
+
+FREE='#[fg=green]✓#[default]'
+WORK="#[fg=$orange]◐#[default]"
+ASKS='#[fg=magenta]?#[default]'
 NONE='#[dim]·#[default]'
 
 registry="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions"
@@ -60,12 +77,13 @@ registry_rows() {
     jq -Rr 'fromjson? | objects | [(.pid | numbers), (.status | strings)] | @tsv' 2>/dev/null
 }
 
-declare -A state=()         # window id → turn | work
+declare -A state=()         # window id → asks | free | work
 while IFS=$'\t' read -r pid status; do
   case "$status" in
-    busy)         new=work ;;
-    idle|waiting) new=turn ;;
-    *)            continue ;;
+    busy)    new=work ;;
+    idle)    new=free ;;
+    waiting) new=asks ;;
+    *)       continue ;;
   esac
   win=""
   for ((hops = 0; hops < 32; hops++)); do
@@ -75,8 +93,11 @@ while IFS=$'\t' read -r pid status; do
     pid="${parent[$pid]:-}"
   done
   [ -n "$win" ] || continue
-  # Two Claudes in one window: the one waiting for me wins.
-  [ "${state[$win]:-}" = turn ] || state[$win]=$new
+  # Two Claudes in one window: the one that needs me most wins.
+  case "${state[$win]:-}:$new" in
+    asks:*|free:work) ;;
+    *) state[$win]=$new ;;
+  esac
 done < <(registry_rows)
 
 cmds=()
@@ -99,7 +120,8 @@ while read -r row_sess win _; do
   [ "$win" = "$last_win" ] && continue   # further panes of the same window
   last_win=$win
   case "${state[$win]:-}" in
-    turn) glyph=$TURN ;;
+    asks) glyph=$ASKS ;;
+    free) glyph=$FREE ;;
     work) glyph=$WORK ;;
     *)    glyph="" ;;
   esac
