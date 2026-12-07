@@ -125,8 +125,9 @@
 #   qff_janitor                    clean up after issues the owner took over
 #                                  once their PR is merged; first retries a lock
 #                                  a record still says is the factory's (a dead
-#                                  pass's closed issue, a failed unlock); always
-#                                  rc 0
+#                                  pass's closed issue, a failed unlock), then
+#                                  finishes the labels of a hand-over a record
+#                                  says still owes one (owed); always rc 0
 #   qff_status_json                the factory's state right now as one JSON object
 #                                  {now, paused, paused_reason, agent, running,
 #                                  today, quota, waiting, retry, queue, last_pass};
@@ -2499,6 +2500,55 @@ _qff_session_idle() {
   echo "$live"
 }
 
+# Finish the labels of a hand-over that couldn't finish them itself, for the
+# run record of <owner/repo>#<n> (both checked by the caller), which says
+# outcome needs-you and owed=factory:needs-you: a waiting retry went to the
+# owner, and factory:needs-you couldn't be added (so factory:retry stayed on),
+# or it was added and factory:retry didn't come off (finish_pass, in the CLI).
+# No pass reads factory:retry off an issue whose record says needs-you, so the
+# janitor does, one try per record per pass:
+#   1. the issue's labels are read (gh issue view --json state,labels; open or
+#      closed, its state doesn't matter); a failed call, or an answer that
+#      isn't an object with a list of labels → logged, tried again next pass,
+#      nothing edited blind;
+#   2. factory:needs-you is added unless the issue shows it; a failure →
+#      logged, tried again next pass, and factory:retry is left on (an issue
+#      with neither label would look unclaimed);
+#   3. factory:retry is removed when the issue shows it; a failure → logged,
+#      tried again next pass;
+#   4. owed is cleared in the record (a failure is logged; the next pass then
+#      finds both labels as they should be and has only the record to clear).
+# Labels only, no comment, no notification, no tmux: the owner heard at the
+# hand-over. Known limit: the hand-over's comment was tried once, at the
+# hand-over; when that failed too, it is not posted later.
+# Always rc 0, nothing on stdout.
+_qff_janitor_owed() {
+  local repo="$1" n="$2" raw have
+  raw=$(gh issue view "$n" -R "$repo" --json state,labels 2>/dev/null </dev/null) || raw=""
+  # "<factory:needs-you on> <factory:retry on>", each true or false.
+  have=$(jq -r -e 'if type == "object" and (.labels | type) == "array"
+      then [.labels[] | (.name? // "") | tostring] as $l
+        | "\(any($l[]; . == "factory:needs-you")) \(any($l[]; . == "factory:retry"))"
+      else error("unreadable") end' <<<"$raw" 2>/dev/null) || have=""
+  case $have in
+    "true true" | "true false" | "false true" | "false false") ;;
+    *) qff_log "janitor: $repo#$n — hand-over labels unreadable, retried next pass"; return 0 ;;
+  esac
+  if [[ $have == false* ]] \
+    && ! gh issue edit "$n" -R "$repo" --add-label factory:needs-you >/dev/null 2>&1 </dev/null; then
+    qff_log "janitor: $repo#$n — adding factory:needs-you failed, retried next pass"; return 0
+  fi
+  if [[ $have == *true ]] \
+    && ! gh issue edit "$n" -R "$repo" --remove-label factory:retry >/dev/null 2>&1 </dev/null; then
+    qff_log "janitor: $repo#$n — removing factory:retry failed, retried next pass"; return 0
+  fi
+  if ! qff_record_write "$repo" "$n" owed= 2>/dev/null; then
+    qff_log "janitor: $repo#$n — record update failed"
+  fi
+  qff_log "janitor: $repo#$n — hand-over finished"
+  return 0
+}
+
 # One run record (see qff_janitor). Every early return leaves it in place.
 # First, before any other decision about the record: when it still says
 # locked=1 (its repo and number valid), the factory's own lock is retried, one
@@ -2508,6 +2558,11 @@ _qff_session_idle() {
 # is orphan recovery's, found by its factory:working label; one that can't be
 # read is left for the next pass). A failure is logged, and the record goes on
 # as it would have.
+# Next, a needs-you record that says owed=factory:needs-you (its repo and
+# number valid) has the labels of its hand-over finished (_qff_janitor_owed),
+# one try per record per pass. owed is read from the record only at outcome
+# needs-you; a record at any other outcome, or one that owes nothing, costs no
+# gh call here. Whatever comes of the try, the record goes on as it would have.
 _qff_janitor_one() {
   local file="$1" raw repo n outcome branch pr checkout project bead
   local view verdict merged="" merged_oid="" lookup=1 listed session live b src tip wtdirty have_branch=0
@@ -2541,6 +2596,10 @@ _qff_janitor_one() {
   fi
   if ((unlock)) && ! qff_issue_unlock "$repo" "$n"; then
     qff_log "janitor: $repo#$n — unlock failed"
+  fi
+  if ((valid)) && [[ $outcome == needs-you ]] \
+    && [[ $(qff_record_get "$repo" "$n" owed 2>/dev/null) == factory:needs-you ]]; then
+    _qff_janitor_owed "$repo" "$n"
   fi
   case $outcome in needs-you | ready) ;; *) return 0 ;; esac
   if ((!valid)); then
@@ -2698,7 +2757,17 @@ _qff_janitor_one() {
 # A failed unlock is logged, and tried again next pass only while the record
 # stays: a record that qualifies is cleaned up and deleted as above all the
 # same, and then nothing remembers the lock — it stays until the owner takes
-# it off by hand. Always rc 0; problems are logged.
+# it off by hand.
+# Right after that, for every needs-you record that says
+# owed=factory:needs-you (a waiting retry handed to the owner whose
+# factory:needs-you couldn't be added, or whose factory:retry didn't come off:
+# no pass looks at such an issue again), the hand-over's labels are finished
+# from what the issue shows now: factory:needs-you added when it is missing,
+# then factory:retry removed when it is on, then owed cleared. One try per
+# record per pass (_qff_janitor_owed); a failure is logged and tried again
+# next pass, also only while the record stays. Labels only: no comment, no
+# notification, no tmux session (the owner heard at the hand-over).
+# Always rc 0; problems are logged.
 qff_janitor() {
   local f
   if [[ ! -d $QFF_STATE_DIR/runs ]]; then return 0; fi

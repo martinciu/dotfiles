@@ -3203,6 +3203,134 @@ assert_contains "$(flog)" "janitor: martinciu/ccpulse#547 — issue unreadable, 
 fresh_jan; qff_record_write martinciu/ccpulse 547 outcome=running; reset_logs; qff_janitor
 assert_not_contains "$(logf gh.log)" "issue view 547" "janitor: a dead pass's record without locked=1 -> the issue isn't read"
 
+# A hand-over that still owes its label (#490): a waiting retry went to the
+# owner, and factory:needs-you couldn't be added (factory:retry stayed) or
+# factory:retry didn't come off. The record says owed=factory:needs-you, and
+# the janitor finishes the labels from what the issue shows now: one try per
+# record per pass, no comment, no notification, no tmux.
+L_RETRY='{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:retry"}]}'
+L_BOTH='{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:needs-you"},{"name":"factory:retry"}]}'
+JVIEW="issue view 547 -R martinciu/ccpulse --json state,labels"
+JOW="janitor: martinciu/ccpulse#547 $EM"
+# jan_owed [<issue JSON>] → fresh_jan's needs-you record owing the label, its
+# PR not merged (so the cleanup leaves the record), the issue as given.
+jan_owed() {
+  fresh_jan; qff_record_write martinciu/ccpulse 547 owed=factory:needs-you
+  printf '%s\n' '{"state":"OPEN","headRefName":"547-fix","isCrossRepository":false}' >"$SHIM/pr-view-12.json"
+  if [ $# -gt 0 ]; then printf '%s' "$1" >"$SHIM/issue-state-547.json"; fi
+  reset_logs
+}
+jowed() { qff_record_get martinciu/ccpulse 547 owed; }
+ghc() { local c; c=$(grep -c -F -- "$1" "$SHIM/gh.log" 2>/dev/null) || true; echo "${c:-0}"; }   # ghc <needle> → gh calls with it
+
+fresh_jan; qff_record_write martinciu/ccpulse 547 owed=factory:needs-you
+printf '%s\n' '{"state":"OPEN","headRefName":"547-fix","isCrossRepository":false}' >"$SHIM/pr-view-12.json"
+printf '%s' "$L_RETRY" >"$SHIM/issue-state-547.json"; reset_logs; qff_janitor
+assert_order "janitor owed: read, then the label on, then factory:retry off" \
+  "issue view 547 -R martinciu/ccpulse --json state,labels" "--add-label factory:needs-you" "--remove-label factory:retry"
+assert_eq "$(qff_record_get martinciu/ccpulse 547 owed)" "" "janitor owed: the marker is cleared"
+assert_contains "$(flog)" "janitor: martinciu/ccpulse#547 $EM hand-over finished" "janitor owed: logged"
+assert_not_contains "$(logf gh.log)" "issue comment" "janitor owed: no comment"
+assert_eq "$(logf osascript.argv)" "" "janitor owed: no notification"
+assert_eq "$(logf s.log)" "" "janitor owed: no tmux session"
+assert_eq "$(ghc "$JVIEW")|$(ghc "issue edit")" "1|2" "janitor owed: one try per pass (one read of the labels, the two edits)"
+assert_true "janitor owed: the record stays (its PR isn't merged)" test -f "$JREC"
+reset_logs; qff_janitor
+assert_eq "$(ghc "issue view")|$(ghc "issue edit")" "0|0" "janitor owed: once finished, a later pass doesn't ask about the issue again"
+jan_owed "$L_RETRY"; out=$(qff_janitor 2>&1); rc=$?
+assert_eq "$rc:$out" "0:" "janitor owed: rc 0, silent"
+
+# Review Focus 1: the owner took factory:retry off by hand.
+jan_owed '{"state":"OPEN","labels":[{"name":"quick-fix"}]}'; qff_janitor
+assert_eq "$(ghc "--add-label factory:needs-you")|$(ghc "--remove-label")|$(jowed)" "1|0|" \
+  "janitor owed, RF1: factory:retry taken off by hand -> the label is added, nothing removed, the marker cleared"
+jan_owed "$L_BOTH"; qff_janitor
+assert_eq "$(ghc "--add-label")|$(ghc "--remove-label factory:retry")|$(jowed)" "0|1|" \
+  "janitor owed: factory:needs-you already on -> not added again, factory:retry off, the marker cleared"
+jan_owed '{"state":"OPEN","labels":[{"name":"factory:needs-you"}]}'; qff_janitor
+assert_eq "$(ghc "issue edit")|$(jowed)" "0|" "janitor owed: both labels already as they should be -> no edit, the marker cleared"
+assert_contains "$(flog)" "$JOW hand-over finished" "janitor owed: ... logged as finished"
+# The issue's state doesn't matter.
+jan_owed '{"state":"CLOSED","labels":[{"name":"factory:retry"}]}'; qff_janitor
+assert_eq "$(ghc "--add-label factory:needs-you")|$(ghc "--remove-label factory:retry")|$(jowed)" "1|1|" \
+  "janitor owed: a closed issue is finished the same way"
+# Label entries that aren't {name: …} are no label, not an unreadable answer.
+jan_owed '{"labels":[{}, "factory:needs-you", {"name":"factory:retry"}]}'; qff_janitor
+assert_eq "$(ghc "--add-label factory:needs-you")|$(ghc "--remove-label factory:retry")|$(jowed)" "1|1|" \
+  "janitor owed: label entries without a name are skipped"
+
+# The labels can't be read: nothing is edited blind.
+jan_owed "$L_RETRY"; touch "$SHIM/issue-state.fail"; qff_janitor
+assert_eq "$(ghc "$JVIEW")|$(ghc "issue edit")|$(jowed)" "1|0|factory:needs-you" \
+  "janitor owed: the read fails -> one try, no edit, still owed"
+assert_contains "$(flog)" "$JOW hand-over labels unreadable, retried next pass" "janitor owed: ... logged"
+assert_not_contains "$(flog)" "hand-over finished" "janitor owed: ... and not as finished"
+for a in '' '[]' '"x"' '{"state":"OPEN"}' '{"state":"OPEN","labels":"factory:retry"}' '{"state":"OPEN","labels":null}'; do
+  jan_owed "$a"; qff_janitor
+  assert_eq "$(ghc "issue edit")|$(jowed)" "0|factory:needs-you" "janitor owed: the answer '$a' has no list of labels -> no edit, still owed"
+  assert_contains "$(flog)" "$JOW hand-over labels unreadable, retried next pass" "janitor owed: ... ('$a') logged"
+done
+jan_owed "$L_RETRY"; echo 1 >"$SHIM/issue-state.rc"; qff_janitor
+assert_eq "$(ghc "issue edit")|$(jowed)" "0|factory:needs-you" "janitor owed: gh answers and fails -> the answer isn't trusted (no edit, still owed)"
+
+# The add fails: factory:retry stays (the issue must not look unclaimed).
+jan_owed "$L_RETRY"; touch "$SHIM/add-label.factory:needs-you.fail"; qff_janitor
+assert_eq "$(ghc "--add-label factory:needs-you")|$(ghc "--remove-label")|$(jowed)" "1|0|factory:needs-you" \
+  "janitor owed: the add fails -> one try, factory:retry not removed, still owed"
+assert_contains "$(flog)" "$JOW adding factory:needs-you failed, retried next pass" "janitor owed: ... logged"
+rm -f "$SHIM/add-label.factory:needs-you.fail"; reset_logs; qff_janitor
+assert_eq "$(ghc "--add-label factory:needs-you")|$(ghc "--remove-label factory:retry")|$(jowed)" "1|1|" \
+  "janitor owed: ... the next pass finishes it"
+assert_contains "$(flog)" "$JOW hand-over finished" "janitor owed: ... logged as finished then"
+
+# The removal fails: tried again next pass, when the issue shows the label on.
+jan_owed "$L_RETRY"; touch "$SHIM/remove-label.fail"; qff_janitor
+assert_eq "$(ghc "--add-label factory:needs-you")|$(ghc "--remove-label factory:retry")|$(jowed)" "1|1|factory:needs-you" \
+  "janitor owed: the removal fails -> still owed"
+assert_contains "$(flog)" "$JOW removing factory:retry failed, retried next pass" "janitor owed: ... logged"
+assert_not_contains "$(flog)" "hand-over finished" "janitor owed: ... and not as finished"
+rm -f "$SHIM/remove-label.fail"; printf '%s' "$L_BOTH" >"$SHIM/issue-state-547.json"; reset_logs; qff_janitor
+assert_eq "$(ghc "--add-label")|$(ghc "--remove-label factory:retry")|$(jowed)" "0|1|" \
+  "janitor owed: ... the next pass adds nothing, takes factory:retry off and clears the marker"
+
+# The marker can't be cleared: logged, nothing on stderr; the labels are done.
+jan_owed "$L_RETRY"; chmod 555 "$QFF_STATE_DIR/runs"; out=$(qff_janitor 2>&1); rc=$?; chmod 755 "$QFF_STATE_DIR/runs"
+assert_eq "$rc:$out" "0:" "janitor owed: the record can't be written -> rc 0, silent"
+assert_contains "$(flog)" "$JOW record update failed" "janitor owed: ... logged"
+assert_eq "$(ghc "--add-label factory:needs-you")|$(ghc "--remove-label factory:retry")|$(jowed)" "1|1|factory:needs-you" \
+  "janitor owed: ... the labels are finished, the marker stays for the next pass"
+
+# Not the janitor's to finish: any other outcome, no marker, a bad record id.
+for oc in retry running ready merged; do
+  jan_owed "$L_RETRY"; qff_record_write martinciu/ccpulse 547 outcome="$oc" attempts=1 retry_at=100; reset_logs; qff_janitor
+  assert_eq "$(ghc "issue view")|$(ghc "issue edit")|$(jowed)" "0|0|factory:needs-you" \
+    "janitor owed: a record at outcome '$oc' -> the issue isn't read or edited, the marker untouched"
+done
+jan_owed "$L_RETRY"; qff_record_write martinciu/ccpulse 547 owed=; reset_logs; qff_janitor
+assert_eq "$(ghc "issue view")|$(ghc "issue edit")" "0|0" "janitor owed: a needs-you record that owes nothing -> no gh call for its labels"
+fresh_jan; rm -f "$JREC"
+printf '%s' '{"repo":"martinciu/ccpulse","n":"5x","outcome":"needs-you","owed":"factory:needs-you"}' >"$QFF_STATE_DIR/runs/martinciu__ccpulse__5x.json"
+reset_logs; qff_janitor
+assert_eq "$(logf gh.log)" "" "janitor owed: a record with a bad issue number -> no gh call at all"
+
+# The factory's own lock is retried first, then the labels.
+jan_owed "$L_RETRY"; qff_record_write martinciu/ccpulse 547 locked=1; echo true >"$SHIM/locked-547"; reset_logs; qff_janitor
+assert_order "janitor owed: the lock comes off first, then the labels are finished" \
+  "$JDEL" "$JVIEW" "--add-label factory:needs-you" "--remove-label factory:retry"
+assert_eq "$(cat "$SHIM/locked-547")|$(qff_record_get martinciu/ccpulse 547 locked)|$(jowed)" "false||" \
+  "janitor owed: ... unlocked, locked and the marker both cleared"
+
+# The record goes on as it would have: a merged PR is cleaned up all the same.
+fresh_jan; qff_record_write martinciu/ccpulse 547 owed=factory:needs-you
+printf '%s' "$L_RETRY" >"$SHIM/issue-state-547.json"; reset_logs; qff_janitor
+assert_order "janitor owed: the labels are finished, then the merged PR is cleaned up" \
+  "--add-label factory:needs-you" "--remove-label factory:retry" "tmux kill-session" "wt -C $JCO remove"
+assert_true "janitor owed: ... and the record is deleted as before" test ! -e "$JREC"
+assert_contains "$(flog)" "$JOW cleaned up after PR #12" "janitor owed: ... logged as cleaned up"
+fresh_jan; qff_record_write martinciu/ccpulse 547 owed=factory:needs-you; touch "$SHIM/issue-state.fail"; reset_logs; qff_janitor
+assert_contains "$(flog)" "$JOW hand-over labels unreadable, retried next pass" "janitor owed: the read fails on a record whose PR is merged -> logged"
+assert_true "janitor owed: ... and the cleanup still deletes the record" test ! -e "$JREC"
+
 # ─── section: strict mode for the outcome functions ──
 echo
 echo "strict mode / call shapes (gate, merge, outcomes, janitor)"
@@ -5156,11 +5284,19 @@ touch "$SHIM/issue-state.fail" "$SHIM/add-label.fail" "$SHIM/comment.fail"
 run_cli
 assert_eq "$rc|$(rec outcome)|$(notified)" "1|needs-you|1" "unreachable after the give-up: given up, one notification"
 assert_not_contains "$(logf gh.log)" "--label quick-fix" "unreachable after the give-up: the queue wasn't read so far"
+assert_eq "$(rec owed)" "factory:needs-you" "unreachable after the give-up: the label that couldn't be added is owed"
+assert_not_contains "$(flog)" "hand-over labels unreadable" "unreachable after the give-up: the janitor hasn't looked at it yet"
+n_edits=$(grep -c -- 'issue edit' "$SHIM/gh.log")
 set_search; run_cli
 assert_eq "$rc" "0" "unreachable after the give-up: the next pass -> exit 0"
 assert_contains "$(logf gh.log)" "--label quick-fix" "unreachable after the give-up: ... it reads the queue"
 assert_eq "$(logf claude.log)" "" "unreachable after the give-up: no run"
 assert_eq "$(notified)" "1" "unreachable after the give-up: no second notification"
+assert_contains "$(flog)" "janitor: martinciu/ccpulse#547 $EM hand-over labels unreadable, retried next pass" \
+  "unreachable after the give-up: the next pass's janitor can't read the labels -> logged"
+assert_eq "$(rec owed)" "factory:needs-you" "unreachable after the give-up: ... the label is still owed"
+assert_eq "$(grep -c -- 'issue edit' "$SHIM/gh.log")" "$n_edits" "unreachable after the give-up: ... and that pass edits no label"
+assert_eq "$(logf cli.err)" "" "unreachable after the give-up: ... nothing on stderr"
 
 # The count starts over once a pass reaches the cooldown line.
 cli_reset; waiting_retry 1 $((WNOW + 600)); touch "$SHIM/issue-state.fail"; run_cli
@@ -5218,12 +5354,13 @@ assert_contains "$(flog)" "$P $EM issue unavailable, the retry keeps waiting (mi
 
 # Review Focus 3: a give-up at the re-read hands over with the record's
 # fields as they are; a session id that is no UUID opens no tmux session.
-cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 session_id=nope
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 session_id=nope pr=12
 touch "$SHIM/issue-state.fail"; run_cli; run_cli; run_cli
 assert_eq "$rc|$(rec outcome)" "1|needs-you" "RF3: bad session id, three misses -> handed over"
 assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=retry given up: issue unavailable (3 passes)" "RF3: ... as a wait given up (the issue was never read)"
 assert_eq "$(notified)" "1" "RF3: one notification"
 assert_eq "$(logf s.log)" "" "RF3: no tmux on a bad session id"
+assert_contains "$(comments)" "pull/12" "RF3: the hand-over's comment links the recorded PR"
 
 # --issue naming the waiting issue counts a miss like any pass.
 cli_reset; waiting_retry 1 $((WNOW + 600)); touch "$SHIM/issue-state.fail"; run_cli --issue martinciu/ccpulse#547
@@ -5243,6 +5380,121 @@ assert_contains "$(comments)" "quickfix-factory: lock failed" "drop, then a clai
 assert_not_contains "$(comments)" "pull/12" "drop, then a claim: the dropped record's PR is not linked"
 assert_eq "$(logf s.log)" "" "drop, then a claim: no tmux session from the dropped record"
 assert_eq "$(rec pr)|$(rec session_id)|$(rec branch)" "||" "drop, then a claim: the fresh claim's record starts empty"
+
+# A hand-over whose labels didn't land: a waiting retry went to the owner, but
+# factory:needs-you couldn't be added (factory:retry stays), or factory:retry
+# didn't come off. The record is needs-you, so no pass looks at the issue's
+# factory:retry again: the record says owed=factory:needs-you and the janitor
+# of a later pass finishes the labels. The owner heard at the hand-over: no
+# second comment, notification or tmux session. (The gh shim never changes an
+# issue's labels: a pass that must see a label on rewrites issue-state-547.json.)
+BOTH_ON='{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:needs-you"},{"name":"factory:retry"}]}'
+JAN="janitor: martinciu/ccpulse#547 $EM"
+# ghn <needle> → how many gh calls so far carry it (the failed ones too).
+ghn() { local c; c=$(grep -c -F -- "$1" "$SHIM/gh.log" 2>/dev/null) || true; echo "${c:-0}"; }
+tmuxed() { local c; c=$(grep -c '^argv:' "$SHIM/s.log" 2>/dev/null) || true; echo "${c:-0}"; }   # tmux sessions opened so far
+
+# Case 2 of the issue: the hand-over label fails, a later pass finishes it.
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 worktree="$T/gone"
+touch "$SHIM/add-label.factory:needs-you.fail"; run_cli
+assert_eq "$(rec outcome)|$(rec owed)" "needs-you|factory:needs-you" "owed: the label fails in a waiting-step hand-over -> marked"
+assert_not_contains "$(logf gh.log)" "--remove-label factory:retry" "owed: factory:retry kept meanwhile"
+assert_eq "$rc|$(tmuxed)" "0|1" "owed: ... exit 0 as today, the tmux session opened once"
+assert_contains "$(flog)" "$P $EM factory:needs-you not added; factory:retry kept" "owed: ... the pass's own log line stays"
+rm -f "$SHIM/add-label.factory:needs-you.fail"; set_search; n_notes=$(grep -c -- '--- call' "$SHIM/osascript.argv"); n_comments=$(comments | wc -l)
+run_cli
+assert_eq "$rc|$(rec owed)" "0|" "owed: the next pass finishes the hand-over"
+assert_eq "$(grep -c -- '--add-label factory:needs-you' "$SHIM/gh.log")|$(grep -c -- '--remove-label factory:retry' "$SHIM/gh.log")" \
+  "2|1" "owed: the label is added again (the first try failed), then factory:retry comes off once"
+assert_eq "$(grep -c -- '--- call' "$SHIM/osascript.argv")|$(comments | wc -l)" "$n_notes|$n_comments" "owed: no second notification, no second comment"
+assert_eq "$(logf claude.log)" "" "owed: nothing is run"
+assert_eq "$(tmuxed)" "1" "owed: no second tmux session"
+assert_contains "$(flog)" "$JAN hand-over finished" "owed: logged by the janitor"
+assert_contains "$(flog)" "pass: nothing eligible" "owed: ... and the pass goes on to the queue"
+assert_eq "$(rec outcome)" "needs-you" "owed: the record stays needs-you"
+# Finished: the pass after that asks nothing more about the issue.
+n_views=$(ghn "issue view 547"); run_cli
+assert_eq "$rc|$(ghn "issue view 547")|$(ghn "issue edit")" "0|$n_views|3" "owed: once finished, a later pass makes no call for the issue's labels"
+
+# The label lands, but factory:retry doesn't come off.
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 worktree="$T/gone"
+touch "$SHIM/remove-label.fail"; run_cli
+assert_eq "$rc|$(rec outcome)|$(rec owed)" "0|needs-you|factory:needs-you" "owed, removal: factory:retry doesn't come off at the hand-over -> marked"
+assert_contains "$(flog)" "$P $EM removing factory:retry failed" "owed, removal: the pass's own log line stays"
+assert_eq "$(ghn "--add-label factory:needs-you")|$(ghn "--remove-label factory:retry")|$(notified)" "1|1|1" \
+  "owed, removal: the owner was told once (label, notification)"
+rm -f "$SHIM/remove-label.fail"; printf '%s' "$BOTH_ON" >"$SHIM/issue-state-547.json"; set_search; n_comments=$(comments | wc -l)
+run_cli
+assert_eq "$rc|$(rec owed)" "0|" "owed, removal: the next pass finishes the hand-over"
+assert_eq "$(ghn "--add-label factory:needs-you")|$(ghn "--remove-label factory:retry")" "1|2" \
+  "owed, removal: the label isn't added again, factory:retry comes off at the second try"
+assert_eq "$(notified)|$(comments | wc -l)|$(tmuxed)" "1|$n_comments|1" "owed, removal: no second notification, comment or tmux session"
+
+# A pass that holds factory:working marks nothing: its kept label is orphan
+# recovery's to find (a first run, and a waiting retry once it is re-claimed).
+cli_reset; claude_says $'stuck\nFACTORY: stopped — Step 3: no idea'; touch "$SHIM/add-label.factory:needs-you.fail"
+run_cli
+assert_eq "$(rec outcome)|$(rec owed)" "needs-you|" "owed: a pass that holds factory:working -> nothing marked when the label fails"
+assert_contains "$(flog)" "factory:needs-you not added; factory:working kept for the next pass" "owed: ... logged as today"
+cli_reset; claude_says $'stuck\nFACTORY: stopped — Step 3: no idea'; touch "$SHIM/remove-label.fail"
+run_cli
+assert_eq "$(rec outcome)|$(rec owed)" "needs-you|" "owed: a pass that holds factory:working -> nothing marked when factory:working doesn't come off"
+assert_contains "$(flog)" "$P $EM removing factory:working failed" "owed: ... logged as today"
+cli_reset; waiting_retry 1 $((WNOW - 1)); claude_says "FACTORY: stopped $EM Step 3: x"; touch "$SHIM/add-label.factory:needs-you.fail"
+run_cli
+assert_contains "$(logf claude.log)" "[--resume]" "owed: a re-claimed retry runs"
+assert_eq "$(rec outcome)|$(rec owed)" "needs-you|" "owed: ... it holds factory:working by then -> nothing marked when the label fails"
+assert_contains "$(flog)" "factory:needs-you not added; factory:working kept for the next pass" "owed: ... logged as today"
+
+# The janitor's try keeps failing: no pass fails over it (the janitor runs
+# bare under errexit), the marker stays, and each failure is logged.
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 worktree="$T/gone"
+touch "$SHIM/add-label.factory:needs-you.fail"; run_cli
+assert_eq "$(rec outcome)|$(rec owed)" "needs-you|factory:needs-you" "owed, still failing: an owed hand-over"
+set_search; run_cli
+assert_eq "$rc|$(rec owed)" "0|factory:needs-you" "owed, still failing: the add fails again -> exit 0, still owed"
+assert_contains "$(flog)" "$JAN adding factory:needs-you failed, retried next pass" "owed, still failing: ... logged"
+assert_eq "$(ghn "--add-label factory:needs-you")|$(ghn "--remove-label factory:retry")" "2|0" \
+  "owed, still failing: ... one more try at the label, factory:retry kept"
+assert_contains "$(flog)" "pass: nothing eligible" "owed, still failing: ... and the pass goes on to the queue"
+assert_eq "$(logf cli.err)" "" "owed, still failing: ... nothing on stderr"
+rm -f "$SHIM/add-label.factory:needs-you.fail"; touch "$SHIM/remove-label.fail"; run_cli
+assert_eq "$rc|$(rec owed)" "0|factory:needs-you" "owed, still failing: then the removal fails -> exit 0, still owed"
+assert_contains "$(flog)" "$JAN removing factory:retry failed, retried next pass" "owed, still failing: ... logged"
+assert_eq "$(ghn "--add-label factory:needs-you")|$(ghn "--remove-label factory:retry")" "3|1" \
+  "owed, still failing: ... the label went on, one try at factory:retry"
+assert_eq "$(logf cli.err)" "" "owed, still failing: ... nothing on stderr"
+rm -f "$SHIM/remove-label.fail"; printf '%s' "$BOTH_ON" >"$SHIM/issue-state-547.json"; run_cli
+assert_eq "$rc|$(rec owed)" "0|" "owed, still failing: then both work -> finished"
+assert_eq "$(ghn "--add-label factory:needs-you")|$(ghn "--remove-label factory:retry")" "3|2" \
+  "owed, still failing: ... the label isn't added again, factory:retry comes off"
+assert_contains "$(flog)" "$JAN hand-over finished" "owed, still failing: ... logged"
+assert_eq "$(notified)|$(comments | wc -l | tr -d ' ')|$(tmuxed)" "1|1|1" "owed, still failing: one notification, comment and tmux session over the four passes"
+assert_eq "$(logf claude.log)" "" "owed, still failing: nothing is run"
+
+# Review Focus 4: the issue comes back after a false give-up. Nothing of the
+# hand-over reached it (label, comment and unlock all failed), so it still
+# says factory:retry and is still locked; the next pass's janitor takes the
+# lock off (its lock retry) and finishes the labels.
+cli_reset; waiting_retry 1 $((WNOW - 1))
+touch "$SHIM/issue-state.fail" "$SHIM/add-label.fail" "$SHIM/comment.fail" "$SHIM/unlock.fail"
+run_cli; run_cli; run_cli
+assert_eq "$rc|$(rec outcome)|$(rec owed)|$(rec locked)" "1|needs-you|factory:needs-you|1" \
+  "RF4: given up with nothing reaching the issue -> the label is owed, the lock still the factory's"
+assert_eq "$(cat "$SHIM/locked-547")|$(ghn "--add-label factory:needs-you")|$(ghn "--remove-label factory:retry")" "true|1|0" \
+  "RF4: ... still locked, one failed try at the label, factory:retry kept"
+n_notes=$(notified); n_comments=$(comments | wc -l | tr -d ' ')
+rm -f "$SHIM/issue-state.fail" "$SHIM/add-label.fail" "$SHIM/comment.fail" "$SHIM/unlock.fail"; set_search
+run_cli
+assert_eq "$rc" "0" "RF4: the issue is back -> the next pass exits 0"
+assert_eq "$(logf claude.log)" "" "RF4: ... nothing is run"
+assert_eq "$(notified)|$(comments | wc -l | tr -d ' ')" "$n_notes|$n_comments" "RF4: ... no second notification, no new comment"
+assert_eq "$(ghn "--add-label factory:needs-you")|$(ghn "--remove-label factory:retry")" "2|1" \
+  "RF4: ... the label is added, then factory:retry comes off"
+assert_eq "$(rec owed)" "" "RF4: ... the marker is cleared"
+assert_eq "$(cat "$SHIM/locked-547")|$(rec locked)" "false|" "RF4: ... and the janitor's lock retry unlocks the issue"
+assert_not_contains "$(logf gh.log)" "--add-label factory:working" "RF4: ... it is never re-claimed"
+assert_eq "$(rec outcome)" "needs-you" "RF4: ... the record stays needs-you"
 
 # ── the issue lock while a retry waits (#486) ──
 LOCK_READ="api repos/martinciu/ccpulse/issues/547 --jq .locked"

@@ -83,7 +83,12 @@
 #            only logged and notified; then factory:working comes off (so a
 #            claimed issue ends with exactly one of factory:needs-you /
 #            factory:ready / factory:merged / factory:retry), and one summary
-#            line goes to factory.log.
+#            line goes to factory.log. A waiting retry handed over before its
+#            re-claim (step 3) whose factory:needs-you couldn't be added
+#            (factory:retry then stays on), or whose factory:retry didn't
+#            come off, says so in its run record (owed): the janitor of a
+#            later pass (step 2) finishes its labels, with no second comment,
+#            notification or tmux session.
 #   quickfix-factory install
 #       Renders launchd/com.martinciu.quickfix-factory.plist into
 #       ~/Library/LaunchAgents and (re)loads it. Studio only, and only once
@@ -674,14 +679,25 @@ quota_or_exit() {
 # factory:merged added by qff_merge (a failure there is logged and notified)
 # and is closed: the held label comes off either way. Exit 142 after the
 # alarm, 1 when the factory itself failed (internal), else 0.
+# A kept factory:working is found by the next pass's orphan recovery. A kept
+# factory:retry is found by no pass: the record says needs-you by then, and
+# only a record at outcome retry is a waiting retry. So a waiting retry's
+# hand-over (held factory:retry, outcome needs-you) whose labels didn't land
+# says so in its run record, owed=factory:needs-you: when factory:needs-you
+# couldn't be added (factory:retry is kept; written with the outcome, in one
+# record write), or when it was added and factory:retry didn't come off (one
+# more write, after the failed removal). The janitor of a later pass finishes
+# the labels from that (_qff_janitor_owed). A pass that holds factory:working
+# never writes owed.
 # The factory's lock (the run record says locked=1) comes off here too, and
 # only here for a pass that ends: after a merge before the record is deleted
 # (the unlock reads it; a failure costs a log line and a notification, nothing
 # else), and on needs-you / ready once the owner was told and the record says
 # so. A failed unlock there keeps factory:working, so the next pass's orphan
 # recovery retries it; a pass that holds factory:retry has no such label to
-# keep (a kept factory:retry would retry nothing), so the failure is only
-# logged and factory:retry comes off as it would have. A retry hand-off never
+# keep (no pass would find a kept factory:retry), so the failure is only
+# logged, factory:retry comes off as it would have, and the janitor retries
+# the unlock from the record (it keeps locked=1). A retry hand-off never
 # unlocks: the issue stays locked while the retry waits.
 finish_pass() {
   local summary unlock_failed=0 keep=0
@@ -699,7 +715,12 @@ finish_pass() {
       "${branch:--}" "${sid:--}" "${pr:--}"; then
       keep_held=1
     fi
-    record outcome="$outcome"
+    # A waiting retry handed over without its label: owed, in the same write.
+    if ((keep_held)) && [[ $held == factory:retry && $outcome == needs-you ]]; then
+      record outcome="$outcome" owed=factory:needs-you
+    else
+      record outcome="$outcome"
+    fi
     if ! qff_issue_unlock "$repo" "$n"; then unlock_failed=1; fi
   fi
   if ((keep_held)); then
@@ -720,6 +741,10 @@ finish_pass() {
   fi
   if ((!keep)) && ! gh issue edit "$n" -R "$repo" --remove-label "$held" >/dev/null 2>&1 </dev/null; then
     qff_log "pass: $repo#$n — removing $held failed"
+    # A waiting retry handed over with factory:retry still on: owed as well.
+    if [[ $held == factory:retry && $outcome == needs-you ]]; then
+      record owed=factory:needs-you
+    fi
   fi
 
   summary="pass: $repo#$n outcome=$outcome rc=$crc reason=${reason//[$'\n\r']/ }$summary_tail"
