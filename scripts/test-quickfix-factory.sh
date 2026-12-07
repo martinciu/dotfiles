@@ -5059,6 +5059,191 @@ assert_eq "$(logf claude.log)" "" "RF4: no run"
 assert_not_contains "$(logf gh.log)" "issue edit" "RF4: nothing dropped or claimed"
 assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM issue unavailable" "RF4: logged"
 
+# ── a waiting retry that can't be reached (#490) ──
+# A pass that can't re-read or re-claim its waiting retry counts a miss in the
+# run record; QFF_RETRY_MISSES misses in a row (default 3) end the wait: the
+# owner gets the issue, once. The passes of one case share a world: no
+# reset_logs between them (it deletes factory.log and the notification log).
+
+# notified → how many notifications the world has seen so far.
+notified() { local c; c=$(grep -c -- '--- call' "$SHIM/osascript.argv" 2>/dev/null) || true; echo "${c:-0}"; }
+
+# The bound, the issue unreachable (read, label and comment all fail).
+cli_reset; waiting_retry 1 $((WNOW - 1))
+touch "$SHIM/issue-state.fail" "$SHIM/add-label.fail" "$SHIM/comment.fail"
+run_cli
+assert_eq "$rc|$(rec outcome)|$(rec misses)" "1|retry|1" "bound: first miss -> exit 1, still waiting, misses 1"
+assert_contains "$(flog)" "$P $EM issue unavailable, the retry keeps waiting (miss 1 of 3)" "bound: first miss logged with its count"
+run_cli
+assert_eq "$rc|$(rec outcome)|$(rec misses)" "1|retry|2" "bound: second miss -> misses 2"
+assert_contains "$(flog)" "$P $EM issue unavailable, the retry keeps waiting (miss 2 of 3)" "bound: second miss logged with its count"
+assert_eq "$(logf osascript.argv)" "" "bound: no message below the bound"
+assert_not_contains "$(logf gh.log)" "issue edit" "bound: no label touched below the bound"
+run_cli
+assert_eq "$rc|$(rec outcome)" "1|needs-you" "bound: third miss -> handed over, exit 1"
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=retry given up: issue unavailable (3 passes)" "bound: summary"
+assert_contains "$out" "$P outcome=needs-you rc=- reason=retry given up: issue unavailable (3 passes)" "bound: ... on stdout too"
+assert_not_contains "$(flog)" "(miss 3 of 3)" "bound: the pass that gives up logs no third 'keeps waiting'"
+assert_eq "$(notified)" "1" "bound: one notification"
+assert_contains "$(logf osascript.args)" "martinciu/ccpulse#547: retry given up: issue unavailable (3 passes) $EM tmux ccpulse/547" \
+  "bound: ... which says why, and names the tmux session"
+assert_contains "$(logf s.log)" "argv: [ccpulse] [547]" "bound: the tmux session resuming the run is opened"
+assert_contains "$(logf s.log)" "S_CLAUDE_CMD=claude --resume $RSID" "bound: ... on the recorded session"
+assert_contains "$(flog)" "$P $EM factory:needs-you not added; factory:retry kept" "bound: the label that couldn't be added keeps factory:retry"
+assert_eq "$(logf claude.log)" "" "bound: no run"
+assert_not_contains "$(logf gh.log)" "--label quick-fix" "bound: the queue isn't read in the pass that gives up"
+
+# The labels can't be read at the re-claim, three passes in a row (the issue
+# itself answers, so the hand-over's label and comment land).
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12; touch "$SHIM/label-list.fail"
+run_cli
+assert_eq "$rc|$(rec outcome)|$(rec misses)" "1|retry|1" "bound, labels: first miss"
+assert_contains "$(flog)" "$P $EM labels unavailable, the retry keeps waiting (miss 1 of 3)" "bound, labels: logged with its count"
+run_cli
+assert_eq "$rc|$(rec outcome)|$(rec misses)" "1|retry|2" "bound, labels: second miss"
+assert_eq "$(comments)" "" "bound, labels: no comment below the bound"
+run_cli
+assert_eq "$rc|$(rec outcome)" "1|needs-you" "bound, labels: third miss -> handed over, exit 1"
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=retry given up: labels unavailable (3 passes)" "bound, labels: summary"
+assert_order "bound, labels: factory:needs-you on, then factory:retry off" \
+  "--add-label factory:needs-you" "--remove-label factory:retry"
+assert_not_contains "$(logf gh.log)" "--add-label factory:working" "bound, labels: never re-claimed"
+assert_eq "$(comments | wc -l | tr -d ' ')" "1" "bound, labels: one comment"
+assert_contains "$(comments)" "quickfix-factory: retry given up: labels unavailable (3 passes) $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "bound, labels: ... with the reason and the recorded PR"
+assert_eq "$(notified)" "1" "bound, labels: one notification"
+assert_eq "$(cat "$SHIM/locked-547")|$(rec locked)" "false|" "bound, labels: the issue is given back unlocked"
+assert_eq "$(logf claude.log)" "" "bound, labels: no run"
+
+# factory:working can't be added, three passes in a row.
+cli_reset; waiting_retry 1 $((WNOW - 1)); touch "$SHIM/add-label.factory:working.fail"
+run_cli
+assert_eq "$rc|$(rec outcome)|$(rec misses)" "1|retry|1" "bound, re-claim: first miss"
+assert_contains "$(flog)" "$P $EM re-claim failed, the retry keeps waiting (miss 1 of 3)" "bound, re-claim: logged with its count"
+run_cli
+assert_eq "$rc|$(rec outcome)|$(rec misses)" "1|retry|2" "bound, re-claim: second miss"
+run_cli
+assert_eq "$rc|$(rec outcome)" "1|needs-you" "bound, re-claim: third miss -> handed over, exit 1"
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=retry given up: re-claim failed (3 passes)" "bound, re-claim: summary"
+assert_contains "$(logf gh.log)" "--remove-label factory:retry" "bound, re-claim: factory:retry off"
+assert_true "bound, re-claim: no resume line" test ! -s "$QFF_LOG_DIR/runs.log"
+assert_eq "$(logf claude.log)" "" "bound, re-claim: no run"
+
+# Misses of different kinds count together; the last one names the reason.
+cli_reset; waiting_retry 1 $((WNOW - 1)); touch "$SHIM/issue-state.fail"; run_cli
+assert_eq "$rc|$(rec misses)" "1|1" "mixed: the issue unavailable -> miss 1"
+rm -f "$SHIM/issue-state.fail"; touch "$SHIM/label-list.fail"; run_cli
+assert_eq "$rc|$(rec outcome)|$(rec misses)" "1|retry|2" "mixed: then the labels unavailable -> miss 2"
+assert_contains "$(flog)" "$P $EM labels unavailable, the retry keeps waiting (miss 2 of 3)" "mixed: ... counted on from the first"
+rm -f "$SHIM/label-list.fail"; touch "$SHIM/add-label.factory:working.fail"; run_cli
+assert_eq "$rc|$(rec outcome)" "1|needs-you" "mixed: then the re-claim fails -> handed over on the third pass"
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=retry given up: re-claim failed (3 passes)" "mixed: the reason is the last miss's"
+# The pass after the give-up finds no waiting retry: the queue is read again.
+assert_not_contains "$(logf gh.log)" "--label quick-fix" "after the give-up: the queue wasn't read so far"
+rm -f "$SHIM/add-label.factory:working.fail"; set_search; run_cli
+assert_eq "$rc" "0" "after the give-up: the next pass -> exit 0"
+assert_contains "$(logf gh.log)" "--label quick-fix" "after the give-up: ... it reads the queue"
+assert_contains "$(flog)" "pass: nothing eligible" "after the give-up: ... to its end"
+assert_eq "$(logf claude.log)" "" "after the give-up: no run"
+assert_eq "$(notified)" "1" "after the give-up: no second notification"
+assert_eq "$(comments | wc -l | tr -d ' ')" "1" "after the give-up: no second comment"
+
+# A pass after a give-up never fails on an issue that stays unreachable.
+# (Nothing recovers between the two passes: the issue still can't be read,
+# labelled or commented on; only the queue is emptied.)
+cli_reset; CLI_ENV=(QFF_RETRY_MISSES=1); waiting_retry 1 $((WNOW - 1))
+touch "$SHIM/issue-state.fail" "$SHIM/add-label.fail" "$SHIM/comment.fail"
+run_cli
+assert_eq "$rc|$(rec outcome)|$(notified)" "1|needs-you|1" "unreachable after the give-up: given up, one notification"
+assert_not_contains "$(logf gh.log)" "--label quick-fix" "unreachable after the give-up: the queue wasn't read so far"
+set_search; run_cli
+assert_eq "$rc" "0" "unreachable after the give-up: the next pass -> exit 0"
+assert_contains "$(logf gh.log)" "--label quick-fix" "unreachable after the give-up: ... it reads the queue"
+assert_eq "$(logf claude.log)" "" "unreachable after the give-up: no run"
+assert_eq "$(notified)" "1" "unreachable after the give-up: no second notification"
+
+# The count starts over once a pass reaches the cooldown line.
+cli_reset; waiting_retry 1 $((WNOW + 600)); touch "$SHIM/issue-state.fail"; run_cli
+assert_eq "$rc|$(rec outcome)|$(rec misses)" "1|retry|1" "cooldown restart: a miss before retry_at is counted too"
+rm -f "$SHIM/issue-state.fail"; run_cli
+assert_eq "$rc|$(rec outcome)|$(rec misses)" "0|retry|" "cooldown restart: the issue is read again -> exit 0, the count is cleared"
+assert_contains "$(flog)" "pass: cooldown until $(date -r $((WNOW + 600)) +%H:%M) $EM martinciu/ccpulse#547 resumes then (attempt 2 of 3)" \
+  "cooldown restart: the cooldown line"
+touch "$SHIM/issue-state.fail"; run_cli
+assert_eq "$rc|$(rec misses)" "1|1" "cooldown restart: the next miss is the first again"
+# A cooldown pass with no miss before it writes nothing (a record write
+# replaces the file, so the inode would change).
+cli_reset; waiting_retry 1 $((WNOW + 600)); ino=$(stat -f %i "$RECF"); run_cli
+assert_eq "$rc|$(stat -f %i "$RECF")" "0|$ino" "cooldown, no miss before: the record is not written"
+# The count can't be cleared: the factory failed (exit 1), the line is logged.
+cli_reset; waiting_retry 1 $((WNOW + 600)); qff_record_write martinciu/ccpulse 547 misses=1
+chmod 555 "$QFF_STATE_DIR/runs"; run_cli; chmod 755 "$QFF_STATE_DIR/runs"
+assert_eq "$rc|$(rec misses)" "1|1" "cooldown, the clear fails: exit 1, the count stays"
+assert_contains "$(flog)" "$EM martinciu/ccpulse#547 resumes then" "cooldown, the clear fails: the cooldown line is still logged"
+assert_contains "$(flog)" "$P $EM run record update failed" "cooldown, the clear fails: logged"
+# The count starts over at the re-claim too.
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 misses=2
+claimed_during_run; claude_says "FACTORY: stopped $EM Step 3: x"; run_cli
+assert_contains "$(logf claude.log)" "[--resume]" "re-claim restart: two misses, then the re-claim works -> the resume runs"
+assert_eq "$(rec outcome)|$(rec misses)" "needs-you|" "re-claim restart: the count is cleared with the re-claim"
+# A quota skip neither counts nor restarts.
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 misses=1
+set_quota '.percent_7d = 99'; run_cli
+assert_eq "$rc|$(rec outcome)|$(rec misses)" "0|retry|1" "quota skip: exit 0, the count stays as it was"
+
+# The bound is the knob's.
+cli_reset; CLI_ENV=(QFF_RETRY_MISSES=1); waiting_retry 1 $((WNOW - 1)); touch "$SHIM/issue-state.fail"; run_cli
+assert_eq "$rc|$(rec outcome)" "1|needs-you" "QFF_RETRY_MISSES=1: the first miss hands over, exit 1"
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=retry given up: issue unavailable (1 passes)" "QFF_RETRY_MISSES=1: summary"
+assert_not_contains "$(flog)" "the retry keeps waiting" "QFF_RETRY_MISSES=1: no 'keeps waiting' line"
+cli_reset; CLI_ENV=(QFF_RETRY_MISSES=5); waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 misses=3
+touch "$SHIM/issue-state.fail"; run_cli
+assert_eq "$rc|$(rec outcome)|$(rec misses)" "1|retry|4" "QFF_RETRY_MISSES=5: the fourth miss still waits"
+assert_contains "$(flog)" "(miss 4 of 5)" "QFF_RETRY_MISSES=5: ... logged against the knob"
+
+# Review Focus 2: the count is never trusted as a number.
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 misses=abc
+touch "$SHIM/issue-state.fail"; run_cli
+assert_eq "$rc|$(rec outcome)|$(rec misses)" "1|retry|1" "RF2: misses=abc counts as 0 -> one miss makes 1"
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 misses=08
+touch "$SHIM/issue-state.fail"; run_cli
+assert_eq "$rc|$(rec outcome)" "1|needs-you" "RF2: misses=08 reads as 8 (never octal) -> 9 of 3, handed over, exit 1"
+assert_eq "$(logf cli.err)" "" "RF2: ... and bash reports no arithmetic error"
+# The record can't be written at a miss: logged, the pass fails as any miss.
+cli_reset; waiting_retry 1 $((WNOW - 1)); touch "$SHIM/issue-state.fail"
+chmod 555 "$QFF_STATE_DIR/runs"; run_cli; chmod 755 "$QFF_STATE_DIR/runs"
+assert_eq "$rc|$(rec outcome)|$(rec misses)" "1|retry|" "miss, record unwritable: exit 1, still waiting, nothing counted"
+assert_contains "$(flog)" "$P $EM run record update failed" "miss, record unwritable: logged"
+assert_contains "$(flog)" "$P $EM issue unavailable, the retry keeps waiting (miss 1 of 3)" "miss, record unwritable: ... with the miss line"
+
+# Review Focus 3: a give-up at the re-read hands over with the record's
+# fields as they are; a session id that is no UUID opens no tmux session.
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 session_id=nope
+touch "$SHIM/issue-state.fail"; run_cli; run_cli; run_cli
+assert_eq "$rc|$(rec outcome)" "1|needs-you" "RF3: bad session id, three misses -> handed over"
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=retry given up: issue unavailable (3 passes)" "RF3: ... as a wait given up (the issue was never read)"
+assert_eq "$(notified)" "1" "RF3: one notification"
+assert_eq "$(logf s.log)" "" "RF3: no tmux on a bad session id"
+
+# --issue naming the waiting issue counts a miss like any pass.
+cli_reset; waiting_retry 1 $((WNOW + 600)); touch "$SHIM/issue-state.fail"; run_cli --issue martinciu/ccpulse#547
+assert_eq "$rc|$(rec outcome)|$(rec misses)" "1|retry|1" "--issue the waiting issue, unreachable: a miss, exit 1"
+
+# A dropped retry leaves nothing behind for a fresh claim made later in the
+# same pass: not its PR in the comment, not its session in tmux. (The owner
+# took factory:retry off and quick-fix is still on; the claim's lock fails, so
+# the pass hands over before it has a branch, a session or a PR of its own.)
+cli_reset; waiting_retry 1 $((WNOW + 600)); qff_record_write martinciu/ccpulse 547 pr=12
+printf '%s' '{"state":"OPEN","labels":[]}' >"$SHIM/issue-state-547.json"; live_547 OPEN quick-fix
+touch "$SHIM/lock.fail"; run_cli
+assert_contains "$(flog)" "reason=retry dropped: label removed" "drop, then a claim: the retry is dropped"
+assert_contains "$(logf gh.log)" "--add-label factory:working" "drop, then a claim: the same pass claims the issue afresh"
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=lock failed" "drop, then a claim: ... and hands it over before a run"
+assert_contains "$(comments)" "quickfix-factory: lock failed" "drop, then a claim: the hand-over's comment"
+assert_not_contains "$(comments)" "pull/12" "drop, then a claim: the dropped record's PR is not linked"
+assert_eq "$(logf s.log)" "" "drop, then a claim: no tmux session from the dropped record"
+assert_eq "$(rec pr)|$(rec session_id)|$(rec branch)" "||" "drop, then a claim: the fresh claim's record starts empty"
+
 # ── the issue lock while a retry waits (#486) ──
 LOCK_READ="api repos/martinciu/ccpulse/issues/547 --jq .locked"
 

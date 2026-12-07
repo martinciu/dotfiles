@@ -14,7 +14,7 @@
 #         3. a retry waiting since an infrastructure failure (factory:retry)
 #            comes before the queue, which isn't read while one waits:
 #            --issue naming another issue is refused (exit 0), naming it
-#            makes it due now; the issue is re-read (unreadable: exit 1);
+#            makes it due now; the issue is re-read (unreadable: a miss);
 #            closed or factory:retry removed → the retry is dropped (record
 #            needs-you, the issue unlocked, a summary line), then the next
 #            waiting retry, or step 4 once none waits; still
@@ -26,13 +26,18 @@
 #            the wait goes to the owner), the PR an earlier attempt recorded
 #            included (untrusted → factory:needs-you), the
 #            re-claim (the labels checked first, as for a fresh claim:
-#            unavailable → exit 1; factory:working on, factory:retry off, a
+#            unavailable → a miss; factory:working on, factory:retry off, a
 #            runs.log `resume` line, never a cap slot; factory:working can't
-#            be added → exit 1; the `resume` line can't be written →
+#            be added → a miss; the `resume` line can't be written →
 #            factory:needs-you, exit 1) and claude -p --resume <session>
 #            "/mc:factory <n> resume" in the claim's worktree, under the
-#            alarm, judged and handed off as in steps 8-10. Every way through
-#            ends the pass but a drop;
+#            alarm, judged and handed off as in steps 8-10. A miss is counted
+#            in the run record and ends the pass, exit 1, the retry still
+#            waiting; QFF_RETRY_MISSES misses in a row (default 3) end the
+#            wait instead: factory:needs-you ("retry given up: …"), exit 1.
+#            The count starts over when a pass reaches the cooldown line or
+#            re-claims the issue (a quota skip leaves it as it is). Every way
+#            through ends the pass but a drop;
 #         4. the oldest eligible issue (or the one --issue names: the search
 #            is skipped, the skip reasons are not);
 #         5. the quota check, once there is an issue to claim: ccpulse's 7-day
@@ -111,7 +116,8 @@
 # 1 the factory itself failed (a bad QFF_* knob, a failed orphan search or
 # queue search, a quota check that can't read ccpulse, a run record that
 # can't be written, a waiting retry's issue that can't be re-read or
-# re-claimed, ...);
+# re-claimed (each such pass is a miss; the QFF_RETRY_MISSES-th in a row hands
+# the issue to the owner and still exits 1), ...);
 # 2 usage. `install` exits 1 while a pass holds the lock. `status` and `report`
 # exit 0 ok, 1 when a source they need can't be read (one line on stderr, nothing
 # on stdout), 2 usage.
@@ -725,13 +731,41 @@ finish_pass() {
   exit 0
 }
 
+# A miss: a pass that couldn't reach its waiting retry (the pass globals repo
+# n), for <what> = "issue unavailable" (the re-read), "labels unavailable" or
+# "re-claim failed" (the re-claim). Miss k is the record's misses + 1 (anything
+# but a number counts as 0). Below QFF_RETRY_MISSES the retry keeps waiting:
+# the record gets misses=k (a failed write is logged; the pass fails either
+# way), one log line with the count, exit 1. At the bound the wait is given
+# up: needs-you "retry given up: <what> (<M> passes)", holding factory:retry,
+# through finish_pass, which exits 1 (internal: it is the factory that
+# couldn't reach the issue). That is the usual hand-over, as far as the issue
+# can be reached: the label, the comment, tmux on the record's session, one
+# notification. Never returns.
+retry_miss() {
+  local what="$1" k
+  k=$(qff_record_get "$repo" "$n" misses) || k=""
+  if [[ ! $k =~ ^[0-9]+$ ]]; then k=0; fi
+  k=$((10#$k + 1))
+  if ((k < QFF_RETRY_MISSES)); then
+    record misses="$k"
+    qff_log "pass: $repo#$n — $what, the retry keeps waiting (miss $k of $QFF_RETRY_MISSES)"
+    exit 1
+  fi
+  internal=1 outcome=needs-you reason="retry given up: $what ($QFF_RETRY_MISSES passes)" held=factory:retry
+  finish_pass
+}
+
 # The waiting retry: an issue an infrastructure failure released into
 # factory:retry, for <pending> (qff_retry_pending's line; only its repo and n
 # are used: read would collapse an empty field, so the rest comes from the
 # run record). It runs before the queue, which isn't read while a retry waits.
 #   1. --issue naming another issue → refused, exit 0; naming this one → due
 #      now (case-insensitive repo, as GitHub's);
-#   2. the issue re-read: unreadable → exit 1, the retry keeps waiting;
+#   2. the issue re-read (the record's fields are read first, so a wait given
+#      up here hands over with its checkout, branch, session and PR):
+#      unreadable → a miss (retry_miss): exit 1, the retry keeps waiting, or,
+#      at the QFF_RETRY_MISSES-th miss in a row, needs-you and exit 1;
 #      closed, or open without factory:retry (the owner removed it) → the
 #      retry is dropped: record needs-you (so the janitor cleans up once a PR
 #      merges), the factory's lock taken off (the issue stayed locked while
@@ -745,27 +779,37 @@ finish_pass() {
 #   3. a record it can't resume from (retry_at not a number, session_id not a
 #      UUID, no absolute worktree) or a worktree that's gone → needs-you now
 #      (no cooldown for a run that can't happen);
-#   4. before retry_at → one cooldown line, exit 0;
-#   5. the quota check (a skip leaves it waiting), then the trust checks
-#      (untrusted_reason: the issue, and the record's PR when it has one, a
-#      comment or review on it during the cooldown included): untrusted
-#      input → needs-you;
+#   4. before retry_at → one cooldown line, exit 0 (the issue was reached: a
+#      count of misses is cleared, the one time this step writes the record;
+#      a clear that fails → exit 1);
+#   5. the quota check (a skip leaves it waiting, its misses as they are),
+#      then the trust checks (untrusted_reason: the issue, and the record's PR
+#      when it has one, a comment or review on it during the cooldown
+#      included): untrusted input → needs-you;
 #   6. the re-claim: the labels checked first (ensure_labels, as for a fresh
-#      claim; unavailable → exit 1, the retry keeps waiting), factory:working
-#      on (fails → exit 1, nothing claimed), then factory:retry off, a
-#      `resume` line in runs.log (never a cap slot; can't be written →
-#      needs-you, exit 1: the issue is locked, so the pass must not end
-#      there), record running (can't → needs-you, as for a fresh claim);
+#      claim; unavailable → a miss, as in 2), factory:working on (fails → a
+#      miss, nothing claimed), then factory:retry off, a `resume` line in
+#      runs.log (never a cap slot; can't be written → needs-you, exit 1: the
+#      issue is locked, so the pass must not end there), record running, the
+#      misses cleared with it (can't → needs-you, as for a fresh claim);
 #   7. claude -p --resume <session> "/mc:factory <n> resume" in the record's
 #      worktree, under the alarm, into <runbase>.r<k>.json / .err (k: this
 #      claim's resume lines in runs.log, this one included); a different UUID
 #      session_id in its JSON is recorded; then judge_run and the hand-off of
 #      a first run.
-# A needs-you from 2-5 holds factory:retry (it comes off once
-# factory:needs-you is on); every hand-off ends the pass (finish_pass): only
-# a drop returns.
+# A needs-you from 2-5, like a wait given up in 6, holds factory:retry (it
+# comes off once factory:needs-you is on); every hand-off ends the pass
+# (finish_pass): only a drop returns, and by then none of the record's fields
+# has reached the pass globals (they become the pass's only past the drop), so
+# the claim that may follow in the same pass carries nothing of this record.
+# Misses count in a row, whatever their kind (2 and 6 share one count, in the
+# run record): QFF_RETRY_MISSES of them end the wait in a needs-you hand-over,
+# "retry given up: <the last miss> (<M> passes)", exit 1. The count starts
+# over when a pass reaches the cooldown line (4) or re-claims the issue (6);
+# a quota skip (5) neither counts nor clears.
 resume_retry() {
-  local id rest raw live at att now hm max k rbase new due=0 out
+  local id rest raw live at att now hm max k rbase new due=0 out miss
+  local r_sid r_worktree r_checkout r_project r_branch r_bead r_started r_pr
   repo=${1%%$'\t'*} rest=${1#*$'\t'}
   n=${rest%%$'\t'*}
   id="$repo#$n"
@@ -778,6 +822,20 @@ resume_retry() {
     fi
     due=1
   fi
+
+  # The record's fields, read before the issue is: a wait given up at the
+  # re-read hands over with them. Into locals: they become the pass's only
+  # past the drop (below).
+  at=$(qff_record_get "$repo" "$n" retry_at) || at=""
+  att=$(qff_record_get "$repo" "$n" attempts) || att=""
+  r_sid=$(qff_record_get "$repo" "$n" session_id) || r_sid=""
+  r_worktree=$(qff_record_get "$repo" "$n" worktree) || r_worktree=""
+  r_checkout=$(qff_record_get "$repo" "$n" checkout) || r_checkout=""
+  r_project=$(qff_record_get "$repo" "$n" project) || r_project=""
+  r_branch=$(qff_record_get "$repo" "$n" branch) || r_branch=""
+  r_bead=$(qff_record_get "$repo" "$n" bead) || r_bead=""
+  r_started=$(qff_record_get "$repo" "$n" started) || r_started=""
+  r_pr=$(qff_record_get "$repo" "$n" pr) || r_pr=""
 
   raw=$(gh issue view "$n" -R "$repo" --json state,labels 2>/dev/null </dev/null) || raw=""
   live=$(jq -r -e 'if type == "object" and (.state | type) == "string" and (.labels | type) == "array"
@@ -804,24 +862,17 @@ resume_retry() {
     working)
       qff_log "pass: $id still factory:working — left to orphan recovery"
       exit 0 ;;
-    *)
-      qff_log "pass: $id — issue unavailable, the retry keeps waiting"
-      exit 1 ;;
+    *) ;;   # unreadable: a miss, counted below once the pass has the record's fields
   esac
 
   # Past the drop: the record's fields become the pass's (checkout, branch,
-  # session and PR for the hand-off; started names the run files).
-  at=$(qff_record_get "$repo" "$n" retry_at) || at=""
-  att=$(qff_record_get "$repo" "$n" attempts) || att=""
-  sid=$(qff_record_get "$repo" "$n" session_id) || sid=""
-  worktree=$(qff_record_get "$repo" "$n" worktree) || worktree=""
-  checkout=$(qff_record_get "$repo" "$n" checkout) || checkout=""
-  project=$(qff_record_get "$repo" "$n" project) || project=""
-  branch=$(qff_record_get "$repo" "$n" branch) || branch=""
-  bead=$(qff_record_get "$repo" "$n" bead) || bead=""
-  started=$(qff_record_get "$repo" "$n" started) || started=""
-  pr=$(qff_record_get "$repo" "$n" pr) || pr=""
+  # session and PR for the hand-off; started names the run files). Here and
+  # not earlier: a drop returns to a pass that may claim an issue afresh, and
+  # that claim's hand-over must not carry this record's PR or session.
+  sid=$r_sid worktree=$r_worktree checkout=$r_checkout project=$r_project
+  branch=$r_branch bead=$r_bead started=$r_started pr=$r_pr
   if [[ ! $pr =~ ^[0-9]+$ ]]; then pr=""; fi
+  if [[ $live != waiting ]]; then retry_miss "issue unavailable"; fi
   if [[ ! $at =~ ^[0-9]{1,15}$ ]] || ! _qff_uuid_ok "$sid" || [[ $worktree != /* ]]; then
     outcome=needs-you reason="retry record unreadable" held=factory:retry
     finish_pass
@@ -837,6 +888,12 @@ resume_retry() {
     max=$(qff_retry_max)
     hm=$(date -r "$((10#$at))" +%H:%M 2>/dev/null) || hm="?"
     qff_log "pass: cooldown until $hm — $id resumes then (attempt $((10#$att + 1)) of $max)"
+    # The issue was reached: the misses in a row start over. Written only when
+    # there is a count, so a cooldown pass with none leaves the record alone;
+    # a count that can't be cleared is the factory failing (record: exit 1).
+    miss=$(qff_record_get "$repo" "$n" misses) || miss=""
+    if [[ -n $miss ]]; then record misses=; fi
+    if ((internal)); then exit 1; fi
     exit 0
   fi
 
@@ -849,13 +906,9 @@ resume_retry() {
   # The re-claim: labels first (as for a fresh claim), then factory:working,
   # so a pass dying in between leaves the issue to orphan recovery as any run
   # would.
-  if ! ensure_labels "$repo"; then
-    qff_log "pass: $id — labels unavailable, the retry keeps waiting"
-    exit 1
-  fi
+  if ! ensure_labels "$repo"; then retry_miss "labels unavailable"; fi
   if ! gh issue edit "$n" -R "$repo" --add-label factory:working >/dev/null 2>&1 </dev/null; then
-    qff_log "pass: $id — re-claim failed, the retry keeps waiting"
-    exit 1
+    retry_miss "re-claim failed"
   fi
   held=factory:working
   if ! gh issue edit "$n" -R "$repo" --remove-label factory:retry >/dev/null 2>&1 </dev/null; then
@@ -870,7 +923,8 @@ resume_retry() {
     outcome=needs-you reason="runs.log unavailable"
     finish_pass
   fi
-  record outcome=running
+  # Re-claimed: the misses in a row start over with it.
+  record outcome=running misses=
   if ((internal)); then
     outcome=needs-you reason="run record unavailable"
     finish_pass
