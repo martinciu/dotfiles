@@ -154,6 +154,16 @@ fi
 #                       → $SHIM/reviews-<pr>.json as is, else [] (reviews.fail)
 #        repo view <repo> --json visibility --jq .visibility
 #                       → $SHIM/visibility, else PUBLIC (visibility.fail)
+#        api repos/<repo>/issues/<n> --jq .locked (the lock state, printed as is)
+#                       → $SHIM/locked-<n>, else $SHIM/locked (the world's
+#                          default, like issue-state.json), else false
+#                          (locked.fail)
+#        api repos/<repo>/issues/<n>/lock -X PUT
+#                       → writes true to $SHIM/locked-<n> (lock.fail; lock.noop
+#                          succeeds without changing the state)
+#        api repos/<repo>/issues/<n>/lock -X DELETE
+#                       → writes false to $SHIM/locked-<n> (unlock.fail;
+#                          unlock.noop succeeds without changing the state)
 #        anything else  → exit 99 (extend the shim when a task needs more)
 #   sesh list -c -j     → $SHIM/sesh.json              (sesh.fail)
 #   bd -C <dir> status  → exit 0 unless <dir> is listed in $SHIM/bd.fail
@@ -337,6 +347,25 @@ case "$1 $2" in
                    if [ -f "$d/comments-$n.json" ]; then cat "$d/comments-$n.json"
                    elif [ -f "$d/comments.json" ]; then cat "$d/comments.json"
                    else echo '[]'; fi ;;
+  "api repos/"*/issues/*/lock)
+                   n=${2%/lock}; n=${n##*/}
+                   case $A in
+                     *" -X PUT "*)    [ -e "$d/lock.fail" ] && die "HTTP 403"
+                                      [ -e "$d/lock.noop" ] || echo true >"$d/locked-$n" ;;
+                     *" -X DELETE "*) [ -e "$d/unlock.fail" ] && die "HTTP 403"
+                                      [ -e "$d/unlock.noop" ] || echo false >"$d/locked-$n" ;;
+                     *) echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
+                   esac ;;
+  "api repos/"*/issues/*)
+                   case $A in
+                     *" --jq .locked "*) ;;
+                     *) echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
+                   esac
+                   [ -e "$d/locked.fail" ] && die "HTTP 502"
+                   n=${2##*/}
+                   if [ -f "$d/locked-$n" ]; then cat "$d/locked-$n"
+                   elif [ -f "$d/locked" ]; then cat "$d/locked"
+                   else echo false; fi ;;
   *)               echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
 esac
 SHIM
@@ -1661,7 +1690,8 @@ clear_fixtures() {
     "${SHIM:?}"/issue-live-*.json "${SHIM:?}/repo-name" "${SHIM:?}/gh.hook" \
     "${SHIM:?}/repo-name.rc" "${SHIM:?}/issue-state.rc" \
     "${SHIM:?}"/review-comments*.json "${SHIM:?}"/reviews*.json "${SHIM:?}/visibility" \
-    "${SHIM:?}/ccpulse.json" "${SHIM:?}/ccpulse.out" "${SHIM:?}/ccpulse.sleep" "${SHIM:?}/ccpulse.fork"
+    "${SHIM:?}/ccpulse.json" "${SHIM:?}/ccpulse.out" "${SHIM:?}/ccpulse.sleep" "${SHIM:?}/ccpulse.fork" \
+    "${SHIM:?}"/locked-* "${SHIM:?}"/*.noop "${SHIM:?}/rec-at-put.json"
 }
 # claimed_issue → the world's default live issue: open, a claimed quick-fix
 # (what the gate re-reads); per-issue issue-state-<n>.json still wins.
@@ -2058,6 +2088,17 @@ assert_eq "$(logf s.log)" "" "orphans: retry recorded -> no tmux resume"
 assert_eq "$(qff_record_get martinciu/ccpulse 547 outcome)" "retry" "orphans: retry recorded -> the record stays retry"
 assert_contains "$(flog)" "orphan martinciu/ccpulse#547: retry recorded $EM factory:working removed" "orphans: ... logged"
 
+# A recorded retry keeps its lock: only factory:working comes off.
+clear_fixtures; rm -rf "${QFF_STATE_DIR:?}"; orphan_547
+printf '%s' '{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:working"},{"name":"factory:retry"}]}' >"$SHIM/issue-state-547.json"
+qff_record_write martinciu/ccpulse 547 checkout="$OCO" branch=547-fix session_id="$SID" outcome=retry attempts=1 retry_at=100 locked=1
+echo true >"$SHIM/locked-547"; reset_logs
+qff_recover_orphans >/dev/null
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "orphans: retry recorded + locked -> factory:working removed"
+assert_not_contains "$(logf gh.log)" "/lock" "orphans: ... the waiting retry keeps its lock"
+assert_eq "$(cat "$SHIM/locked-547")|$(qff_record_get martinciu/ccpulse 547 locked)" "true|1" "orphans: ... locked on GitHub and in the record"
+qff_record_write martinciu/ccpulse 547 locked=; rm -f "$SHIM/locked-547"   # the next case predates the lock: its record has none
+
 # Record says retry but the issue has no factory:retry: today's hand-off.
 orphan_547
 reset_logs
@@ -2100,11 +2141,60 @@ printf '[]' >"$SHIM/working.json"; reset_logs
 out=$(qff_recover_orphans); rc=$?
 assert_eq "$rc:$(grep -vc '^search issues' "$SHIM/gh.log")" "0:0" "orphans: none -> rc 0, nothing else asked"
 
+# The factory's lock comes off with factory:working.
+orphan_lock() {   # → a dead pass that had locked #547
+  clear_fixtures; rm -rf "${QFF_STATE_DIR:?}"; orphan_547; echo true >"$SHIM/locked-547"
+  qff_record_write martinciu/ccpulse 547 checkout="$OCO" project=ccpulse branch=547-fix \
+    session_id="$SID" pr=12 started=1764800000 outcome=running locked=1
+  reset_logs
+}
+ODEL="api repos/martinciu/ccpulse/issues/547/lock -X DELETE"
+
+orphan_lock; qff_recover_orphans >/dev/null
+assert_eq "$(cat "$SHIM/locked-547")" "false" "orphans: a dead pass's lock is removed"
+assert_order "orphans: told first, then unlocked, then factory:working off" \
+  "--add-label factory:needs-you" "$ODEL" "--remove-label factory:working"
+assert_eq "$(qff_record_get martinciu/ccpulse 547 locked)" "" "orphans: ... locked is cleared in the record"
+
+orphan_lock; touch "$SHIM/unlock.fail"; qff_recover_orphans >/dev/null
+assert_not_contains "$(logf gh.log)" "--remove-label factory:working" "orphans: the unlock fails -> factory:working stays"
+assert_contains "$(flog)" "orphan martinciu/ccpulse#547: unlock failed — factory:working kept, retried next pass" "orphans: ... logged"
+rm -f "$SHIM/unlock.fail"; reset_logs; qff_recover_orphans >/dev/null
+assert_eq "$(comment_line)" "" "orphans: the retry doesn't tell the owner twice"
+assert_eq "$(cat "$SHIM/locked-547")" "false" "orphans: ... it unlocks"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "orphans: ... and factory:working comes off"
+
+# The pass died after writing locked=1, before the lock landed.
+orphan_lock; echo false >"$SHIM/locked-547"; qff_recover_orphans >/dev/null
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "orphans: locked=1 on an issue that was never locked -> handed off all the same"
+assert_eq "$(qff_record_get martinciu/ccpulse 547 locked)" "" "orphans: ... locked cleared"
+
+# A lock that isn't the factory's.
+orphan_lock; qff_record_write martinciu/ccpulse 547 locked=; reset_logs; qff_recover_orphans >/dev/null
+assert_not_contains "$(logf gh.log)" "/lock" "orphans: a record without locked=1 -> the issue's lock is left alone"
+assert_eq "$(cat "$SHIM/locked-547")" "true" "orphans: ... it stays locked"
+clear_fixtures; rm -rf "${QFF_STATE_DIR:?}"; orphan_547; echo true >"$SHIM/locked-547"; reset_logs
+qff_recover_orphans >/dev/null
+assert_not_contains "$(logf gh.log)" "/lock" "orphans: no record at all -> the lock is left alone"
+
+# Already merged: unlock, then the label and the record go.
+orphan_lock
+printf '%s' '{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:working"},{"name":"factory:merged"}]}' >"$SHIM/issue-state-547.json"
+qff_recover_orphans >/dev/null
+assert_order "orphans: already merged -> unlocked before factory:working is removed" "$ODEL" "--remove-label factory:working"
+assert_eq "$(cat "$SHIM/locked-547")" "false" "orphans: ... unlocked"
+orphan_lock; touch "$SHIM/unlock.fail"
+printf '%s' '{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:working"},{"name":"factory:merged"}]}' >"$SHIM/issue-state-547.json"
+qff_recover_orphans >/dev/null
+assert_contains "$(flog)" "orphan martinciu/ccpulse#547: already merged — unlock failed" "orphans: already merged + a failed unlock -> logged"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "orphans: ... the label comes off anyway"
+
 # ─── section: qff_merge_gate ────────────────
 echo
 echo "qff_merge_gate"
 
 new_world
+echo true >"$SHIM/locked"   # the pass locked the issue before the run; clear_fixtures keeps this
 claimed_issue
 QFF_MERGEABLE_WAIT=0
 GW=$(mk_repo "$T/gate" martinciu/ccpulse)     # stands in for the run's worktree
@@ -2434,6 +2524,17 @@ set_pr '.mergeable = "CONFLICTING"'; set_checks 1 '[{"bucket":"fail"}]'
 out=$(gate); assert_eq "$out" "checks fail" "gate: checks before mergeable"
 set_pr; set_checks 0 "$GREEN"
 
+# The issue must still be locked (the pass locked it before the run): the lock
+# is confirmed right before the thread is read again.
+echo false >"$SHIM/locked-547"; out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:issue unlocked" "gate: the issue is no longer locked -> 'issue unlocked'"
+rm -f "$SHIM/locked-547"; touch "$SHIM/locked.fail"; out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:lock unavailable" "gate: the lock state can't be read -> 'lock unavailable'"
+rm -f "$SHIM/locked.fail"; reset_logs; out=$(gate); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: a locked issue passes"
+assert_order "gate: the lock is confirmed before the thread is read again" \
+  "api repos/martinciu/ccpulse/issues/547 --jq .locked" "api repos/martinciu/ccpulse/issues/547/comments --paginate"
+
 set_comments 547 martinciu "claude[bot]"
 out=$(gate); rc=$?
 assert_eq "$rc:$out" "0:$GSHA" "gate: claude[bot] comment -> not a failure"
@@ -2446,6 +2547,9 @@ out=$(gate); rc=$?
 assert_eq "$rc:$out" "1:comment by unknown" "gate: a comment with an empty login -> 'comment by unknown'"
 set_pr '.mergeable = "CONFLICTING"'; set_comments 547 bob
 out=$(gate); assert_eq "$out" "mergeable CONFLICTING" "gate: mergeable before comments"
+echo false >"$SHIM/locked-547"
+out=$(gate); assert_eq "$out" "mergeable CONFLICTING" "gate: mergeable before the lock"
+rm -f "$SHIM/locked-547"
 set_pr
 touch "$SHIM/comments.fail"
 out=$(gate); rc=$?
@@ -3011,6 +3115,75 @@ assert_eq "$rc" "0" "janitor: several records, one unreadable -> rc 0"
 assert_true "janitor: ... the merged one is cleaned up" [ ! -e "$JREC" ]
 assert_contains "$(flog)" "unreadable record" "janitor: ... the unreadable one is logged"
 
+# The factory's own lock comes off before the record goes.
+JDEL="api repos/martinciu/ccpulse/issues/547/lock -X DELETE"
+fresh_jan; qff_janitor
+assert_not_contains "$(logf gh.log)" "/lock" "janitor: a record without locked=1 -> no unlock"
+fresh_jan; qff_record_write martinciu/ccpulse 547 locked=1; echo true >"$SHIM/locked-547"; reset_logs; qff_janitor
+assert_contains "$(logf gh.log)" "$JDEL" "janitor: a record that still says locked=1 -> unlocked before it is deleted"
+assert_eq "$(cat "$SHIM/locked-547")" "false" "janitor: ... the issue is unlocked"
+assert_true "janitor: ... and the record is gone" test ! -e "$JREC"
+# The unlock keeps failing.
+fresh_jan; qff_record_write martinciu/ccpulse 547 locked=1; echo true >"$SHIM/locked-547"; touch "$SHIM/unlock.fail"; reset_logs; qff_janitor
+assert_contains "$(flog)" "janitor: martinciu/ccpulse#547 — unlock failed" "janitor: the unlock fails -> logged"
+assert_true "janitor: ... the record is deleted all the same (never stuck)" test ! -e "$JREC"
+
+# A leftover lock is retried from the record, before anything else.
+jan_locked() {   # jan_locked <outcome> → fresh_jan's record at <outcome>, still saying locked=1, on a locked issue
+  fresh_jan; qff_record_write martinciu/ccpulse 547 outcome="$1" locked=1; echo true >"$SHIM/locked-547"; reset_logs
+}
+
+# needs-you / ready: the owner was told, so the lock should be off, also when
+# the janitor otherwise leaves the record (here: a client is attached).
+jan_locked needs-you; attach ccpulse/547-fix; qff_janitor
+assert_eq "$(cat "$SHIM/locked-547")|$(qff_record_get martinciu/ccpulse 547 locked)" "false|" \
+  "janitor: a needs-you record that still says locked=1 -> unlocked, locked cleared"
+untouched "leftover lock + client attached"
+jan_locked ready; attach ccpulse/547-fix; qff_janitor
+assert_eq "$(cat "$SHIM/locked-547")" "false" "janitor: a ready record that still says locked=1 -> unlocked"
+jan_locked needs-you; attach ccpulse/547-fix; touch "$SHIM/unlock.fail"; qff_janitor
+assert_contains "$(flog)" "janitor: martinciu/ccpulse#547 — unlock failed" "janitor: the unlock of a leftover lock fails -> logged"
+assert_eq "$(qff_record_get martinciu/ccpulse 547 locked)" "1" "janitor: ... locked=1 stays for the next pass"
+jan_locked needs-you; touch "$SHIM/unlock.fail"; qff_janitor
+assert_eq "$(grep -c -- "$JDEL" "$SHIM/gh.log")" "1" "janitor: one unlock attempt per record per pass, also on the way to the delete"
+assert_true "janitor: ... and the record is still deleted" test ! -e "$JREC"
+
+# A pass died after the merge. The record is still "running", the issue closed
+# and locked, and nothing else looks at a closed issue.
+jan_locked running
+printf '%s' '{"state":"CLOSED","labels":[{"name":"factory:working"},{"name":"factory:merged"}]}' >"$SHIM/issue-state-547.json"
+qff_janitor
+assert_eq "$(cat "$SHIM/locked-547")|$(qff_record_get martinciu/ccpulse 547 locked)" "false|" \
+  "janitor: a dead pass's record on a closed issue -> unlocked, locked cleared"
+untouched "dead pass, closed issue"
+reset_logs; qff_janitor
+assert_not_contains "$(logf gh.log)" "issue view 547" "janitor: ... and the issue is never asked about again"
+
+# Locks that aren't the janitor's to remove.
+jan_locked running
+printf '%s' '{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:working"}]}' >"$SHIM/issue-state-547.json"
+qff_janitor
+assert_not_contains "$(logf gh.log)" "/lock" "janitor: a dead pass's record on an open issue -> left to orphan recovery"
+assert_eq "$(cat "$SHIM/locked-547")" "true" "janitor: ... it stays locked"
+jan_locked retry; qff_record_write martinciu/ccpulse 547 attempts=1 retry_at=100; reset_logs; qff_janitor
+assert_not_contains "$(logf gh.log)" "/lock" "janitor: a waiting retry keeps its lock"
+assert_not_contains "$(logf gh.log)" "issue view 547" "janitor: ... its issue isn't even read"
+assert_eq "$(cat "$SHIM/locked-547")|$(qff_record_get martinciu/ccpulse 547 locked)" "true|1" "janitor: ... locked on GitHub and in the record"
+jan_locked running; touch "$SHIM/issue-state.fail"; qff_janitor; rm -f "$SHIM/issue-state.fail"
+assert_not_contains "$(logf gh.log)" "/lock" "janitor: the issue can't be read -> nothing unlocked blind"
+assert_contains "$(flog)" "janitor: martinciu/ccpulse#547 — issue unreadable, lock left for the next pass" "janitor: ... logged"
+# A state that is neither OPEN nor CLOSED is no answer either: fail closed.
+jan_locked running
+printf '%s' '{"state":"open","labels":[]}' >"$SHIM/issue-state-547.json"
+qff_janitor
+assert_not_contains "$(logf gh.log)" "/lock" "janitor: an issue state that is neither OPEN nor CLOSED -> nothing unlocked"
+assert_eq "$(cat "$SHIM/locked-547")|$(qff_record_get martinciu/ccpulse 547 locked)" "true|1" \
+  "janitor: ... still locked on GitHub and in the record"
+assert_contains "$(flog)" "janitor: martinciu/ccpulse#547 — issue unreadable, lock left for the next pass" \
+  "janitor: ... logged as unreadable"
+fresh_jan; qff_record_write martinciu/ccpulse 547 outcome=running; reset_logs; qff_janitor
+assert_not_contains "$(logf gh.log)" "issue view 547" "janitor: a dead pass's record without locked=1 -> the issue isn't read"
+
 # ─── section: strict mode for the outcome functions ──
 echo
 echo "strict mode / call shapes (gate, merge, outcomes, janitor)"
@@ -3049,6 +3222,7 @@ echo end
 CHILD
 
 new_world
+echo true >"$SHIM/locked"   # the pass locked the issue before the run; clear_fixtures keeps this
 claimed_issue
 QFF_MERGEABLE_WAIT=0
 SW=$(mk_repo "$T/strictops" martinciu/ccpulse)
@@ -3860,6 +4034,145 @@ assert_contains "$(logf gh.log)" "--add-label factory:ready" "pass: paused befor
 assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=ready rc=0 reason=paused before merge" "pass: ... reason 'paused before merge'"
 rm -f "$SHIM/gh.hook"
 
+# ── the issue lock ──
+# between <a> <b> → the calls logged after the first line containing <a>, up
+# to the first later line containing <b>.
+between() { awk -v a="$1" -v b="$2" 'on && index($0, b) {exit} on {print} !on && index($0, a) {on=1}' "$SHIM/calls.log"; }
+LOCK_PUT="api repos/martinciu/ccpulse/issues/547/lock -X PUT"
+LOCK_DEL="api repos/martinciu/ccpulse/issues/547/lock -X DELETE"
+# after_claim <shell code> → runs once, right after the claim's label call.
+after_claim() {
+  printf '#!/opt/homebrew/bin/bash\ncase " $* " in *" --add-label factory:working "*) %s ;; esac\n' "$1" >"$SHIM/gh.hook"
+  chmod +x "$SHIM/gh.hook"
+}
+
+cli_reset
+run_cli
+assert_eq "$rc" "0" "lock: a clean merge-ready pass -> exit 0"
+assert_order "lock: the claim, then the lock, then the run" \
+  "--add-label factory:working" "$LOCK_PUT" "claude -p"
+mid=$(between "$LOCK_PUT" "claude -p")
+assert_contains "$mid" "api repos/martinciu/ccpulse/issues/547/comments --paginate" "lock: the comments are checked again with the lock on, before the run"
+assert_contains "$mid" "api graphql" "lock: ... and the edit history"
+assert_not_contains "$(between "--add-label factory:working" "$LOCK_PUT")" "issue view 547 --json title,body,url" \
+  "lock: nothing is prepared before the lock is on"
+assert_contains "$(summary)" "outcome=merged" "lock: ... the pass still merges"
+assert_eq "$(cat "$SHIM/locked-547")" "false" "lock: after a merge the issue is unlocked again"
+assert_order "lock: the unlock comes before factory:working is removed" "$LOCK_DEL" "--remove-label factory:working"
+
+cli_reset
+set_comments 547 bob; mv "$SHIM/comments-547.json" "$SHIM/comments.after"
+after_claim "cp '$SHIM/comments.after' '$SHIM/comments-547.json'"
+run_cli
+assert_eq "$rc" "0" "lock: a comment lands between the claim and the lock -> exit 0"
+assert_contains "$(comments)" "quickfix-factory: untrusted input since claim: comment by bob" "lock: ... needs-you 'untrusted input since claim: comment by bob'"
+assert_eq "$(logf claude.log)" "" "lock: ... a comment before the lock: the run never starts"
+assert_not_contains "$(logf gh.log)" "--json title,body,url" "lock: ... no bead, no branch"
+assert_eq "$(logf wt.log)" "" "lock: ... no worktree"
+assert_eq "$(cat "$SHIM/locked-547")" "false" "lock: ... a comment before the lock: the issue is unlocked again"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "lock: ... a comment before the lock: factory:working removed"
+
+cli_reset
+set_graphql ".userContentEdits.nodes = [{editor: $(actor mallory)}]"; mv "$SHIM/graphql.json" "$SHIM/graphql.after"
+after_claim "cp '$SHIM/graphql.after' '$SHIM/graphql.json'"
+run_cli
+assert_contains "$(comments)" "untrusted input since claim: edited by mallory" "lock: an edit between the claim and the lock -> needs-you, no run"
+assert_eq "$(logf claude.log)" "" "lock: ... an edit before the lock: the run never starts"
+
+cli_reset; touch "$SHIM/lock.fail"
+run_cli
+assert_eq "$rc" "0" "lock: the lock call fails -> exit 0"
+assert_contains "$(comments)" "quickfix-factory: lock failed" "lock: ... needs-you 'lock failed'"
+assert_eq "$(logf claude.log)" "" "lock: ... no run without a lock"
+assert_eq "$(cat "$SHIM/locked-547")" "false" "lock: ... the unlock still runs after a failed lock call"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "lock: ... and factory:working comes off after a failed lock"
+
+cli_reset; touch "$SHIM/locked.fail"
+run_cli
+assert_contains "$(comments)" "quickfix-factory: lock unavailable" "lock: the lock state can't be read -> needs-you 'lock unavailable'"
+assert_eq "$(logf claude.log)" "" "lock: ... no run"
+assert_not_contains "$(logf gh.log)" "/lock" "lock: ... nothing locked or unlocked blind"
+
+cli_reset; echo true >"$SHIM/locked-547"   # the owner locked it by hand
+run_cli
+assert_contains "$(summary)" "outcome=merged" "lock: an issue the owner had locked -> the pass runs and merges"
+assert_not_contains "$(logf gh.log)" "/lock" "lock: ... the factory neither locks nor unlocks it"
+assert_eq "$(cat "$SHIM/locked-547")" "true" "lock: ... it stays locked"
+
+# A lock an earlier failed unlock left is still the factory's: the claim's
+# record line has no locked=, so the leftover locked=1 survives the claim
+# and the pass that claims the issue again takes the lock off at its end.
+cli_reset
+qff_record_write martinciu/ccpulse 547 outcome=running locked=1; echo true >"$SHIM/locked-547"
+run_cli
+assert_contains "$(summary)" "outcome=merged" "lock: a leftover locked=1 from an earlier claim -> the pass runs and merges"
+assert_not_contains "$(logf gh.log)" "-X PUT" "lock: ... it doesn't lock the issue again"
+assert_eq "$(cat "$SHIM/locked-547")" "false" "lock: ... and takes the leftover lock off at its end"
+
+cli_reset; claude_says $'stuck\nFACTORY: stopped — Step 3: no idea'; touch "$SHIM/unlock.fail"
+run_cli
+assert_eq "$rc" "0" "lock: the unlock fails on a needs-you hand-off -> exit 0"
+assert_contains "$(logf gh.log)" "--add-label factory:needs-you" "lock: ... the owner is still told"
+assert_not_contains "$(logf gh.log)" "--remove-label factory:working" "lock: ... factory:working stays, so the next pass retries the unlock"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 — unlock failed; factory:working kept for the next pass" "lock: ... and it is logged"
+assert_not_contains "$(flog)" "not added; factory:working kept" "lock: ... not as a failed label"
+assert_eq "$(rec locked)" "1" "lock: ... the record still says locked=1"
+
+# The unlock doesn't wait for the hand-off label: when factory:needs-you
+# can't be added, the issue is unlocked all the same, and factory:working
+# stays for the label's sake only.
+cli_reset; claude_says $'stuck\nFACTORY: stopped — Step 3: no idea'; touch "$SHIM/add-label.factory:needs-you.fail"
+run_cli
+assert_eq "$(cat "$SHIM/locked-547")|$(rec locked)" "false|" "lock: the hand-off label can't be added -> unlocked all the same, locked cleared"
+assert_not_contains "$(logf gh.log)" "--remove-label factory:working" "lock: ... factory:working stays for the label"
+assert_contains "$(flog)" "factory:needs-you not added; factory:working kept for the next pass" "lock: ... logged as a failed label"
+assert_not_contains "$(flog)" "unlock failed" "lock: ... and not as a failed unlock"
+cli_reset; claude_says $'stuck\nFACTORY: stopped — Step 3: no idea'
+touch "$SHIM/add-label.factory:needs-you.fail" "$SHIM/unlock.fail"
+run_cli
+assert_contains "$(flog)" "factory:needs-you not added; factory:working kept for the next pass" "lock: the hand-off label and the unlock both fail -> the failed label is logged"
+assert_contains "$(flog)" "unlock failed; factory:working kept for the next pass" "lock: ... and so is the failed unlock"
+assert_eq "$(rec locked)" "1" "lock: ... and the record keeps locked=1"
+
+# A ready hand-off ends unlocked too.
+cli_reset
+run_cli --no-merge
+assert_contains "$(summary)" "outcome=ready" "lock: --no-merge -> a ready hand-off"
+assert_eq "$(cat "$SHIM/locked-547")|$(rec locked)" "false|" "lock: ... the issue is unlocked, locked cleared"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "lock: ... and factory:working comes off after a ready hand-off"
+
+cli_reset; touch "$SHIM/unlock.fail"
+run_cli
+assert_eq "$rc" "0" "lock: the unlock fails after a merge -> exit 0"
+assert_contains "$(summary)" "outcome=merged" "lock: ... the merge stands"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 — unlock failed after the merge" "lock: ... logged"
+assert_contains "$(logf osascript.args)" "merged, but the issue is still locked — unlock it by hand" "lock: ... and the owner is notified"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "lock: ... factory:working comes off"
+assert_order "lock: after a merge the unlock is tried before the record is deleted" "$LOCK_DEL" "--remove-label factory:working"
+
+# A step after the lock that would end the pass leaves the issue locked: the
+# worktree's temp file is the one that can fail (an unwritable TMPDIR).
+cli_reset; CLI_ENV=(TMPDIR="$T/no-such-dir")
+run_cli
+assert_eq "$rc" "0" "lock: the worktree's temp file can't be made -> exit 0"
+assert_contains "$(comments)" "quickfix-factory: worktree failed: no temp file" "lock: ... needs-you 'worktree failed: no temp file'"
+assert_eq "$(logf claude.log)" "" "lock: ... no temp file: the run never starts"
+assert_eq "$(cat "$SHIM/locked-547")" "false" "lock: ... no temp file: the issue is unlocked again"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "lock: ... no temp file: factory:working removed"
+
+# The lock is confirmed once more after the run, whatever the run said.
+cli_reset; during_run "echo false >'$SHIM/locked-547'"   # someone unlocks it mid-run
+run_cli
+assert_eq "$rc" "0" "lock: the issue is unlocked during the run -> exit 0"
+assert_contains "$(comments)" "quickfix-factory: untrusted input since claim: issue unlocked" "lock: ... needs-you 'untrusted input since claim: issue unlocked'"
+assert_not_contains "$(logf gh.log)" "pr merge" "lock: ... never merged, whatever the run said"
+
+cli_reset; during_run "touch '$SHIM/locked.fail'"
+run_cli
+assert_contains "$(comments)" "untrusted input since claim: lock unavailable" "lock: the lock can't be confirmed after the run -> needs-you"
+assert_not_contains "$(logf gh.log)" "pr merge" "lock: ... never merged"
+assert_not_contains "$(logf gh.log)" "--remove-label factory:working" "lock: ... and the unlock can't be confirmed either: factory:working stays"
+
 # ── the run stops ──
 cli_reset
 claude_says "FACTORY: stopped $EM Step 1: no usable sketch"
@@ -4372,11 +4685,13 @@ WAITING='{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:retry"}
 WNOW=$(date +%s)
 R1="$QFF_LOG_DIR/runs/$TODAY-martinciu__ccpulse-547.r1.json"
 # waiting_retry <attempts> <retry_at> → the record and the issue as a retry
-# hand-off leaves them.
+# hand-off leaves them: still locked by the factory (the record says so).
 waiting_retry() {
   qff_record_write martinciu/ccpulse 547 checkout="$CCO" project=ccpulse started="$(date +%s)" outcome=retry \
-    branch=547 bead=ccpulse-547 worktree="$CWT" session_id="$RSID" pr= attempts="$1" retry_at="$2" infra="$IR"
+    branch=547 bead=ccpulse-547 worktree="$CWT" session_id="$RSID" pr= attempts="$1" retry_at="$2" infra="$IR" \
+    locked=1
   printf '%s' "$WAITING" >"$SHIM/issue-state-547.json"
+  echo true >"$SHIM/locked-547"
 }
 # claimed_during_run → once the resume runs, GitHub shows the re-claim
 # (factory:working, factory:retry gone): what the merge gate re-reads.
@@ -4714,6 +5029,112 @@ assert_eq "$rc|$(rec outcome)" "1|retry" "RF4: issue view fails -> exit 1, still
 assert_eq "$(logf claude.log)" "" "RF4: no run"
 assert_not_contains "$(logf gh.log)" "issue edit" "RF4: nothing dropped or claimed"
 assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM issue unavailable" "RF4: logged"
+
+# ── the issue lock while a retry waits (#486) ──
+LOCK_READ="api repos/martinciu/ccpulse/issues/547 --jq .locked"
+
+# A retry hand-off keeps the lock, and the resume of that claim runs under it.
+cli_reset
+printf 1 >"$SHIM/claude.rc"; claude_says 'gave up' "$UNCH"
+run_cli
+assert_eq "$(rec outcome)|$(rec locked)" "retry|1" "lock+retry: a retry hand-off keeps locked=1 in the record"
+assert_eq "$(cat "$SHIM/locked-547")" "true" "lock+retry: ... and the issue stays locked"
+assert_not_contains "$(logf gh.log)" "$LOCK_DEL" "lock+retry: ... no unlock call"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "lock+retry: ... factory:working comes off as before"
+qff_record_write martinciu/ccpulse 547 retry_at=$(($(date +%s) - 1))
+printf '%s' "$WAITING" >"$SHIM/issue-state-547.json"; claimed_during_run
+rm -f "$SHIM/claude.rc"; claude_says $'resumed\nFACTORY: merge-ready PR #12'
+run_cli
+assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" "lock+retry: the resume of that claim merges"
+assert_contains "$(logf claude.log)" "[--resume]" "lock+retry: ... and it was a resume, not a new run"
+assert_eq "$(cat "$SHIM/locked-547")" "false" "lock+retry: ... and only then is the issue unlocked"
+assert_eq "$(grep -c -- '-X PUT' "$SHIM/gh.log")" "1" "lock+retry: one lock call for the whole claim"
+
+# Due and still locked: the lock is confirmed before the re-claim.
+cli_reset; waiting_retry 1 $((WNOW - 1)); claimed_during_run
+claude_says $'resumed\nFACTORY: merge-ready PR #12'
+run_cli
+assert_order "lock+retry: the lock is confirmed before the re-claim and the resume" \
+  "$LOCK_READ" "--add-label factory:working" "claude -p --resume"
+assert_not_contains "$(logf gh.log)" "$LOCK_PUT" "lock+retry: a resume doesn't lock again"
+assert_eq "$(cat "$SHIM/locked-547")" "false" "lock+retry: a resume that merges takes the lock off"
+
+# A resume that fails on infrastructure again waits again, still locked.
+cli_reset; waiting_retry 1 $((WNOW - 1))
+printf 1 >"$SHIM/claude.rc"; claude_says 'gave up again' "$UNCH"
+run_cli
+assert_eq "$(rec outcome)|$(rec attempts)|$(rec locked)" "retry|2|1" "lock+retry: a resume that fails again waits again, locked=1 kept"
+assert_eq "$(cat "$SHIM/locked-547")" "true" "lock+retry: ... the issue stays locked"
+assert_not_contains "$(logf gh.log)" "/lock" "lock+retry: ... no lock or unlock call in that pass"
+
+# Unlocked while it waited: the owner takes over, nothing resumes.
+cli_reset; waiting_retry 1 $((WNOW - 1)); echo false >"$SHIM/locked-547"
+run_cli
+assert_eq "$rc" "0" "lock+retry: unlocked during the wait -> exit 0"
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=untrusted input since claim: issue unlocked" \
+  "lock+retry: ... needs-you 'untrusted input since claim: issue unlocked'"
+assert_eq "$(logf claude.log)" "" "lock+retry: ... no resume after an unlock during the wait"
+assert_not_contains "$(logf gh.log)" "--add-label factory:working" "lock+retry: ... not re-claimed"
+assert_not_contains "$(logf gh.log)" "$LOCK_PUT" "lock+retry: ... and not locked again"
+cli_reset; waiting_retry 1 $((WNOW - 1)); touch "$SHIM/locked.fail"
+run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=untrusted input since claim: lock unavailable" \
+  "lock+retry: the lock can't be read before a resume -> needs-you"
+assert_eq "$(logf claude.log)" "" "lock+retry: ... no resume when the lock can't be read"
+
+# A waiting retry handed over before its resume gives the issue back unlocked.
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 worktree="$T/gone"
+run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=worktree missing" "lock+retry: a waiting retry handed over (worktree gone)"
+assert_eq "$(cat "$SHIM/locked-547")|$(rec locked)" "false|" "lock+retry: ... is unlocked, locked cleared"
+assert_order "lock+retry: ... told first, then unlocked, then factory:retry off" \
+  "--add-label factory:needs-you" "$LOCK_DEL" "--remove-label factory:retry"
+# ... and when that unlock fails there is no factory:working to keep.
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 worktree="$T/gone"; touch "$SHIM/unlock.fail"
+run_cli
+assert_eq "$rc" "0" "lock+retry: the unlock fails at a waiting retry's hand-off -> exit 0"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM unlock failed" "lock+retry: ... the failed unlock at the hand-off is logged"
+assert_not_contains "$(flog)" "factory:retry kept" "lock+retry: ... no label is kept for it"
+assert_contains "$(logf gh.log)" "--remove-label factory:retry" "lock+retry: ... factory:retry comes off"
+assert_eq "$(rec outcome)|$(rec locked)" "needs-you|1" "lock+retry: ... the handed-over record keeps locked=1 for the janitor"
+
+# A dropped retry is unlocked.
+cli_reset; waiting_retry 1 $((WNOW + 600))
+printf '%s' '{"state":"CLOSED","labels":[{"name":"factory:retry"}]}' >"$SHIM/issue-state-547.json"
+live_547 CLOSED factory:retry
+run_cli
+assert_contains "$(flog)" "reason=retry dropped: closed" "lock+retry: a closed waiting retry is dropped"
+assert_eq "$(cat "$SHIM/locked-547")|$(rec locked)" "false|" "lock+retry: ... and unlocked, locked cleared"
+assert_not_contains "$(logf gh.log)" "issue edit" "lock+retry: ... still no label touched"
+cli_reset; waiting_retry 1 $((WNOW + 600))
+printf '%s' '{"state":"OPEN","labels":[]}' >"$SHIM/issue-state-547.json"; live_547 OPEN
+run_cli
+assert_contains "$(flog)" "reason=retry dropped: label removed" "lock+retry: factory:retry removed by the owner -> dropped"
+assert_eq "$(cat "$SHIM/locked-547")|$(rec locked)" "false|" "lock+retry: ... and unlocked"
+cli_reset; waiting_retry 1 $((WNOW + 600)); touch "$SHIM/unlock.fail"
+printf '%s' '{"state":"CLOSED","labels":[{"name":"factory:retry"}]}' >"$SHIM/issue-state-547.json"
+live_547 CLOSED factory:retry
+run_cli
+assert_eq "$rc" "0" "lock+retry: the unlock fails at a drop -> exit 0"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM unlock failed" "lock+retry: ... the failed unlock at the drop is logged"
+assert_contains "$out" "$P outcome=needs-you rc=- reason=retry dropped: closed" "lock+retry: ... the drop's summary is still printed"
+assert_eq "$(rec outcome)|$(rec locked)" "needs-you|1" "lock+retry: ... the dropped record keeps locked=1 for the janitor"
+
+# The resume's runs.log line can't be written (a directory sits where the
+# file goes): the issue is locked and claimed again by then, so the pass
+# hands it over instead of ending there.
+cli_reset; waiting_retry 1 $((WNOW - 1)); claimed_during_run
+claude_says $'resumed\nFACTORY: merge-ready PR #12'
+mkdir -p "$QFF_LOG_DIR/runs.log"
+run_cli
+assert_eq "$rc" "1" "lock+retry: the resume line can't be written to runs.log -> exit 1"
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=runs.log unavailable" \
+  "lock+retry: ... needs-you 'runs.log unavailable'"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM runs.log not written" "lock+retry: ... and factory.log says why"
+assert_eq "$(logf claude.log)" "" "lock+retry: ... nothing is resumed without the runs.log line"
+assert_eq "$(cat "$SHIM/locked-547")|$(rec locked)" "false|" "lock+retry: ... the issue is unlocked in that pass, locked cleared"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "lock+retry: ... and factory:working comes off"
+assert_not_contains "$(logf cli.err)" "runs.log" "lock+retry: ... bash's own redirect error stays off stderr"
 
 # ── install ──
 cli_reset
@@ -6106,6 +6527,99 @@ else
 fi
 
 rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
+
+# ─── section: issue lock ────────────────────
+echo
+echo "issue lock"
+
+new_world
+LR=martinciu/ccpulse
+lr() { qff_lock_reason $LR 547; }
+lk() { qff_issue_lock $LR 547; }
+ul() { qff_issue_unlock $LR 547; }
+lstate() { cat "$SHIM/locked-547" 2>/dev/null; }
+lrec() { qff_record_get $LR 547 locked 2>/dev/null; }
+lworld() { clear_fixtures; reset_logs; rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"; }
+
+# qff_lock_reason
+out=$(lr); rc=$?
+assert_eq "$rc:$out" "1:issue unlocked" "lock reason: an unlocked issue -> 'issue unlocked'"
+assert_contains "$(logf gh.log)" "api repos/martinciu/ccpulse/issues/547 --jq .locked" "lock reason: reads .locked of the issue"
+echo true >"$SHIM/locked-547"; out=$(lr); rc=$?
+assert_eq "$rc:$out" "0:" "lock reason: a locked issue -> clean (rc 0, silent)"
+for bad in null '' 'True' '<html>'; do
+  printf '%s\n' "$bad" >"$SHIM/locked-547"; out=$(lr); rc=$?
+  assert_eq "$rc:$out" "1:lock unavailable" "lock reason: the answer '$bad' -> 'lock unavailable' (never locked)"
+done
+lworld; touch "$SHIM/locked.fail"; out=$(lr); rc=$?
+assert_eq "$rc:$out" "1:lock unavailable" "lock reason: the read fails -> 'lock unavailable'"
+lworld
+out=$(qff_lock_reason martinciu 547); rc=$?
+assert_eq "$rc:$out" "1:lock unavailable" "lock reason: a bad repo -> 'lock unavailable'"
+out=$(qff_lock_reason $LR 5x); rc=$?
+assert_eq "$rc:$out" "1:lock unavailable" "lock reason: a bad number -> 'lock unavailable'"
+assert_eq "$(logf gh.log)" "" "lock reason: bad arguments never reach gh"
+
+# qff_issue_lock
+lworld
+# The record must say locked=1 by the time the lock call is made.
+printf '#!/opt/homebrew/bin/bash\ncase " $* " in *" -X PUT "*) cp "%s" "%s" 2>/dev/null ;; esac\n' \
+  "$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json" "$SHIM/rec-at-put.json" >"$SHIM/gh.hook"; chmod +x "$SHIM/gh.hook"
+out=$(lk); rc=$?
+assert_eq "$rc:$out" "0:" "lock: an unlocked issue -> locked (rc 0, silent)"
+assert_eq "$(lstate)" "true" "lock: ... the issue is locked"
+assert_eq "$(lrec)" "1" "lock: ... the record says locked=1"
+assert_eq "$(jq -r .locked "$SHIM/rec-at-put.json" 2>/dev/null)" "1" "lock: the record is written before the lock call"
+assert_eq "$(grep -c -- '--jq .locked' "$SHIM/gh.log")" "2" "lock: the state is read before the call and read back after it"
+assert_contains "$(logf gh.log)" "api repos/martinciu/ccpulse/issues/547/lock -X PUT" "lock: PUT on the lock endpoint"
+lworld; echo true >"$SHIM/locked-547"; out=$(lk); rc=$?
+assert_eq "$rc:$out" "0:" "lock: an issue someone already locked -> rc 0"
+assert_not_contains "$(logf gh.log)" "/lock" "lock: ... no lock call"
+assert_eq "$(lrec)" "" "lock: ... and no locked=1 (the lock isn't the factory's)"
+lworld; touch "$SHIM/locked.fail"; out=$(lk); rc=$?
+assert_eq "$rc:$out" "1:lock unavailable" "lock: the state can't be read -> 'lock unavailable'"
+assert_not_contains "$(logf gh.log)" "/lock" "lock: ... nothing is locked blind"
+lworld; touch "$SHIM/lock.fail"; out=$(lk); rc=$?
+assert_eq "$rc:$out" "1:lock failed" "lock: the lock call fails -> 'lock failed'"
+assert_eq "$(lrec)" "1" "lock: ... locked=1 stays, so the unlock still runs"
+lworld; touch "$SHIM/lock.noop"; out=$(lk); rc=$?
+assert_eq "$rc:$out" "1:lock failed" "lock: the call succeeds but the issue still reads unlocked -> 'lock failed'"
+lworld; mkdir -p "$QFF_STATE_DIR"; : >"$QFF_STATE_DIR/runs"   # a file where the records dir goes
+out=$(lk 2>/dev/null); rc=$?
+assert_eq "$rc:$out" "1:lock failed" "lock: the record can't be written -> 'lock failed'"
+assert_not_contains "$(logf gh.log)" "/lock" "lock: ... and no lock nobody would remember"
+lworld
+out=$(qff_issue_lock martinciu 547); rc=$?
+assert_eq "$rc:$out" "1:lock unavailable" "lock: a bad repo -> 'lock unavailable'"
+
+# qff_issue_unlock
+lworld; echo true >"$SHIM/locked-547"; out=$(ul); rc=$?
+assert_eq "$rc:$out" "0:" "unlock: no run record -> nothing to do"
+assert_eq "$(logf gh.log)" "" "unlock: ... gh is not called"
+qff_record_write $LR 547 outcome=running; reset_logs; out=$(ul); rc=$?
+assert_eq "$rc:$(logf gh.log)" "0:" "unlock: a record without locked=1 -> nothing to do (an owner's lock stays)"
+assert_eq "$(lstate)" "true" "unlock: ... the issue stays locked"
+qff_record_write $LR 547 locked=1; reset_logs; out=$(ul); rc=$?
+assert_eq "$rc:$out" "0:" "unlock: locked=1 -> unlocked (rc 0, silent)"
+assert_contains "$(logf gh.log)" "api repos/martinciu/ccpulse/issues/547/lock -X DELETE" "unlock: DELETE on the lock endpoint"
+assert_eq "$(lstate):$(lrec)" "false:" "unlock: ... the issue is unlocked and locked is cleared in the record"
+for f in unlock.fail unlock.noop locked.fail; do
+  lworld; echo true >"$SHIM/locked-547"; qff_record_write $LR 547 outcome=running locked=1; touch "$SHIM/$f"
+  out=$(ul); rc=$?
+  assert_eq "$rc:$out:$(lrec)" "1::1" "unlock: $f -> rc 1, silent, locked=1 kept for a retry"
+done
+lworld; qff_record_write $LR 547 outcome=running locked=1; out=$(ul); rc=$?   # never actually locked
+assert_eq "$rc:$(lstate):$(lrec)" "0:false:" "unlock: locked=1 on an issue that isn't locked -> a no-op unlock, cleared"
+lworld; echo true >"$SHIM/locked-547"; mkdir -p "$QFF_STATE_DIR/runs"
+printf 'garbage' >"$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json"   # a record that isn't JSON
+out=$(ul); rc=$?
+assert_eq "$rc:$out:$(logf gh.log)" "0::" "unlock: an unreadable run record -> nothing to do, gh is not called"
+assert_eq "$(lstate)" "true" "unlock: ... an issue it can't show it locked stays locked"
+
+# the record field
+lworld
+out=$(qff_record_write $LR 547 locked=2 2>&1); rc=$?
+assert_eq "$rc:$out" "1:qff_record_write: bad locked: 2" "record: locked takes 1 or nothing"
 
 # ─── sections end here — append new sections ABOVE this line ──
 

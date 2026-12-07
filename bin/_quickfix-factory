@@ -50,6 +50,18 @@
 #                                  PR comment, review comment and review is by
 #                                  the owner or a trusted commenter; else rc 1 +
 #                                  reason (fails closed)
+#   qff_lock_reason <owner/repo> <n>
+#                                  rc 0 silent when the issue's conversation is
+#                                  locked; else rc 1 + reason: issue unlocked, or
+#                                  lock unavailable (fails closed)
+#   qff_issue_lock <owner/repo> <n>
+#                                  lock the conversation and note it in the run
+#                                  record (locked=1); rc 0 silent when it is
+#                                  locked on return, else rc 1 + reason
+#   qff_issue_unlock <owner/repo> <n>
+#                                  unlock it again, only when the run record
+#                                  says locked=1; rc 0 silent, rc 1 when it
+#                                  could not be unlocked (record keeps locked=1)
 #   qff_skip_reason <owner/repo> <n> <checkout> <issue_json>
 #                                  rc 0, silent: eligible; else rc 1 + reason
 #   qff_queue_walk [--all] [--issue <owner/repo>#<n>]
@@ -79,8 +91,9 @@
 #                                  <owner>__<repo>__<n>.json (get: rc 1 when
 #                                  there is no readable record)
 #                                  (fields: checkout project branch worktree
-#                                  session_id pr started outcome bead, plus
-#                                  attempts retry_at infra for outcome retry)
+#                                  session_id pr started outcome bead locked,
+#                                  plus attempts retry_at infra for outcome
+#                                  retry)
 #   qff_retry_pending              the run record waiting on outcome retry with the
 #                                  smallest retry_at, as <repo>\t<n>\t<retry_at>\t
 #                                  <attempts>; the others are logged; nothing when
@@ -92,7 +105,9 @@
 #                                  couldn't be added
 #   qff_recover_orphans            factory:working issues of a dead pass →
 #                                  needs-you (already factory:merged: only
-#                                  factory:working comes off); rc 2 when the
+#                                  factory:working comes off); the factory's own
+#                                  lock comes off before factory:working does
+#                                  (a recorded retry keeps it); rc 2 when the
 #                                  search failed
 #   qff_merge_gate <owner/repo> <n> <pr> <worktree> <branch> <started> <result_text>
 #                                  rc 0 + the verified head oid on stdout (pass
@@ -106,7 +121,10 @@
 #                                  only when the merge itself failed (nothing
 #                                  else ran)
 #   qff_janitor                    clean up after issues the owner took over
-#                                  once their PR is merged; always rc 0
+#                                  once their PR is merged; first retries a lock
+#                                  a record still says is the factory's (a dead
+#                                  pass's closed issue, a failed unlock); always
+#                                  rc 0
 #   qff_status_json                the factory's state right now as one JSON object
 #                                  {now, paused, paused_reason, agent, running,
 #                                  today, quota, waiting, retry, queue, last_pass};
@@ -138,11 +156,12 @@
 #     QFF_RETRY_DELAYS keeps its two-step ladder only when unset (set-but-empty
 #     means no retries); set-but-empty stays empty for all three.
 #     Sourcing creates nothing on disk.
-#   • qff_comment_reason, qff_edit_reason, qff_pr_comment_reason and
-#     qff_skip_reason share one contract: rc 0 and silent when clean, else
-#     rc 1 and the reason on stdout. qff_merge_gate is the same on failure,
-#     but on success prints the head oid it verified. Call them as
-#     `if ! out=$(qff_…); then …` — never `if out=$(…)`.
+#   • qff_comment_reason, qff_edit_reason, qff_pr_comment_reason,
+#     qff_skip_reason, qff_lock_reason and qff_issue_lock share one contract:
+#     rc 0 and silent when clean, else rc 1 and the reason on stdout.
+#     qff_merge_gate is the same on failure, but on success prints the head
+#     oid it verified. Call them as `if ! out=$(qff_…); then …` — never
+#     `if out=$(…)`.
 #   • The library never calls `set -e` / `exit` — it `return`s. Every function
 #     is correct under the caller's `set -euo pipefail` AND when called as
 #     `x=$(qff_fn …) || …` (errexit is off inside both), so each command whose
@@ -1053,7 +1072,9 @@ _qff_record_path() {
 # into a filter). The file is replaced atomically (temp file + mv), so a
 # reader never sees half a record. rc 1 (stderr says why, nothing written)
 # for a bad id, an unknown field, an outcome other than running / needs-you /
-# ready / merged / retry, or an existing record that isn't a JSON object.
+# ready / merged / retry, a locked other than 1 or empty (1 = the factory
+# locked the issue's conversation and must unlock it), or an existing record
+# that isn't a JSON object.
 qff_record_write() {
   local repo="${1-}" n="${2-}" f kv k v json tmp
   local -a named=()
@@ -1066,11 +1087,14 @@ qff_record_write() {
     k=${kv%%=*} v=${kv#*=}
     case $k in
       checkout | project | branch | worktree | session_id | pr | started | outcome | bead \
-        | attempts | retry_at | infra) ;;
+        | attempts | retry_at | infra | locked) ;;
       *) echo "qff_record_write: unknown field: $k" >&2; return 1 ;;
     esac
     if [[ $k == outcome && ! $v =~ ^(running|needs-you|ready|merged|retry)$ ]]; then
       echo "qff_record_write: bad outcome: $v" >&2; return 1
+    fi
+    if [[ $k == locked && ! $v =~ ^1?$ ]]; then
+      echo "qff_record_write: bad locked: $v" >&2; return 1
     fi
     named+=(--arg "$k" "$v")
   done
@@ -1114,6 +1138,73 @@ qff_record_delete() {
   local f
   f=$(_qff_record_path "${1-}" "${2-}") || return 1
   rm -f -- "$f" 2>/dev/null || return 1
+  return 0
+}
+
+# ─── locking an issue's conversation ─────────────
+
+# Print the lock state of <owner/repo>#<n>: "true" or "false" (rc 0). rc 1 and
+# nothing for a bad slug / number, a failed call or any other answer (empty,
+# null, an error page): that is "can't tell", never locked and never unlocked.
+_qff_issue_locked() {
+  local repo="${1-}" n="${2-}" out
+  if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]+$ ]]; then return 1; fi
+  if ! out=$(gh api "repos/$repo/issues/$n" --jq .locked 2>/dev/null </dev/null); then return 1; fi
+  case $out in
+    true | false) printf '%s\n' "$out"; return 0 ;;
+  esac
+  return 1
+}
+
+# rc 0 and silent when the conversation of <owner/repo>#<n> is locked. Else
+# rc 1 + one reason: "issue unlocked" (it reads false) or "lock unavailable"
+# (the state can't be read, or bad arguments: an unreadable state is never
+# taken for locked).
+qff_lock_reason() {
+  local state
+  if ! state=$(_qff_issue_locked "${1-}" "${2-}"); then echo "lock unavailable"; return 1; fi
+  if [[ $state != true ]]; then echo "issue unlocked"; return 1; fi
+  return 0
+}
+
+# Lock the conversation of <owner/repo>#<n>, so nobody without write access
+# can add (or delete) a comment while a run may read it. rc 0 and silent when
+# it is locked on return. An issue already locked is left alone (rc 0): the
+# lock isn't the factory's and the run record is not marked. Else rc 1 + one
+# reason: "lock unavailable" (the state can't be read, or bad arguments:
+# nothing is locked blind) or "lock failed" (the record can't be written, the
+# call fails, or the issue doesn't read locked afterwards). The record says
+# locked=1 before the call and keeps it on a failure, so the unlock that
+# follows is idempotent.
+qff_issue_lock() {
+  local repo="${1-}" n="${2-}" state
+  if ! state=$(_qff_issue_locked "$repo" "$n"); then echo "lock unavailable"; return 1; fi
+  if [[ $state == true ]]; then return 0; fi
+  if ! qff_record_write "$repo" "$n" locked=1; then echo "lock failed"; return 1; fi
+  if ! gh api "repos/$repo/issues/$n/lock" -X PUT >/dev/null 2>&1 </dev/null; then
+    echo "lock failed"; return 1
+  fi
+  if ! state=$(_qff_issue_locked "$repo" "$n") || [[ $state != true ]]; then
+    echo "lock failed"; return 1
+  fi
+  return 0
+}
+
+# Unlock the conversation of <owner/repo>#<n>, only when its run record says
+# locked=1 (an issue found locked is never unlocked): rc 0, nothing called,
+# when there is no record, it is unreadable or the field is empty. Otherwise
+# the unlock call, then the state read back: rc 0 only when it reads false, and
+# then locked is cleared in the record (a failure to clear is logged). rc 1
+# when the call fails or the issue doesn't read unlocked; the record keeps
+# locked=1, so a later unlock retries. Always silent.
+qff_issue_unlock() {
+  local repo="${1-}" n="${2-}" state
+  if [[ $(qff_record_get "$repo" "$n" locked 2>/dev/null) != 1 ]]; then return 0; fi
+  if ! gh api "repos/$repo/issues/$n/lock" -X DELETE >/dev/null 2>&1 </dev/null; then return 1; fi
+  if ! state=$(_qff_issue_locked "$repo" "$n") || [[ $state != false ]]; then return 1; fi
+  if ! qff_record_write "$repo" "$n" locked= 2>/dev/null; then
+    qff_log "unlock $repo#$n: record update failed"
+  fi
   return 0
 }
 
@@ -1250,6 +1341,13 @@ qff_retry_pending() {
 # An issue that already carries factory:merged was merged by the factory (the
 # pass died, or failed to remove the label, after the merge): only
 # factory:working is removed and its run record deleted — no needs-you.
+# The factory's own lock (the record says locked=1) comes off with the label:
+# once the hand-off label is on and before factory:working is removed — a
+# failed unlock keeps factory:working, so the next pass retries it (the owner
+# is not told again) — and, for an already merged issue, before the label and
+# the record go (a failed unlock is only logged there). A recorded retry is
+# the exception: it loses factory:working and keeps its lock, because the
+# issue stays locked while a retry waits.
 _qff_recover_one() {
   local repo="$1" n="$2" raw live outcome checkout branch sid pr labelled retrylabel
   local -a extra=()
@@ -1262,6 +1360,9 @@ _qff_recover_one() {
   case $live in
     yes) ;;
     merged)
+      if ! qff_issue_unlock "$repo" "$n"; then
+        qff_log "orphan $repo#$n: already merged — unlock failed"
+      fi
       if ! gh issue edit "$n" -R "$repo" --remove-label factory:working >/dev/null 2>&1 </dev/null; then
         qff_log "orphan $repo#$n: already merged — removing factory:working failed"; return 0
       fi
@@ -1286,7 +1387,8 @@ _qff_recover_one() {
   fi
 
   if [[ $outcome == retry && $retrylabel == 1 ]]; then
-    # Waiting on the clock, not interrupted: only the working label goes.
+    # Waiting on the clock, not interrupted: only the working label goes. The
+    # lock stays on purpose: the issue is locked for as long as the retry waits.
     if gh issue edit "$n" -R "$repo" --remove-label factory:working >/dev/null 2>&1 </dev/null; then
       qff_log "orphan $repo#$n: retry recorded — factory:working removed"
     else
@@ -1313,6 +1415,10 @@ _qff_recover_one() {
     qff_log "orphan $repo#$n: needs-you label failed — factory:working kept, retried next pass"
     return 0
   fi
+  if ! qff_issue_unlock "$repo" "$n"; then
+    qff_log "orphan $repo#$n: unlock failed — factory:working kept, retried next pass"
+    return 0
+  fi
   if ! gh issue edit "$n" -R "$repo" --remove-label factory:working >/dev/null 2>&1 </dev/null; then
     qff_log "orphan $repo#$n: removing factory:working failed"
   fi
@@ -1325,8 +1431,11 @@ _qff_recover_one() {
 # from its run record, "-" when unknown), its record's outcome becomes
 # needs-you (a record is written when there is none), then factory:working is
 # removed; one already labelled factory:merged only loses factory:working
-# (and its record). rc 0 (per-issue trouble is logged); rc 2 when the search itself
-# failed or its answer is unreadable — the caller logs and goes on.
+# (and its record). The factory's own lock comes off before factory:working
+# does (on a hand-off: once the owner was told); a recorded retry keeps it
+# (see _qff_recover_one). rc 0 (per-issue trouble is logged); rc 2 when the
+# search itself failed or its answer is unreadable — the caller logs and goes
+# on.
 qff_recover_orphans() {
   local raw listed line
   local -a lines
@@ -1491,6 +1600,10 @@ _qff_ci_config_reason() {
 #   checks <bucket> | checks pending | checks unavailable | checks none
 #   mergeable <state>      not MERGEABLE; UNKNOWN is re-read up to 3 times,
 #                          $QFF_MERGEABLE_WAIT s apart (GitHub computes it lazily)
+#   issue unlocked | lock unavailable
+#                          see qff_lock_reason (the pass locked the issue before
+#                          the run: it must still be locked, so nobody without
+#                          write access could add or delete a comment since)
 #   comment by <login> …   see qff_comment_reason
 #   edited by <login> …    see qff_edit_reason
 #   PR comment by <login> …
@@ -1581,6 +1694,7 @@ qff_merge_gate() {
   mergeable=${mergeable//[$'\n\r']/ }
   if [[ $mergeable != MERGEABLE ]]; then echo "mergeable ${mergeable:-unknown}"; return 1; fi
 
+  if ! out=$(qff_lock_reason "$repo" "$n"); then echo "${out:-lock unavailable}"; return 1; fi
   if ! out=$(qff_comment_reason "$repo" "$n"); then echo "${out:-comments unavailable}"; return 1; fi
   if ! out=$(qff_edit_reason "$repo" "$n"); then echo "${out:-edit check failed}"; return 1; fi
   if ! out=$(qff_pr_comment_reason "$repo" "$pr"); then echo "${out:-PR comments unavailable}"; return 1; fi
@@ -2373,9 +2487,18 @@ _qff_session_idle() {
 }
 
 # One run record (see qff_janitor). Every early return leaves it in place.
+# First, before any other decision about the record: when it still says
+# locked=1 (its repo and number valid), the factory's own lock is retried, one
+# attempt per record per pass. Outcome retry keeps its lock (it is meant to be
+# on); needs-you / ready: the owner was told, so it comes off; any other
+# outcome is a pass that died, and only a closed issue is unlocked (an open one
+# is orphan recovery's, found by its factory:working label; one that can't be
+# read is left for the next pass). A failure is logged, and the record goes on
+# as it would have.
 _qff_janitor_one() {
   local file="$1" raw repo n outcome branch pr checkout project bead
   local view verdict merged="" merged_oid="" lookup=1 listed session live b src tip wtdirty have_branch=0
+  local valid=0 unlock=0 issue istate
   local -a v failed=()
   raw=$(jq -r 'if type != "object" then error("not an object") else
       [.repo, .n, .outcome, .branch, .pr, .checkout, .project, .bead]
@@ -2387,8 +2510,27 @@ _qff_janitor_one() {
   fi
   repo=${v[0]} n=${v[1]} outcome=${v[2]} branch=${v[3]} pr=${v[4]}
   checkout=${v[5]} project=${v[6]} bead=${v[7]}
+  if _qff_repo_ok "$repo" && [[ $n =~ ^[0-9]+$ ]]; then valid=1; fi
+  if ((valid)) && [[ $(qff_record_get "$repo" "$n" locked 2>/dev/null) == 1 ]]; then
+    case $outcome in
+      retry) ;;
+      needs-you | ready) unlock=1 ;;
+      *)
+        issue=$(gh issue view "$n" -R "$repo" --json state,labels 2>/dev/null </dev/null) || issue=""
+        istate=$(jq -r -e 'if type == "object" and (.state | type) == "string" and .state != ""
+                           then .state else error("bad issue") end' <<<"$issue" 2>/dev/null) || istate=""
+        case $istate in
+          CLOSED) unlock=1 ;;
+          OPEN) ;;
+          *) qff_log "janitor: $repo#$n — issue unreadable, lock left for the next pass" ;;
+        esac ;;
+    esac
+  fi
+  if ((unlock)) && ! qff_issue_unlock "$repo" "$n"; then
+    qff_log "janitor: $repo#$n — unlock failed"
+  fi
   case $outcome in needs-you | ready) ;; *) return 0 ;; esac
-  if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]+$ ]]; then
+  if ((!valid)); then
     qff_log "janitor: unreadable record $file"; return 0
   fi
   if ! _qff_issue_branch_ok "$n" "$branch"; then
@@ -2533,8 +2675,17 @@ _qff_janitor_one() {
 # close (the record's
 # bead, else <issue_prefix>-<n>), the primary fast-forward, and the record is
 # deleted, unless wt remove failed (then it stays for the next pass). A record
-# without the issue's branch is never touched (logged each pass). Always rc 0;
-# problems are logged.
+# without the issue's branch is never touched (logged each pass).
+# Before any of that, for every record that still says locked=1 (any outcome):
+# the factory's own lock is retried, once per record per pass. outcome retry is
+# left locked (a waiting retry keeps its lock); needs-you / ready: unlocked
+# (the owner was told), whether the issue is open or closed; any other outcome
+# (a pass that died): unlocked only when the issue is closed — an open one is
+# orphan recovery's, one that can't be read is left for the next pass (logged).
+# A failed unlock is logged, and tried again next pass only while the record
+# stays: a record that qualifies is cleaned up and deleted as above all the
+# same, and then nothing remembers the lock — it stays until the owner takes
+# it off by hand. Always rc 0; problems are logged.
 qff_janitor() {
   local f
   if [[ ! -d $QFF_STATE_DIR/runs ]]; then return 0; fi
