@@ -106,8 +106,9 @@
 #   qff_recover_orphans            factory:working issues of a dead pass →
 #                                  needs-you (already factory:merged: only
 #                                  factory:working comes off); the factory's own
-#                                  lock comes off first; rc 2 when the search
-#                                  failed
+#                                  lock comes off before factory:working does
+#                                  (a recorded retry keeps it); rc 2 when the
+#                                  search failed
 #   qff_merge_gate <owner/repo> <n> <pr> <worktree> <branch> <started> <result_text>
 #                                  rc 0 + the verified head oid on stdout (pass
 #                                  it to qff_merge); else rc 1 + the first failure
@@ -155,11 +156,12 @@
 #     QFF_RETRY_DELAYS keeps its two-step ladder only when unset (set-but-empty
 #     means no retries); set-but-empty stays empty for all three.
 #     Sourcing creates nothing on disk.
-#   • qff_comment_reason, qff_edit_reason, qff_pr_comment_reason and
-#     qff_skip_reason share one contract: rc 0 and silent when clean, else
-#     rc 1 and the reason on stdout. qff_merge_gate is the same on failure,
-#     but on success prints the head oid it verified. Call them as
-#     `if ! out=$(qff_…); then …` — never `if out=$(…)`.
+#   • qff_comment_reason, qff_edit_reason, qff_pr_comment_reason,
+#     qff_skip_reason, qff_lock_reason and qff_issue_lock share one contract:
+#     rc 0 and silent when clean, else rc 1 and the reason on stdout.
+#     qff_merge_gate is the same on failure, but on success prints the head
+#     oid it verified. Call them as `if ! out=$(qff_…); then …` — never
+#     `if out=$(…)`.
 #   • The library never calls `set -e` / `exit` — it `return`s. Every function
 #     is correct under the caller's `set -euo pipefail` AND when called as
 #     `x=$(qff_fn …) || …` (errexit is off inside both), so each command whose
@@ -1165,14 +1167,15 @@ qff_lock_reason() {
   return 0
 }
 
-# Lock the conversation of <owner/repo>#<n>, so nobody can add (or delete)
-# a comment while a run may read it. rc 0 and silent when it is locked on
-# return. An issue already locked is left alone (rc 0): the lock isn't the
-# factory's and the run record is not marked. Else rc 1 + one reason: "lock
-# unavailable" (the state can't be read, or bad arguments: nothing is locked
-# blind) or "lock failed" (the record can't be written, the call fails, or the
-# issue doesn't read locked afterwards). The record says locked=1 before the
-# call and keeps it on a failure, so the unlock that follows is idempotent.
+# Lock the conversation of <owner/repo>#<n>, so nobody without write access
+# can add (or delete) a comment while a run may read it. rc 0 and silent when
+# it is locked on return. An issue already locked is left alone (rc 0): the
+# lock isn't the factory's and the run record is not marked. Else rc 1 + one
+# reason: "lock unavailable" (the state can't be read, or bad arguments:
+# nothing is locked blind) or "lock failed" (the record can't be written, the
+# call fails, or the issue doesn't read locked afterwards). The record says
+# locked=1 before the call and keeps it on a failure, so the unlock that
+# follows is idempotent.
 qff_issue_lock() {
   local repo="${1-}" n="${2-}" state
   if ! state=$(_qff_issue_locked "$repo" "$n"); then echo "lock unavailable"; return 1; fi
@@ -1342,7 +1345,9 @@ qff_retry_pending() {
 # once the hand-off label is on and before factory:working is removed — a
 # failed unlock keeps factory:working, so the next pass retries it (the owner
 # is not told again) — and, for an already merged issue, before the label and
-# the record go (a failed unlock is only logged there).
+# the record go (a failed unlock is only logged there). A recorded retry is
+# the exception: it loses factory:working and keeps its lock, because the
+# issue stays locked while a retry waits.
 _qff_recover_one() {
   local repo="$1" n="$2" raw live outcome checkout branch sid pr labelled retrylabel
   local -a extra=()
@@ -1382,7 +1387,8 @@ _qff_recover_one() {
   fi
 
   if [[ $outcome == retry && $retrylabel == 1 ]]; then
-    # Waiting on the clock, not interrupted: only the working label goes.
+    # Waiting on the clock, not interrupted: only the working label goes. The
+    # lock stays on purpose: the issue is locked for as long as the retry waits.
     if gh issue edit "$n" -R "$repo" --remove-label factory:working >/dev/null 2>&1 </dev/null; then
       qff_log "orphan $repo#$n: retry recorded — factory:working removed"
     else
@@ -1425,9 +1431,11 @@ _qff_recover_one() {
 # from its run record, "-" when unknown), its record's outcome becomes
 # needs-you (a record is written when there is none), then factory:working is
 # removed; one already labelled factory:merged only loses factory:working
-# (and its record). The factory's own lock is removed first (see
-# _qff_recover_one). rc 0 (per-issue trouble is logged); rc 2 when the search
-# itself failed or its answer is unreadable — the caller logs and goes on.
+# (and its record). The factory's own lock comes off before factory:working
+# does (on a hand-off: once the owner was told); a recorded retry keeps it
+# (see _qff_recover_one). rc 0 (per-issue trouble is logged); rc 2 when the
+# search itself failed or its answer is unreadable — the caller logs and goes
+# on.
 qff_recover_orphans() {
   local raw listed line
   local -a lines
@@ -1594,8 +1602,8 @@ _qff_ci_config_reason() {
 #                          $QFF_MERGEABLE_WAIT s apart (GitHub computes it lazily)
 #   issue unlocked | lock unavailable
 #                          see qff_lock_reason (the pass locked the issue before
-#                          the run: it must still be locked, so nobody could
-#                          add or delete a comment since)
+#                          the run: it must still be locked, so nobody without
+#                          write access could add or delete a comment since)
 #   comment by <login> …   see qff_comment_reason
 #   edited by <login> …    see qff_edit_reason
 #   PR comment by <login> …
@@ -2674,9 +2682,10 @@ _qff_janitor_one() {
 # (the owner was told), whether the issue is open or closed; any other outcome
 # (a pass that died): unlocked only when the issue is closed — an open one is
 # orphan recovery's, one that can't be read is left for the next pass (logged).
-# A failed unlock is logged and tried again next pass; the record is still
-# cleaned up and deleted as above when it qualifies. Always rc 0; problems are
-# logged.
+# A failed unlock is logged, and tried again next pass only while the record
+# stays: a record that qualifies is cleaned up and deleted as above all the
+# same, and then nothing remembers the lock — it stays until the owner takes
+# it off by hand. Always rc 0; problems are logged.
 qff_janitor() {
   local f
   if [[ ! -d $QFF_STATE_DIR/runs ]]; then return 0; fi

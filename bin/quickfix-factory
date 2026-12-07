@@ -72,11 +72,13 @@
 #            never at a retry hand-off (the issue stays locked while a retry
 #            waits): a failed unlock keeps factory:working for the next pass
 #            (a waiting retry handed over before its re-claim holds
-#            factory:retry, which comes off all the same: there the failure is
-#            only logged); after a merge it is only logged and notified; then
-#            factory:working comes off (so a claimed issue ends with exactly
-#            one of factory:needs-you / factory:ready / factory:merged /
-#            factory:retry), and one summary line goes to factory.log.
+#            factory:retry, which comes off all the same, and a dropped one
+#            has no label touched: at both the failure is only logged, and
+#            the record keeps locked=1 for the janitor); after a merge it is
+#            only logged and notified; then factory:working comes off (so a
+#            claimed issue ends with exactly one of factory:needs-you /
+#            factory:ready / factory:merged / factory:retry), and one summary
+#            line goes to factory.log.
 #   quickfix-factory install
 #       Renders launchd/com.martinciu.quickfix-factory.plist into
 #       ~/Library/LaunchAgents and (re)loads it. Studio only, and only once
@@ -490,18 +492,21 @@ judge_run() {
   return 0
 }
 
-# Bead + branch, worktree, the headless run (into $runbase.json), then
-# judge_run on it. Sets outcome (merged / ready / needs-you / retry) and
-# reason; every early return is a needs-you whose reason says which step
-# failed.
+# The lock on the issue's conversation and one more check of its comments and
+# edit history under it, then bead + branch, worktree, the headless run (into
+# $runbase.json) and judge_run on it. Sets outcome (merged / ready / needs-you
+# / retry) and reason; every early return is a needs-you whose reason says
+# which step failed (a failed lock and untrusted input since the claim
+# included: no bead, no worktree, no run).
 work_issue() {
   local prep_err last re_closed='aborted — bead ([^ ]+) left closed' wt_err json out
   outcome=needs-you
 
-  # Lock the issue's conversation, so nobody can comment (or delete a
-  # comment) while a run may read it, then check it once more with the lock
-  # on: whatever landed between the claim and the lock is caught here, and no
-  # bead, worktree or run exists yet. A failed lock never runs unlocked.
+  # Lock the issue's conversation, so nobody without write access can comment
+  # (or delete a comment) while a run may read it, then check it once more
+  # with the lock on: whatever landed between the claim and the lock is caught
+  # here, and no bead, worktree or run exists yet. A failed lock never runs
+  # unlocked.
   if ! out=$(qff_issue_lock "$repo" "$n"); then
     reason=${out:-lock failed}; return 0
   fi
