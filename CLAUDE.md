@@ -209,8 +209,8 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   is locked for the run (lock → comments and edits re-checked → run) and stays locked
   while a retry waits; the lock comes off when the claim ends (merged, handed to the
   owner, a retry dropped), orphan recovery and the janitor retry a failed unlock, and
-  a lock the owner set is left alone. So a comment can't be posted, read and deleted
-  between two checks (#486; the PR's thread is not locked, #492). Every repo merges only through
+  a lock the owner set is left alone. So an outsider can't post a comment, have it read
+  and delete it between two checks (#486; the PR's thread is not locked, #492). Every repo merges only through
   the gate; `QFF_NO_MERGE="<repo> …"` keeps a repo out (empty by default). Pause: `touch
   ~/.config/quickfix-factory/pause`. Env `QFF_*` overrides the defaults (timeout
   7200 s, owner, trusted commenters, state/log dirs); no daily cap by default
