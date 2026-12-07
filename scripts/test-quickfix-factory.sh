@@ -6851,6 +6851,30 @@ out=$(env -i HOME="$HOME" PATH="$SHIM:$ORIG_PATH" "$BASH" "$T/strict-hold.sh" "$
 assert_contains "$out" "or=1|$A bootstrap.sh (Brewfile)" "bare env (no LANG / LC_*): the same answer, the non-ASCII reason intact"
 assert_contains "$out" "end" "bare env: the script survives"
 
+# dotfiles' own rule file, as the base would serve it
+set_hold "$(cat "$REPO/$HF")"
+assert_eq "$(grep -E '^live[[:space:]]' "$REPO/$HF" | awk '{print $2}' | sort | tr '\n' ' ')" \
+  ".config/atuin/ .config/basalt/ .config/ccstatusline/ .config/fish/functions/ .config/ghostty/bg/ .config/lnav/formats/installed/ .config/nvim/lua/ .config/nvimpager/ .config/procs/ .config/tailspin/ .config/tmux/ .config/xh/ .vim/colors/ " \
+  "hold (dotfiles): the live list is the 13 directories checked on the Studio"
+assert_eq "$(hold "[$(pf bin/quickfix-factory),$(pf scripts/test-quickfix-factory.sh),$(pf CLAUDE.md),$(pf scripts/test-new.sh "" added),$(pf docs/x.html "" added)]")" "0|" \
+  "hold (dotfiles): an ordinary factory PR is not held"
+assert_eq "$(hold "[$(pf bin/_quickfix-factory "" added),$(pf bin/quickfix-factory "" added),$(pf launchd/com.martinciu.quickfix-factory.plist "" added),$(pf scripts/test-quickfix-factory.sh "" added)]")" \
+  "1|$A bootstrap.sh; quickfix-factory install (bin/_quickfix-factory +2 more)" "hold (dotfiles): a PR shaped like #446 -> bootstrap.sh, then install"
+assert_eq "$(hold "[$(pf launchd/com.martinciu.quickfix-factory.plist)]")" "1|$A quickfix-factory install (launchd/com.martinciu.quickfix-factory.plist)" "hold (dotfiles): #455, a changed plist"
+assert_eq "$(hold "[$(pf mise.global.toml)]")" "1|$A bootstrap.sh (mise.global.toml)" "hold (dotfiles): #444, mise.global.toml"
+assert_eq "$(hold "[$(pf bootstrap.sh)]")" "1|$A bootstrap.sh (bootstrap.sh)" "hold (dotfiles): #494, bootstrap.sh itself"
+assert_eq "$(hold "[$(pf bin/dashboard "" removed)]")" "1|$A bootstrap.sh (bin/dashboard)" "hold (dotfiles): #242, a removed bin file"
+assert_eq "$(hold "[$(pf .config/btop/btop.conf.template .config/btop/btop.conf renamed)]")" "1|$A bootstrap.sh (.config/btop/btop.conf.template +1 more)" "hold (dotfiles): #315, a rename under .config/"
+assert_eq "$(hold "[$(pf .config/fish/conf.d/50-x.fish "" added)]")" "1|$A bootstrap.sh (.config/fish/conf.d/50-x.fish)" "hold (dotfiles): a new conf.d file"
+assert_eq "$(hold "[$(pf .config/fish/conf.d/30-aliases.fish),$(pf .config/tmux/tmux.conf)]")" "0|" "hold (dotfiles): edits to linked files are not held"
+assert_eq "$(hold "[$(pf .config/tmux/bin/tmux-x "" added),$(pf .config/fish/functions/x.fish "" added),$(pf .config/nvim/lua/plugins/x.lua "" added)]")" "0|" \
+  "hold (dotfiles): new files in whole-linked directories are not held (#496, #420)"
+assert_eq "$(hold "[$(pf .config/lazygit/config-base.yml)]")" \
+  "1|$A theme-set to the current theme (bootstrap.sh first for a new file) (.config/lazygit/config-base.yml)" "hold (dotfiles): an input of a generated config"
+assert_eq "$(hold "[$(pf .config/lazygit/config-base.yml),$(pf bin/new "" added)]")" \
+  "1|$A bootstrap.sh; theme-set to the current theme (bootstrap.sh first for a new file) (.config/lazygit/config-base.yml +1 more)" \
+  "hold (dotfiles): bootstrap.sh is named first, whichever file hit first"
+
 # ─── sections end here — append new sections ABOVE this line ──
 
 # ─── Summary ────────────────────────────────
