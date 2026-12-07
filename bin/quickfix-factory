@@ -61,12 +61,17 @@
 #            and stays locked while it waits (a retry hand-off never
 #            unlocks); the failure that ends the ladder pauses the factory
 #            (unless a pause file is there already) and notifies once;
-#         9. merge-ready → the merge gate, then (unless paused meanwhile) the
-#            merge → factory:merged (a failure to add it is logged, never
-#            undoes or blocks the merge and its cleanup); merge-ready in a
-#            no-merge repo (or with --no-merge, or paused) → factory:ready;
-#            anything else → factory:needs-you. Both hand-offs open a tmux
-#            session resuming the run and notify;
+#         9. merge-ready → the merge gate, then the hold: a PR that passes the
+#            gate but touches a path on .quickfix-factory-hold (the repo's
+#            own list, read from the PR's base branch) needs a step after the
+#            merge that only the owner runs → factory:ready, the reason naming
+#            the step (a list that can't be read → factory:needs-you); then
+#            (unless paused meanwhile) the merge → factory:merged (a failure
+#            to add it is logged, never undoes or blocks the merge and its
+#            cleanup); merge-ready in a no-merge repo (or with --no-merge, or
+#            paused) → factory:ready; anything else → factory:needs-you. Both
+#            hand-offs leave one issue comment (the reason and the PR link),
+#            open a tmux session resuming the run and notify;
 #        10. the factory's lock comes off first, when the claim ends for good
 #            (merged, handed to the owner, a waiting retry dropped in step 3),
 #            never at a retry hand-off (the issue stays locked while a retry
@@ -432,16 +437,16 @@ untrusted_reason() {
 # Judge a finished headless run, a first run or a resume, from its JSON
 # <json_file> and its exit code (the pass global crc; anything but a number
 # becomes -1): read_run, the PR check, the trust checks, the infrastructure
-# check, then the merge-ready branch (gate, merge). Reads the pass globals
+# check, then the merge-ready branch (gate, hold, merge). Reads the pass globals
 # repo n crc checkout branch worktree started bead no_merge, and pr (empty on
 # a first run; a resume brings the record's, for the PR-thread trust check
 # and the hand-off's link, never the gate).
 # Sets outcome (merged / ready / needs-you / retry), reason, pr (once gh shows
 # the run's PR is this run's; recorded) and, through read_run, timed_out
-# denied und_k. Its own state (verdict, result, cand, note, ours) is
-# local.
+# denied und_k. Its own state (verdict, result, cand, note, ours, hold)
+# is local.
 judge_run() {
-  local json="$1" verdict="" result="" cand="" note="" out oid ours=0
+  local json="$1" verdict="" result="" cand="" note="" out oid ours=0 hold
   [[ $crc =~ ^[0-9]+$ ]] || crc=-1
   outcome=needs-you
   read_run "$json"
@@ -481,13 +486,23 @@ judge_run() {
     outcome=ready reason="ready to merge"
   elif ! oid=$(qff_merge_gate "$repo" "$n" "$pr" "$worktree" "$branch" "$started" "$result"); then
     reason="gate: ${oid:-unknown}"
-  elif [[ -e $QFF_STATE_DIR/pause ]]; then
-    # Paused while the gate ran: the owner merges it by hand.
-    outcome=ready reason="paused before merge"
-  elif ! out=$(qff_merge "$repo" "$n" "$pr" "$checkout" "$branch" "${bead:--}" "$oid"); then
-    reason=${out:-merge failed}
   else
-    outcome=merged reason="merged PR #$pr"
+    # The gate passed. A PR that touches a path on the repo's hold rules needs
+    # a step after the merge that only the owner runs: it is theirs to merge,
+    # and the reason names the step. Rules that can't be read admit nothing.
+    out=$(qff_hold_reason "$repo" "$pr") && hold=0 || hold=$?
+    if ((hold == 1)) && [[ -n $out ]]; then
+      outcome=ready reason=$out
+    elif ((hold != 0)); then
+      reason="gate: ${out:-hold check failed}"
+    elif [[ -e $QFF_STATE_DIR/pause ]]; then
+      # Paused while the gate ran: the owner merges it by hand.
+      outcome=ready reason="paused before merge"
+    elif ! out=$(qff_merge "$repo" "$n" "$pr" "$checkout" "$branch" "${bead:--}" "$oid"); then
+      reason=${out:-merge failed}
+    else
+      outcome=merged reason="merged PR #$pr"
+    fi
   fi
   return 0
 }

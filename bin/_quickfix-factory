@@ -100,9 +100,9 @@
 #                                  none; rc 0; read-only
 #   qff_notify <title> <text>      macOS notification; always rc 0
 #   qff_needs_you <owner/repo> <n> <label> <reason> <checkout> <branch|-> <session_id|-> <pr|->
-#                                  label (+ one comment for needs-you), tmux
-#                                  resume, notification; rc 1 when the label
-#                                  couldn't be added
+#                                  label + one comment (needs-you and ready
+#                                  alike), tmux resume, notification; rc 1
+#                                  when the label couldn't be added
 #   qff_recover_orphans            factory:working issues of a dead pass →
 #                                  needs-you (already factory:merged: only
 #                                  factory:working comes off); the factory's own
@@ -1232,10 +1232,13 @@ qff_notify() {
 # Hand <owner/repo>#<n> to the owner. <label> is factory:needs-you or
 # factory:ready; <branch>, <session_id> and <pr> may be "-" (unknown).
 #   1. adds <label>;
-#   2. factory:needs-you only: one comment "🏭 quickfix-factory: <reason>",
-#      plus " — <PR link>" when <pr> is a number. The reason is the run's
-#      text: cut to 300 characters ("…" marks a cut) and every "@" followed
-#      by a zero-width space, so it can't flood the issue or @mention anyone;
+#   2. one comment "🏭 quickfix-factory: <reason>", plus " — <PR link>" when
+#      <pr> is a number — for factory:ready too: there the reason says why
+#      the factory didn't merge and, for a held PR, what to run after the
+#      merge (qff_hold_reason). The reason is the run's text, a PR's paths
+#      or a rule file's hint: cut to 300 characters ("…" marks a cut) and
+#      every "@" followed by a zero-width space, so it can't flood the issue
+#      or @mention anyone;
 #   3. when <branch> is the issue's branch and <session_id> a UUID, opens the
 #      tmux session <project>/<branch> resuming the stopped conversation:
 #      S_NO_ATTACH=1 S_CLAUDE_CMD="claude --resume <id>" $QFF_BIN_DIR/s
@@ -1262,16 +1265,14 @@ qff_needs_you() {
     rc=1
   fi
 
-  if [[ $label == factory:needs-you ]]; then
-    # jq counts characters (not bytes) whatever the locale.
-    shown=$(jq -rn --arg r "$reason" \
-      '$r | (if length > 300 then .[:300] + "…" else . end) | gsub("@"; "@\u200b")' 2>/dev/null) \
-      || shown="(reason unreadable — see the factory log)"
-    body="🏭 quickfix-factory: $shown"
-    if [[ $pr =~ ^[0-9]+$ ]]; then body+=" — https://github.com/$repo/pull/$pr"; fi
-    if ! gh issue comment "$n" -R "$repo" --body "$body" >/dev/null 2>&1 </dev/null; then
-      qff_log "needs-you: $repo#$n — comment failed"
-    fi
+  # jq counts characters (not bytes) whatever the locale.
+  shown=$(jq -rn --arg r "$reason" \
+    '$r | (if length > 300 then .[:300] + "…" else . end) | gsub("@"; "@\u200b")' 2>/dev/null) \
+    || shown="(reason unreadable — see the factory log)"
+  body="🏭 quickfix-factory: $shown"
+  if [[ $pr =~ ^[0-9]+$ ]]; then body+=" — https://github.com/$repo/pull/$pr"; fi
+  if ! gh issue comment "$n" -R "$repo" --body "$body" >/dev/null 2>&1 </dev/null; then
+    qff_log "needs-you: $repo#$n — comment failed"
   fi
 
   if ! _qff_issue_branch_ok "$n" "$branch"; then

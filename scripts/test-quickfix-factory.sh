@@ -1884,7 +1884,8 @@ reset_logs
 out=$(ny factory:ready "ready to merge" "$NCO" 547-fix "$SID" 12); rc=$?
 assert_eq "$rc:$out" "0:" "ready: rc 0"
 assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --add-label factory:ready" "ready: adds factory:ready"
-assert_not_contains "$(logf gh.log)" "issue comment" "ready: no comment"
+assert_eq "$(comment_line)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: ready to merge $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "ready: one comment '🏭 quickfix-factory: <reason> — <PR link>', as needs-you"
 assert_contains "$(logf s.log)" "argv: [ccpulse] [547-fix]" "ready: still opens the tmux resume"
 assert_eq "$(logf osascript.args)" "$NOTE_TITLE"$'\n'"martinciu/ccpulse#547: ready to merge $EM tmux ccpulse/547-fix" "ready: notifies"
 
@@ -3903,7 +3904,8 @@ assert_eq "$(rec outcome)|$(rec pr)|$(rec branch)|$(rec worktree)|$(rec session_
   "ready|12|547|$CWT|$CSID|ccpulse-547|ccpulse|$CCO" "pass: --no-merge -> the record holds outcome ready and everything known"
 assert_true "pass: ... and its start epoch" bash -c '[[ $1 =~ ^[1-9][0-9]+$ ]]' _ "$(rec started)"
 assert_contains "$(logf s.log)" "S_CLAUDE_CMD=claude --resume $CSID" "pass: ready -> tmux resumes the run's session"
-assert_eq "$(comments)" "" "pass: ready -> no issue comment"
+assert_eq "$(comments)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: ready to merge $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "pass: ready -> one issue comment '🏭 quickfix-factory: <reason> — <PR link>'"
 assert_contains "$(logf osascript.args)" "martinciu/ccpulse#547: ready to merge $EM tmux ccpulse/547" "pass: ready -> notified 'ready to merge'"
 assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=ready rc=0 reason=ready to merge" "pass: --no-merge -> summary line"
 
@@ -4063,6 +4065,67 @@ assert_contains "$(logf gh.log)" "repo view martinciu/ccpulse --json defaultBran
 assert_not_contains "$(logf gh.log)" "pr merge" "pass: paused before the merge -> no pr merge"
 assert_contains "$(logf gh.log)" "--add-label factory:ready" "pass: paused before the merge -> factory:ready"
 assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=ready rc=0 reason=paused before merge" "pass: ... reason 'paused before merge'"
+rm -f "$SHIM/gh.hook"
+
+# ── merge-ready, held by the repo's hold rules ──
+# A PR that passes the whole gate but touches a path on the base branch's
+# .quickfix-factory-hold needs a step after the merge only the owner runs: no
+# merge, factory:ready, and the hand-off names the step.
+HELD="ready to merge $EM after the merge run: bootstrap.sh (bin/ap)"
+cli_reset; set_hold 'new bin/ bootstrap.sh'
+printf '%s' "[$(pf cmd/main.go),$(pf bin/ap "" added)]" >"$SHIM/pr-files.json"
+run_cli
+assert_eq "$rc" "0" "pass: held -> exit 0"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --add-label factory:ready" "pass: held -> factory:ready"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: held -> no pr merge"
+assert_not_contains "$(logf gh.log)" "--add-label factory:needs-you" "pass: held -> never factory:needs-you"
+assert_order "pass: held -> the whole gate ran first" "gh pr checks 12" "gh api repos/martinciu/ccpulse/git/trees/main"
+assert_eq "$(comments)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: $HELD $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "pass: held -> the comment names the step and the PR"
+assert_contains "$(logf osascript.args)" "martinciu/ccpulse#547: $HELD" "pass: held -> the notification names the step"
+assert_eq "$(rec outcome)" "ready" "pass: held -> the record says ready"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=ready rc=0 reason=$HELD" "pass: held -> summary line"
+
+cli_reset; set_hold 'new bin/ bootstrap.sh'; touch "$SHIM/tree.fail"
+run_cli
+assert_contains "$(logf gh.log)" "--add-label factory:needs-you" "pass: hold rules unavailable -> factory:needs-you"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: ... no pr merge"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=0 reason=gate: hold rules unavailable" "pass: ... 'gate: hold rules unavailable'"
+
+cli_reset; set_hold 'bogus bin/'
+run_cli
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: hold rules unreadable -> no pr merge"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=0 reason=gate: hold rules unreadable" "pass: ... 'gate: hold rules unreadable'"
+
+cli_reset; set_hold 'new bin/ bootstrap.sh'; set_checks 0 '[{"bucket":"fail"}]'
+printf '%s' "[$(pf bin/ap "" added)]" >"$SHIM/pr-files.json"
+run_cli
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=0 reason=gate: checks fail" "pass: a gate refusal wins over a hold"
+assert_not_contains "$(logf gh.log)" "git/trees" "pass: ... the hold is not evaluated"
+
+cli_reset; set_hold 'new bin/ bootstrap.sh'
+printf '%s' "[$(pf bin/ap "" added)]" >"$SHIM/pr-files.json"
+run_cli --no-merge
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=ready rc=0 reason=ready to merge" "pass: --no-merge -> reason unchanged"
+assert_not_contains "$(logf gh.log)" "git/trees" "pass: --no-merge -> the hold is not evaluated"
+
+cli_reset
+run_cli
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=merged rc=0 reason=merged PR #12" "pass: no rule file -> merged as before"
+assert_eq "$(grep -c 'git/trees/main' "$SHIM/gh.log")" "1" "pass: ... after one look for the rule file"
+assert_order "pass: ... between the gate and the merge" "gh pr checks 12" "gh api repos/martinciu/ccpulse/git/trees/main" "gh pr merge 12"
+
+# The hold is decided before the pause is looked at: a held PR says what to
+# run after the merge, paused or not.
+cli_reset; set_hold 'new bin/ bootstrap.sh'
+printf '%s' "[$(pf cmd/main.go),$(pf bin/ap "" added)]" >"$SHIM/pr-files.json"
+printf '#!/opt/homebrew/bin/bash\ncase " $* " in *" defaultBranchRef "*) mkdir -p "%s"; touch "%s/pause" ;; esac\n' \
+  "$QFF_STATE_DIR" "$QFF_STATE_DIR" >"$SHIM/gh.hook"
+chmod +x "$SHIM/gh.hook"
+run_cli
+assert_true "pass: held + paused while the gate ran -> (the pause did land)" test -e "$QFF_STATE_DIR/pause"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: held + paused -> no pr merge"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=ready rc=0 reason=$HELD" "pass: held + paused -> the hold's reason, not 'paused before merge'"
 rm -f "$SHIM/gh.hook"
 
 # ── the issue lock ──
