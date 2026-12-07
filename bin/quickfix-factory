@@ -28,7 +28,8 @@
 #            re-claim (the labels checked first, as for a fresh claim:
 #            unavailable → exit 1; factory:working on, factory:retry off, a
 #            runs.log `resume` line, never a cap slot; factory:working can't
-#            be added → exit 1) and claude -p --resume <session>
+#            be added → exit 1; the `resume` line can't be written →
+#            factory:needs-you, exit 1) and claude -p --resume <session>
 #            "/mc:factory <n> resume" in the claim's worktree, under the
 #            alarm, judged and handed off as in steps 8-10. Every way through
 #            ends the pass but a drop;
@@ -550,10 +551,10 @@ work_issue() {
   fi
   if json=$(wt -C "$checkout" switch "${create[@]}" --no-cd --format=json "$branch" </dev/null 2>"$wt_err") \
     && worktree=$(jq -r -e '.path | strings' <<<"$json" 2>/dev/null) && [[ -d $worktree ]]; then
-    rm -f "$wt_err"
+    rm -f "$wt_err" || true
   else
     last=$(head -n1 "$wt_err" 2>/dev/null) || last=""
-    rm -f "$wt_err"
+    rm -f "$wt_err" || true
     worktree=""
     record branch="$branch" bead="$bead"
     reason="worktree failed: ${last:-no worktree path}"
@@ -747,8 +748,9 @@ finish_pass() {
 #   6. the re-claim: the labels checked first (ensure_labels, as for a fresh
 #      claim; unavailable → exit 1, the retry keeps waiting), factory:working
 #      on (fails → exit 1, nothing claimed), then factory:retry off, a
-#      `resume` line in runs.log (never a cap slot), record running (can't →
-#      needs-you, as for a fresh claim);
+#      `resume` line in runs.log (never a cap slot; can't be written →
+#      needs-you, exit 1: the issue is locked, so the pass must not end
+#      there), record running (can't → needs-you, as for a fresh claim);
 #   7. claude -p --resume <session> "/mc:factory <n> resume" in the record's
 #      worktree, under the alarm, into <runbase>.r<k>.json / .err (k: this
 #      claim's resume lines in runs.log, this one included); a different UUID
@@ -854,7 +856,15 @@ resume_retry() {
   if ! gh issue edit "$n" -R "$repo" --remove-label factory:retry >/dev/null 2>&1 </dev/null; then
     qff_log "pass: $id — removing factory:retry failed"
   fi
-  printf '%s resume %s#%s\n' "$(date '+%F %T')" "$repo" "$n" >>"$QFF_LOG_DIR/runs.log"
+  # The issue is locked and claimed again by now, so a line that can't be
+  # written must not end the pass here (set -e): hand the issue over instead.
+  # 2>/dev/null comes first, or bash prints the failed redirect itself.
+  if ! printf '%s resume %s#%s\n' "$(date '+%F %T')" "$repo" "$n" 2>/dev/null >>"$QFF_LOG_DIR/runs.log"; then
+    qff_log "pass: $id — runs.log not written"
+    internal=1
+    outcome=needs-you reason="runs.log unavailable"
+    finish_pass
+  fi
   record outcome=running
   if ((internal)); then
     outcome=needs-you reason="run record unavailable"

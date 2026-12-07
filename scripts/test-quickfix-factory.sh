@@ -5072,6 +5072,22 @@ assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM unlock failed" "lock+
 assert_contains "$out" "$P outcome=needs-you rc=- reason=retry dropped: closed" "lock+retry: ... the drop's summary is still printed"
 assert_eq "$(rec outcome)|$(rec locked)" "needs-you|1" "lock+retry: ... the record keeps locked=1 for the janitor"
 
+# The resume's runs.log line can't be written (a directory sits where the
+# file goes): the issue is locked and claimed again by then, so the pass
+# hands it over instead of ending there.
+cli_reset; waiting_retry 1 $((WNOW - 1)); claimed_during_run
+claude_says $'resumed\nFACTORY: merge-ready PR #12'
+mkdir -p "$QFF_LOG_DIR/runs.log"
+run_cli
+assert_eq "$rc" "1" "lock+retry: the resume line can't be written to runs.log -> exit 1"
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=runs.log unavailable" \
+  "lock+retry: ... needs-you 'runs.log unavailable'"
+assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM runs.log not written" "lock+retry: ... and factory.log says why"
+assert_eq "$(logf claude.log)" "" "lock+retry: ... nothing is resumed without the runs.log line"
+assert_eq "$(cat "$SHIM/locked-547")|$(rec locked)" "false|" "lock+retry: ... the issue is unlocked in that pass, locked cleared"
+assert_contains "$(logf gh.log)" "--remove-label factory:working" "lock+retry: ... and factory:working comes off"
+assert_not_contains "$(logf cli.err)" "runs.log" "lock+retry: ... bash's own redirect error stays off stderr"
+
 # ── install ──
 cli_reset
 IH="$T/inst-home"
