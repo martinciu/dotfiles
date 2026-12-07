@@ -28,8 +28,9 @@
 #                                  rc 0 silent: not an infrastructure failure;
 #                                  rc 1 + "infrastructure — <why>" (API error,
 #                                  undecided denial, Manual-mode start)
-#   qff_retry_knobs_reason         rc 0 silent when QFF_RETRY_DELAYS and
-#                                  QFF_INFRA_DENIALS are valid; else rc 1 + "bad <NAME> (<value>)"
+#   qff_retry_knobs_reason         rc 0 silent when QFF_RETRY_DELAYS,
+#                                  QFF_INFRA_DENIALS and QFF_RETRY_MISSES are valid;
+#                                  else rc 1 + "bad <NAME> (<value>)"
 #   qff_retry_max                  the retry ladder's length: delays + 1
 #   qff_retry_next <attempts>      the delay (s) after attempt N, or `pause`
 #   qff_may_merge <repo_name>      rc 0 unless the repo is on QFF_NO_MERGE (an
@@ -92,8 +93,9 @@
 #                                  there is no readable record)
 #                                  (fields: checkout project branch worktree
 #                                  session_id pr started outcome bead locked,
-#                                  plus attempts retry_at infra for outcome
-#                                  retry)
+#                                  plus attempts retry_at infra misses for outcome
+#                                  retry, and owed: the label a hand-over still
+#                                  owes, empty or factory:needs-you)
 #   qff_retry_pending              the run record waiting on outcome retry with the
 #                                  smallest retry_at, as <repo>\t<n>\t<retry_at>\t
 #                                  <attempts>; the others are logged; nothing when
@@ -199,6 +201,7 @@
 : "${QFF_QUOTA_TIMEOUT:=60}"          # seconds ccpulse may take
 : "${QFF_RETRY_DELAYS=1800 7200}"   # no colon: set-but-empty stays empty (no retries)
 : "${QFF_INFRA_DENIALS:=3}"      # denials on a clean run that mean auto mode is off
+: "${QFF_RETRY_MISSES:=3}"       # passes a waiting retry may miss before it is given up
 
 # Append "<date> <time> <msg>" to $QFF_LOG_DIR/factory.log. A diagnostic must
 # never break the caller: an unwritable log dir is silently ignored. With
@@ -364,9 +367,9 @@ qff_infra_reason() {
 }
 
 # rc 0 silent when QFF_RETRY_DELAYS (words of seconds, may be empty; no
-# leading zero, which bash arithmetic would read as octal) and
-# QFF_INFRA_DENIALS (an integer ≥ 1) are valid; else rc 1 and "bad <NAME>
-# (<value>)" for the first bad one.
+# leading zero, which bash arithmetic would read as octal),
+# QFF_INFRA_DENIALS and QFF_RETRY_MISSES (each an integer ≥ 1) are valid;
+# else rc 1 and "bad <NAME> (<value>)" for the first bad one.
 qff_retry_knobs_reason() {
   local w val=${QFF_RETRY_DELAYS-}
   local -a words
@@ -380,6 +383,11 @@ qff_retry_knobs_reason() {
   val=${QFF_INFRA_DENIALS-}
   if [[ ! $val =~ ^[1-9][0-9]*$ ]]; then
     echo "bad QFF_INFRA_DENIALS (${val//[$'\n\r']/ })"
+    return 1
+  fi
+  val=${QFF_RETRY_MISSES-}
+  if [[ ! $val =~ ^[1-9][0-9]*$ ]]; then
+    echo "bad QFF_RETRY_MISSES (${val//[$'\n\r']/ })"
     return 1
   fi
   return 0
@@ -1073,8 +1081,10 @@ _qff_record_path() {
 # reader never sees half a record. rc 1 (stderr says why, nothing written)
 # for a bad id, an unknown field, an outcome other than running / needs-you /
 # ready / merged / retry, a locked other than 1 or empty (1 = the factory
-# locked the issue's conversation and must unlock it), or an existing record
-# that isn't a JSON object.
+# locked the issue's conversation and must unlock it), an owed other than
+# empty or factory:needs-you (the label a hand-over still owes the issue), or
+# an existing record that isn't a JSON object. misses (the passes a waiting
+# retry has missed) is stored as given.
 qff_record_write() {
   local repo="${1-}" n="${2-}" f kv k v json tmp
   local -a named=()
@@ -1087,7 +1097,7 @@ qff_record_write() {
     k=${kv%%=*} v=${kv#*=}
     case $k in
       checkout | project | branch | worktree | session_id | pr | started | outcome | bead \
-        | attempts | retry_at | infra | locked) ;;
+        | attempts | retry_at | infra | misses | owed | locked) ;;
       *) echo "qff_record_write: unknown field: $k" >&2; return 1 ;;
     esac
     if [[ $k == outcome && ! $v =~ ^(running|needs-you|ready|merged|retry)$ ]]; then
@@ -1095,6 +1105,9 @@ qff_record_write() {
     fi
     if [[ $k == locked && ! $v =~ ^1?$ ]]; then
       echo "qff_record_write: bad locked: $v" >&2; return 1
+    fi
+    if [[ $k == owed && ! $v =~ ^(factory:needs-you)?$ ]]; then
+      echo "qff_record_write: bad owed: $v" >&2; return 1
     fi
     named+=(--arg "$k" "$v")
   done

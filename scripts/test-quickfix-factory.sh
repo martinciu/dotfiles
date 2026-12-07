@@ -677,6 +677,9 @@ assert_eq "$out" "8|5|14400|60" "defaults: quota knobs"
 out=$(env -i HOME=/nohome PATH="$ORIG_PATH" "$BASH" -c \
   'source "$1"; printf "%s|%s" "$QFF_RETRY_DELAYS" "$QFF_INFRA_DENIALS"' _ "$LIB")
 assert_eq "$out" "1800 7200|3" "defaults: retry knobs"
+out=$(env -i HOME=/nohome PATH="$ORIG_PATH" "$BASH" -c \
+  'source "$1"; printf "%s" "$QFF_RETRY_MISSES"' _ "$LIB")
+assert_eq "$out" "3" "defaults: QFF_RETRY_MISSES"
 out=$(env -i HOME=/nohome PATH="$ORIG_PATH" QFF_RETRY_DELAYS= QFF_INFRA_DENIALS= "$BASH" -c \
   'source "$1"; printf "[%s][%s]" "$QFF_RETRY_DELAYS" "$QFF_INFRA_DENIALS"' _ "$LIB")
 assert_eq "$out" "[][3]" "defaults: QFF_RETRY_DELAYS set-but-empty stays empty; QFF_INFRA_DENIALS gets its default"
@@ -857,6 +860,14 @@ r=$(QFF_RETRY_DELAYS='99999999999999999999' qff_retry_knobs_reason); rc=$?
 assert_eq "$r|$rc" "bad QFF_RETRY_DELAYS (99999999999999999999)|1" "knobs: a 20-digit delay (would wrap) -> bad"
 r=$(QFF_RETRY_DELAYS='999999999' qff_retry_knobs_reason); rc=$?
 assert_eq "$r|$rc" "|0" "knobs: a 9-digit delay is valid"
+for bad in 0 '' x 03 -1; do
+  r=$(QFF_RETRY_MISSES=$bad qff_retry_knobs_reason); rc=$?
+  assert_eq "$r|$rc" "bad QFF_RETRY_MISSES ($bad)|1" "knobs: QFF_RETRY_MISSES='$bad' -> bad"
+done
+for ok in 1 12; do
+  r=$(QFF_RETRY_MISSES=$ok qff_retry_knobs_reason); rc=$?
+  assert_eq "$r|$rc" "|0" "knobs: QFF_RETRY_MISSES=$ok is valid"
+done
 
 # ─── section: qff_may_merge ─────────────────
 echo
@@ -1760,6 +1771,14 @@ assert_eq "$rc:$out" "1:" "record: ... and reads as missing"
 qff_record_write martinciu/ccpulse 547 outcome=retry attempts=1 retry_at=100 infra=x; rc=$?
 assert_eq "$rc:$(rget outcome)|$(rget attempts)|$(rget retry_at)|$(rget infra)" "0:retry|1|100|x" "record: outcome retry and its fields are stored"
 assert_eq "$(jq -r '[.[] | type] | unique | join(",")' "$REC")" "string" "record: ... all as JSON strings"
+qff_record_write martinciu/ccpulse 547 misses=2 owed=factory:needs-you; rc=$?
+assert_eq "$rc|$(qff_record_get martinciu/ccpulse 547 misses)|$(qff_record_get martinciu/ccpulse 547 owed)" \
+  "0|2|factory:needs-you" "record: misses and owed are accepted"
+qff_record_write martinciu/ccpulse 547 owed= ; rc=$?
+assert_eq "$rc|$(qff_record_get martinciu/ccpulse 547 owed)" "0|" "record: owed can be cleared"
+err=$(qff_record_write martinciu/ccpulse 547 owed=factory:ready 2>&1); rc=$?
+assert_eq "$rc|$err" "1|qff_record_write: bad owed: factory:ready" "record: an owed other than factory:needs-you is refused"
+assert_eq "$(qff_record_get martinciu/ccpulse 547 owed)" "" "record: ... and nothing is written"
 
 qff_record_delete martinciu/ccpulse 547; rc=$?
 assert_true "record: delete -> rc 0, the file is gone" test "$rc" = 0 -a ! -e "$REC"
@@ -4546,6 +4565,10 @@ CLI_ENV=(QFF_INFRA_DENIALS=0)
 run_cli
 assert_eq "$rc" "1" "knobs: bad QFF_INFRA_DENIALS -> exit 1"
 assert_eq "$(logf gh.log)" "" "knobs: ... before any gh call"
+cli_reset; CLI_ENV=(QFF_RETRY_MISSES=0); run_cli
+assert_eq "$rc" "1" "bad QFF_RETRY_MISSES: exit 1"
+assert_contains "$(flog)" "pass: bad QFF_RETRY_MISSES (0)" "bad QFF_RETRY_MISSES: logged"
+assert_not_contains "$(logf gh.log)" "--add-label factory:working" "bad QFF_RETRY_MISSES: nothing claimed"
 
 # A fresh claim resets the ladder and clears stale resume files (a stopped run
 # keeps the record, so the reset fields are visible).
@@ -4563,6 +4586,12 @@ assert_true "fresh claim: stale .r1.json removed" test ! -e "$QFF_LOG_DIR/runs/$
 assert_true "fresh claim: stale .r1.err removed" test ! -e "$QFF_LOG_DIR/runs/$TODAY-martinciu__ccpulse-547.r1.err"
 assert_true "fresh claim: another issue's resume file stays" test -e "$QFF_LOG_DIR/runs/$TODAY-martinciu__ccpulse-54.r1.json"
 assert_true "fresh claim: the run's own JSON is kept" test -s "$RUNJSON"
+# A fresh claim starts over: a count and a marker left by an earlier claim go.
+# The run ends needs-you, so its record is still there to look at (a merged
+# run deletes it, and the case would pass for the wrong reason).
+cli_reset; qff_record_write martinciu/ccpulse 547 misses=2 owed=factory:needs-you outcome=ready
+claude_says "FACTORY: stopped $EM Step 3: x"; run_cli
+assert_eq "$(rec outcome)|$(rec misses)|$(rec owed)" "needs-you||" "fresh claim: misses and owed are cleared"
 
 cli_reset
 claude_says 'all done, no marker'

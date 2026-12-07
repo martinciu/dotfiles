@@ -6,9 +6,9 @@
 #       One pass (launchd starts one every 10 min), on the Studio only:
 #         1. brakes: the pause file, the daily cap when QFF_DAILY_CAP sets one
 #            (none by default; a bad QFF_DAILY_CAP, QFF_TIMEOUT,
-#            QFF_RETRY_DELAYS or QFF_INFRA_DENIALS: exit 1), the pass lock;
-#            then every tool the pass needs must be on PATH (ccpulse is not
-#            one);
+#            QFF_RETRY_DELAYS, QFF_INFRA_DENIALS or QFF_RETRY_MISSES: exit 1),
+#            the pass lock; then every tool the pass needs must be on PATH
+#            (ccpulse is not one);
 #         2. orphan recovery, then the janitor (the pass ends here, exit 1,
 #            when the orphan search failed);
 #         3. a retry waiting since an infrastructure failure (factory:retry)
@@ -1042,11 +1042,11 @@ printf '%s start %s#%s\n' "$(date '+%F %T')" "$repo" "$n" >>"$QFF_LOG_DIR/runs.l
 started=$(date +%s)
 set_runbase
 project=$(qff_project_for "$checkout") || project=""
-# A fresh claim starts the retry ladder over, and drops the resume files an
-# earlier claim of this issue left today (the report would count them with
-# this one).
+# A fresh claim starts the retry ladder and its miss count over, forgets a label
+# an earlier claim still owed, and drops the resume files an earlier claim of
+# this issue left today (the report would count them with this one).
 record checkout="$checkout" project="$project" started="$started" outcome=running \
-  branch= bead= worktree= session_id= pr= attempts= retry_at= infra=
+  branch= bead= worktree= session_id= pr= attempts= retry_at= infra= misses= owed=
 rm -f -- "$runbase".r*.json "$runbase".r*.err 2>/dev/null \
   || qff_log "pass: $repo#$n — stale resume files not removed"
 
