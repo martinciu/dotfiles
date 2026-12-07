@@ -3169,6 +3169,15 @@ assert_eq "$(cat "$SHIM/locked-547")|$(qff_record_get martinciu/ccpulse 547 lock
 jan_locked running; touch "$SHIM/issue-state.fail"; qff_janitor; rm -f "$SHIM/issue-state.fail"
 assert_not_contains "$(logf gh.log)" "/lock" "janitor: the issue can't be read -> nothing unlocked blind"
 assert_contains "$(flog)" "janitor: martinciu/ccpulse#547 — issue unreadable, lock left for the next pass" "janitor: ... logged"
+# A state that is neither OPEN nor CLOSED is no answer either: fail closed.
+jan_locked running
+printf '%s' '{"state":"open","labels":[]}' >"$SHIM/issue-state-547.json"
+qff_janitor
+assert_not_contains "$(logf gh.log)" "/lock" "janitor: an issue state that is neither OPEN nor CLOSED -> nothing unlocked"
+assert_eq "$(cat "$SHIM/locked-547")|$(qff_record_get martinciu/ccpulse 547 locked)" "true|1" \
+  "janitor: ... still locked on GitHub and in the record"
+assert_contains "$(flog)" "janitor: martinciu/ccpulse#547 — issue unreadable, lock left for the next pass" \
+  "janitor: ... logged as unreadable"
 fresh_jan; qff_record_write martinciu/ccpulse 547 outcome=running; reset_logs; qff_janitor
 assert_not_contains "$(logf gh.log)" "issue view 547" "janitor: a dead pass's record without locked=1 -> the issue isn't read"
 

@@ -2512,9 +2512,9 @@ _qff_janitor_one() {
         istate=$(jq -r -e 'if type == "object" and (.state | type) == "string" and .state != ""
                            then .state else error("bad issue") end' <<<"$issue" 2>/dev/null) || istate=""
         case $istate in
-          "") qff_log "janitor: $repo#$n — issue unreadable, lock left for the next pass" ;;
+          CLOSED) unlock=1 ;;
           OPEN) ;;
-          *) unlock=1 ;;
+          *) qff_log "janitor: $repo#$n — issue unreadable, lock left for the next pass" ;;
         esac ;;
     esac
   fi
