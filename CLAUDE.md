@@ -184,15 +184,19 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   (`_ZO_EXCLUDE_DIRS` blocks `~`, Downloads, .config, Library).
 - **`<prefix> s` (tmux's own chooser) shows Claude state.** `bind s` runs
   `tmux-claude-status`, then `choose-tree -Zs -F …`: one glyph per window
-  after the session name, one before each window name when expanded. Red `●`
-  my turn (`idle`/`waiting`), green `◐` working (`busy`), dim `·` no Claude
-  in that window; a session with none shows no glyphs. Source is Claude
+  after the session name, one before each window name when expanded. Green
+  `✓` free (`idle`), orange `◐` working (`busy`), magenta `?` asks me
+  (`waiting`), dim `·` no Claude in that window; a session with none shows
+  no glyphs. **No red** (it reads as an error), and the shapes differ too:
+  tmux 3.8 drops glyph colour on the selected row. Source is Claude
   Code's undocumented registry `~/.claude/sessions/<pid>.json` (`pid` +
   `status` only; an unknown status marks nothing). **Joined to a window by
   process ancestry, not the registry's `tmux` field** — pane ids repeat
   across tmux servers. State is as of the key press. The `-F` format restates
   tmux 3.8's default rows (the smoke fails when an upgrade changes them);
-  its continued lines must start in column 0. ANSI colours, so it follows
+  its continued lines must start in column 0. Green/magenta are ANSI, orange
+  is the palette's `@color_accent_orange` read per key press (yellow without
+  one, or where it equals the palette's red: rose-pine), so it follows
   `theme-set`. Smoke: `scripts/test-tmux-claude-status.sh`.
 - **`s` is the worktree+session command** (`bin/s` → `~/.local/bin/s`).
   `s [<project>] [<name>]`: inside tmux single arg = worktree name (project
