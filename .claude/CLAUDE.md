@@ -3,6 +3,32 @@
 This file = cross-project rules every machine should follow (committed via the dotfiles repo).
 `~/.claude/CLAUDE.local.md` = personal/machine-local notes (untracked, imported below).
 
+## Language — Polish in chat, English in code
+
+- **Chat: Polish.** Everything you say to me in a session (answers,
+  questions, option lists, brainstorming, summaries) is in Polish,
+  whatever language the repo, its issues or the active skill use.
+- **Code: English.** Identifiers, comments, log lines. Text a product
+  shows its users follows that product's audience.
+- **Issues, PRs, commit messages: by repo visibility.** Public repo:
+  English. Private repo: follow its `CLAUDE.md`; when that is silent,
+  match its existing issues and PRs; when there are none yet, ask me.
+- **Specs and plans:** the repo's issue/PR language. Summarize them for
+  me in Polish when you ask for approval.
+
+A repo's own `CLAUDE.md` overrides any layer for that repo.
+
+Why: I think a problem through in Polish, but code and public GitHub
+content have other readers. A repo that is English throughout otherwise
+pulls the whole conversation into English.
+
+How to apply:
+
+- Visibility: `gh repo view --json visibility -q .visibility`; a repo
+  with no GitHub remote counts as private.
+- Polish covers prose addressed to me. Text a program reads stays as
+  specified: `Closes #N`, label names, a skill's required output line.
+
 ## Git and GitHub
 
 - Never add Claude Code as a git commit co-author.
@@ -196,8 +222,9 @@ too: it resumes once I remove the pause file (`paused_reason` says why it
 paused). Never start a pass, `install`, or touch its labels to answer.
 The factory runs only on the Studio: on another Mac only `waiting` and
 `quota` (account-wide, through that Mac's ccpulse) are real (logs, lock,
-agent, the pause, `retry` and the queue's eligibility are that Mac's), so
-say so instead of answering from the rest.
+agent, the pause, `retry`, the `label_owed` rows of `waiting` and the
+queue's eligibility are that Mac's), so say so instead of answering from
+the rest.
 
 ## Web search tool routing
 

@@ -28,8 +28,9 @@
 #                                  rc 0 silent: not an infrastructure failure;
 #                                  rc 1 + "infrastructure — <why>" (API error,
 #                                  undecided denial, Manual-mode start)
-#   qff_retry_knobs_reason         rc 0 silent when QFF_RETRY_DELAYS and
-#                                  QFF_INFRA_DENIALS are valid; else rc 1 + "bad <NAME> (<value>)"
+#   qff_retry_knobs_reason         rc 0 silent when QFF_RETRY_DELAYS,
+#                                  QFF_INFRA_DENIALS and QFF_RETRY_MISSES are valid;
+#                                  else rc 1 + "bad <NAME> (<value>)"
 #   qff_retry_max                  the retry ladder's length: delays + 1
 #   qff_retry_next <attempts>      the delay (s) after attempt N, or `pause`
 #   qff_may_merge <repo_name>      rc 0 unless the repo is on QFF_NO_MERGE (an
@@ -137,17 +138,19 @@
 #                                  there is no readable record)
 #                                  (fields: checkout project branch worktree
 #                                  session_id pr started outcome bead locked
-#                                  pr_locked pr_finding, plus attempts retry_at
-#                                  infra for outcome retry)
+#                                  pr_locked pr_finding,
+#                                  plus attempts retry_at infra misses for outcome
+#                                  retry, and owed: the label a hand-over still
+#                                  owes, empty or factory:needs-you)
 #   qff_retry_pending              the run record waiting on outcome retry with the
 #                                  smallest retry_at, as <repo>\t<n>\t<retry_at>\t
 #                                  <attempts>; the others are logged; nothing when
 #                                  none; rc 0; read-only
 #   qff_notify <title> <text>      macOS notification; always rc 0
 #   qff_needs_you <owner/repo> <n> <label> <reason> <checkout> <branch|-> <session_id|-> <pr|->
-#                                  label (+ one comment for needs-you), tmux
-#                                  resume, notification; rc 1 when the label
-#                                  couldn't be added
+#                                  label + one comment (needs-you and ready
+#                                  alike), tmux resume, notification; rc 1
+#                                  when the label couldn't be added
 #   qff_recover_orphans            factory:working issues of a dead pass →
 #                                  needs-you (already factory:merged: only
 #                                  factory:working comes off); the factory's own
@@ -159,6 +162,12 @@
 #                                  it to qff_merge); else rc 1 + the first failure
 #                                  (the issue itself is re-read first: still open,
 #                                  a claimed quick-fix, not handed off)
+#   qff_hold_reason <owner/repo> <pr>
+#                                  rc 0 silent: nothing holds the PR; rc 1 +
+#                                  reason: a changed path is on the base
+#                                  branch's .quickfix-factory-hold (a step is
+#                                  due after the merge: the owner merges);
+#                                  rc 2 + reason: can't tell (fails closed)
 #   qff_merge <owner/repo> <n> <pr> <checkout> <branch> <bead_id> <head_oid>
 #                                  squash-merge exactly <head_oid>, label the
 #                                  issue factory:merged, then best-effort
@@ -168,8 +177,9 @@
 #   qff_janitor                    clean up after issues the owner took over
 #                                  once their PR is merged; first retries a lock
 #                                  a record still says is the factory's (a dead
-#                                  pass's closed issue, a failed unlock); always
-#                                  rc 0
+#                                  pass's closed issue, a failed unlock), then
+#                                  finishes the labels of a hand-over a record
+#                                  says still owes one (owed); always rc 0
 #   qff_status_json                the factory's state right now as one JSON object
 #                                  {now, paused, paused_reason, agent, running,
 #                                  today, quota, waiting, retry, queue, last_pass};
@@ -245,6 +255,7 @@
 : "${QFF_QUOTA_TIMEOUT:=60}"          # seconds ccpulse may take
 : "${QFF_RETRY_DELAYS=1800 7200}"   # no colon: set-but-empty stays empty (no retries)
 : "${QFF_INFRA_DENIALS:=3}"      # denials on a clean run that mean auto mode is off
+: "${QFF_RETRY_MISSES:=3}"       # passes a waiting retry may miss before it is given up
 : "${QFF_PR_LOCK_MAX_GAP:=10}"   # seconds a PR may be open before it is locked; later is a refusal
 : "${QFF_PR_WATCH_TICK:=2}"      # seconds (may be fractional) between two looks of the PR watcher at the branch's remote-tracking ref
 : "${QFF_PR_WATCH_PUSHED:=5}"    # seconds between its PR lookups while that ref exists (right after a push it saw: one at every look)
@@ -414,9 +425,9 @@ qff_infra_reason() {
 }
 
 # rc 0 silent when QFF_RETRY_DELAYS (words of seconds, may be empty; no
-# leading zero, which bash arithmetic would read as octal) and
-# QFF_INFRA_DENIALS (an integer ≥ 1) are valid; else rc 1 and "bad <NAME>
-# (<value>)" for the first bad one.
+# leading zero, which bash arithmetic would read as octal),
+# QFF_INFRA_DENIALS and QFF_RETRY_MISSES (each an integer ≥ 1) are valid;
+# else rc 1 and "bad <NAME> (<value>)" for the first bad one.
 qff_retry_knobs_reason() {
   local w val=${QFF_RETRY_DELAYS-}
   local -a words
@@ -430,6 +441,11 @@ qff_retry_knobs_reason() {
   val=${QFF_INFRA_DENIALS-}
   if [[ ! $val =~ ^[1-9][0-9]*$ ]]; then
     echo "bad QFF_INFRA_DENIALS (${val//[$'\n\r']/ })"
+    return 1
+  fi
+  val=${QFF_RETRY_MISSES-}
+  if [[ ! $val =~ ^[1-9][0-9]*$ ]]; then
+    echo "bad QFF_RETRY_MISSES (${val//[$'\n\r']/ })"
     return 1
   fi
   return 0
@@ -1252,8 +1268,10 @@ _qff_record_path() {
 # for a bad id, an unknown field, an outcome other than running / needs-you /
 # ready / merged / retry, a locked other than 1 or empty (1 = the factory
 # locked the issue's conversation and must unlock it), a pr_locked that isn't a
-# number or empty (the PR the factory locked and must unlock), or an existing
-# record that isn't a JSON object. pr_finding is free text that began as a
+# number or empty (the PR the factory locked and must unlock), an owed other than
+# empty or factory:needs-you (the label a hand-over still owes the issue), or
+# an existing record that isn't a JSON object. misses (the passes a waiting
+# retry has missed) is stored as given. pr_finding is free text that began as a
 # reason about an untrusted author: it is stored with every control character
 # (a line break, a C1 character included) turned into a space, so it can't
 # break a log line or a notification; jq does it, so the result is the same
@@ -1270,7 +1288,7 @@ qff_record_write() {
     k=${kv%%=*} v=${kv#*=}
     case $k in
       checkout | project | branch | worktree | session_id | pr | started | outcome | bead \
-        | attempts | retry_at | infra | locked | pr_locked | pr_finding) ;;
+        | attempts | retry_at | infra | misses | owed | locked | pr_locked | pr_finding) ;;
       *) echo "qff_record_write: unknown field: $k" >&2; return 1 ;;
     esac
     if [[ $k == outcome && ! $v =~ ^(running|needs-you|ready|merged|retry)$ ]]; then
@@ -1281,6 +1299,9 @@ qff_record_write() {
     fi
     if [[ $k == pr_locked && ! $v =~ ^[0-9]*$ ]]; then
       echo "qff_record_write: bad pr_locked: $v" >&2; return 1
+    fi
+    if [[ $k == owed && ! $v =~ ^(factory:needs-you)?$ ]]; then
+      echo "qff_record_write: bad owed: $v" >&2; return 1
     fi
     named+=(--arg "$k" "$v")
   done
@@ -1709,10 +1730,13 @@ qff_notify() {
 # Hand <owner/repo>#<n> to the owner. <label> is factory:needs-you or
 # factory:ready; <branch>, <session_id> and <pr> may be "-" (unknown).
 #   1. adds <label>;
-#   2. factory:needs-you only: one comment "🏭 quickfix-factory: <reason>",
-#      plus " — <PR link>" when <pr> is a number. The reason is the run's
-#      text: cut to 300 characters ("…" marks a cut) and every "@" followed
-#      by a zero-width space, so it can't flood the issue or @mention anyone;
+#   2. one comment "🏭 quickfix-factory: <reason>", plus " — <PR link>" when
+#      <pr> is a number — for factory:ready too: there the reason says why
+#      the factory didn't merge and, for a held PR, what to run after the
+#      merge (qff_hold_reason). The reason is the run's text, a PR's paths
+#      or a rule file's hint: cut to 300 characters ("…" marks a cut) and
+#      every "@" followed by a zero-width space, so it can't flood the issue
+#      or @mention anyone;
 #   3. when <branch> is the issue's branch and <session_id> a UUID, opens the
 #      tmux session <project>/<branch> resuming the stopped conversation:
 #      S_NO_ATTACH=1 S_CLAUDE_CMD="claude --resume <id>" $QFF_BIN_DIR/s
@@ -1739,16 +1763,14 @@ qff_needs_you() {
     rc=1
   fi
 
-  if [[ $label == factory:needs-you ]]; then
-    # jq counts characters (not bytes) whatever the locale.
-    shown=$(jq -rn --arg r "$reason" \
-      '$r | (if length > 300 then .[:300] + "…" else . end) | gsub("@"; "@\u200b")' 2>/dev/null) \
-      || shown="(reason unreadable — see the factory log)"
-    body="🏭 quickfix-factory: $shown"
-    if [[ $pr =~ ^[0-9]+$ ]]; then body+=" — https://github.com/$repo/pull/$pr"; fi
-    if ! gh issue comment "$n" -R "$repo" --body "$body" >/dev/null 2>&1 </dev/null; then
-      qff_log "needs-you: $repo#$n — comment failed"
-    fi
+  # jq counts characters (not bytes) whatever the locale.
+  shown=$(jq -rn --arg r "$reason" \
+    '$r | (if length > 300 then .[:300] + "…" else . end) | gsub("@"; "@\u200b")' 2>/dev/null) \
+    || shown="(reason unreadable — see the factory log)"
+  body="🏭 quickfix-factory: $shown"
+  if [[ $pr =~ ^[0-9]+$ ]]; then body+=" — https://github.com/$repo/pull/$pr"; fi
+  if ! gh issue comment "$n" -R "$repo" --body "$body" >/dev/null 2>&1 </dev/null; then
+    qff_log "needs-you: $repo#$n — comment failed"
   fi
 
   if ! _qff_issue_branch_ok "$n" "$branch"; then
@@ -2185,6 +2207,157 @@ qff_merge_gate() {
   return 0
 }
 
+# ─── the hold: a step after the merge ────────────
+
+# The file a repo may track at its root to name the changes the factory must
+# not merge by itself (qff_hold_reason). A constant, not a knob.
+_QFF_HOLD_FILE=.quickfix-factory-hold
+
+# PR <pr>'s changed files: the number of entries on the first line, then one
+# compact JSON array of {filename, previous_filename, status}, every page of
+# `gh api repos/<repo>/pulls/<pr>/files --paginate` in order (stdout only: gh
+# prints hints on stderr). rc 1 and nothing on stdout when the list can't be
+# read in full: an API error, an empty / unparsable / non-array page, an entry
+# without a string filename and a string status (previous_filename: a string,
+# null or absent), or a number of entries that isn't the PR's changed_files
+# (the list is capped, so a short read can hide a file) — the completeness
+# rule of _qff_ci_config_reason.
+_qff_pr_files() {
+  local repo="$1" pr="$2" raw out total
+  raw=$(gh api "repos/$repo/pulls/$pr/files" --paginate 2>/dev/null </dev/null) || return 1
+  out=$(jq -c -s '
+      if length == 0 or any(.[]; type != "array") then error("bad page") else . end
+      | [.[][]]
+      | if any(.[]; type != "object" or (.filename | type) != "string" or (.status | type) != "string"
+                    or ((.previous_filename | type) != "string" and .previous_filename != null))
+        then error("bad entry") else . end
+      | length, map({filename, previous_filename, status})' <<<"$raw" 2>/dev/null) || return 1
+  total=$(gh api "repos/$repo/pulls/$pr" --jq .changed_files 2>/dev/null </dev/null) || return 1
+  if [[ ! $total =~ ^[0-9]+$ || $total != "${out%%$'\n'*}" ]]; then return 1; fi
+  printf '%s\n' "$out"
+}
+
+# Whether PR <pr> of <owner/repo> needs a step after the merge that only the
+# owner runs (bootstrap, an install, a regenerated config), on the reason
+# contract of qff_quota_reason: rc 0 and silent when nothing holds the PR;
+# rc 1 + the reason when it is held (the factory must not merge it: it ends
+# factory:ready); rc 2 + the reason when that can't be told (fails closed).
+#
+# The repo says which paths those are in $_QFF_HOLD_FILE at its root, read
+# from the PR's BASE branch as GitHub has it now, never from the PR head or a
+# working tree: a run can't change the rules that judge its own PR. A base
+# without the file means no rules. Blank lines and lines starting with "#"
+# are skipped; every other line is
+#     <mode> <path> [<hint>]
+# split on runs of spaces / tabs (a line ends at LF, CRLF or a lone CR):
+#   mode  any   any change to the path holds the PR
+#         new   a file added, removed or renamed there holds it (every status
+#               but "modified")
+#         live  never holds
+#   path  literal, no globs: that one path, or with a trailing "/" everything
+#         under it
+#   hint  the rest of the line: what to run after the merge (free text)
+# For each changed file, by its new name and by its old one
+# (previous_filename), the FIRST rule whose path covers the name decides; no
+# rule: not held. A change to $_QFF_HOLD_FILE itself always holds, whatever
+# the rules say and also when the base has no such file.
+#
+# Held (rc 1):
+#     ready to merge — after the merge run: <hints> (<path>[ +<k> more])
+# <path> is the first name that hit, <k> the number of further distinct names
+# that hit, <hints> the distinct hints of the rules that hit, in the order
+# each hint text first appears in the rule file, joined with "; ". When no
+# rule that hit has a hint:
+#     ready to merge — held by .quickfix-factory-hold: <path>[ +<k> more]
+# Paths come from the run's PR and hints from a file, so both are data: they
+# are compared and printed inside one jq program, never word-split or
+# pattern-matched by bash, and control characters are shown as "?".
+#
+# Can't tell (rc 2), in the order checked:
+#   hold check failed       a bad repo / PR number; the PR's file list can't
+#                           be read in full (_qff_pr_files); the PR's base
+#                           branch can't be read, or its name isn't
+#                           [A-Za-z0-9._/-]+
+#   hold rules unavailable  the base branch's root tree can't be read, is
+#                           truncated or odd, or lists the rule file as
+#                           anything but one blob with a 40-hex sha; the blob
+#                           can't be read
+#   hold rules unreadable   a line of the rule file isn't a rule (an unknown
+#                           mode, or no path)
+qff_hold_reason() {
+  local repo="${1-}" pr="${2-}" files raw base sha rules="" verdict
+  if ! _qff_repo_ok "$repo" || [[ ! $pr =~ ^[0-9]+$ ]]; then echo "hold check failed"; return 2; fi
+  files=$(_qff_pr_files "$repo" "$pr") || { echo "hold check failed"; return 2; }
+  files=${files#*$'\n'}
+
+  raw=$(gh pr view "$pr" -R "$repo" --json baseRefName 2>/dev/null </dev/null) \
+    || { echo "hold check failed"; return 2; }
+  base=$(jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].baseRefName | type) == "string"
+      then .[0].baseRefName else error("no base") end' <<<"$raw" 2>/dev/null) \
+    || { echo "hold check failed"; return 2; }
+  if [[ ! $base =~ ^[A-Za-z0-9._/-]+$ ]]; then echo "hold check failed"; return 2; fi
+
+  # "The base has no such file" is a positive answer: a root tree, read whole,
+  # without that path. Everything else that isn't the file's blob fails closed.
+  raw=$(gh api "repos/$repo/git/trees/$base" 2>/dev/null </dev/null) \
+    || { echo "hold rules unavailable"; return 2; }
+  sha=$(jq -r -s --arg p "$_QFF_HOLD_FILE" '
+      if length != 1 or (.[0] | type) != "object" or (.[0].tree | type) != "array" or .[0].truncated != false
+      then error("bad tree") else .[0].tree end
+      | if any(.[]; type != "object") then error("bad entry") else map(select(.path == $p)) end
+      | if length == 0 then "none"
+        elif length == 1 and .[0].type == "blob" and (.[0].sha | type) == "string" and (.[0].sha | test("^[0-9a-f]{40}$")) then .[0].sha
+        else error("odd entry") end' <<<"$raw" 2>/dev/null) \
+    || { echo "hold rules unavailable"; return 2; }
+  if [[ $sha != none ]]; then
+    if [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then echo "hold rules unavailable"; return 2; fi
+    rules=$(gh api "repos/$repo/git/blobs/$sha" -H "Accept: application/vnd.github.raw+json" 2>/dev/null </dev/null) \
+      || { echo "hold rules unavailable"; return 2; }
+  fi
+
+  verdict=$(jq -r --arg hf "$_QFF_HOLD_FILE" --arg rules "$rules" '
+      def clean: explode | map(if . < 32 or . == 127 then 63 else . end) | implode;
+      def distinct: reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end);
+      # The rule lines, in file order: [{mode, path, hint}]; a line that is not a rule is an error.
+      def parsed:
+        [ $rules | gsub("\r\n?"; "\n") | split("\n")[]
+          | sub("^[ \t\r]+"; "") | sub("[ \t\r]+$"; "")
+          | select(. != "" and (startswith("#") | not))
+          | capture("^(?<mode>[^ \t]+)(?:[ \t]+(?<path>[^ \t]+)(?:[ \t]+(?<hint>.*))?)?$")
+          | if (.mode == "any" or .mode == "new" or .mode == "live") and .path != null
+            then .hint //= "" else error("bad rule") end ];
+      # Every name of the PR that holds it, in page order: {name, hint}.
+      def hits($rs):
+        [ .[] | . as $e | (.filename, (.previous_filename // empty)) as $name
+          | if $name == $hf then {name: $name, hint: ""}
+            else (first($rs[] | select(.path as $p
+                    | $name == $p or (($p | endswith("/")) and ($name | startswith($p))))) // null) as $r
+              | if $r == null or $r.mode == "live" then empty
+                elif $r.mode == "new" and $e.status == "modified" then empty
+                else {name: $name, hint: $r.hint} end
+            end ];
+      (try {rules: parsed} catch null) as $p
+      | if $p == null then "unreadable" else
+          $p.rules as $rs | hits($rs) as $h
+          | if ($h | length) == 0 then "clear" else
+              ([$h[].name] | distinct) as $names
+              | ([$rs[].hint | select(. != "")] | distinct | map(select(. as $x | any($h[]; .hint == $x)))) as $hints
+              | ($names[0] + (if ($names | length) > 1 then " +\(($names | length) - 1) more" else "" end)) as $where
+              | if ($hints | length) > 0
+                then "ready to merge — after the merge run: " + ($hints | join("; ")) + " (" + $where + ")"
+                else "ready to merge — held by " + $hf + ": " + $where end
+              | "held " + clean
+            end
+        end' <<<"$files" 2>/dev/null) || { echo "hold check failed"; return 2; }
+  case $verdict in
+    clear) return 0 ;;
+    unreadable) echo "hold rules unreadable"; return 2 ;;
+    "held "*) printf '%s\n' "${verdict#held }"; return 1 ;;
+  esac
+  echo "hold check failed"
+  return 2
+}
+
 # ─── after the merge ─────────────────────────────
 
 # Fast-forward the primary checkout <checkout>, only when it is clean and on
@@ -2423,14 +2596,43 @@ _qff_running_json() {
       elapsed_minutes: ((($now - $started) / 60) | floor), session_id, branch, worktree}' <<<"$best"
 }
 
+# The tmux session of an issue's run record, for a waiting row: prints
+# "<project>/<branch>" when both are non-empty and that session exists, else
+# nothing (also when tmux errs: an error is no session, never a failed status).
+# Always rc 0.
+_qff_session_name() {
+  local project="${1-}" branch="${2-}" live
+  if [[ -n $project && -n $branch ]]; then
+    if live=$(_qff_tmux_session "$project/$branch") && [[ $live == present ]]; then
+      printf '%s' "$project/$branch"
+    fi
+  fi
+  return 0
+}
+
 # The issues waiting for the owner, a JSON array: the open ones labelled
 # factory:needs-you, then factory:ready, each {repo, issue, title, url, label,
-# tmux_session}. tmux_session is "<project>/<branch>" of the issue's run record
-# when that tmux session exists, else null (also when tmux errs). rc 1 when a
+# tmux_session, label_owed}. tmux_session is "<project>/<branch>" of the issue's
+# run record when that tmux session exists, else null (also when tmux errs).
+# label_owed is false on these rows: a label search returned them. rc 1 when a
 # search fails or answers something that is not a list.
+# After those come the hand-overs whose label is still owed (#490): one row per
+# run record whose outcome is needs-you and whose owed is factory:needs-you (a
+# waiting retry went to the owner, but factory:needs-you isn't on its issue yet,
+# so no search finds it; the janitor of a later pass finishes it), unless a
+# searched row already has that repo (any letter case) and issue:
+#   {repo, issue, title: null, url, label: "factory:needs-you", tmux_session,
+#    label_owed: true}
+# The record has no title, and the url is built from its repo and number;
+# tmux_session is worked out as for a searched row. These rows come from the
+# run records alone: no gh call, nothing logged or written. A record that
+# can't be used is skipped in silence and never fails the answer: an
+# unreadable file, one that isn't a JSON object, a repo that isn't a plain
+# slug, an issue number that isn't 1 to 15 digits or is 0 (read as decimal: a
+# leading zero is no octal). A project or branch with no such session gives null.
 _qff_waiting_json() {
-  local label raw entries line repo n project branch name row live
-  local -a rows=()
+  local label raw entries line repo n project branch name row f seen=$'\n'
+  local -a rows=() v
   for label in factory:needs-you factory:ready; do
     raw=$(gh search issues --owner "$QFF_OWNER" --label "$label" --state open \
       --json repository,number,title,url --limit 100 2>/dev/null </dev/null) || return 1
@@ -2448,16 +2650,39 @@ _qff_waiting_json() {
       n=$(jq -r '.issue | tostring' <<<"$line") || return 1
       project=$(qff_record_get "$repo" "$n" project) || project=""
       branch=$(qff_record_get "$repo" "$n" branch) || branch=""
-      name=""
-      if [[ -n $project && -n $branch ]]; then
-        if live=$(_qff_tmux_session "$project/$branch") && [[ $live == present ]]; then
-          name="$project/$branch"
-        fi
-      fi
-      row=$(jq -c --arg s "$name" '. + {tmux_session: (if $s == "" then null else $s end)}' <<<"$line") \
+      name=$(_qff_session_name "$project" "$branch")
+      row=$(jq -c --arg s "$name" \
+        '. + {tmux_session: (if $s == "" then null else $s end), label_owed: false}' <<<"$line") \
         || return 1
       rows+=("$row")
+      seen+="${repo,,}#$n"$'\n'
     done <<<"$entries"
+  done
+  # The owed hand-overs, from the run records (the pattern of qff_retry_pending:
+  # one jq per file, a sentinel line, every failure a skip).
+  for f in "$QFF_STATE_DIR"/runs/*.json; do
+    if [[ ! -f $f ]]; then continue; fi
+    raw=$(jq -r 'if type != "object" then error("not an object") else
+        if (.outcome | tostring) == "needs-you" and (.owed | tostring) == "factory:needs-you" then
+          [.repo, .n, .project, .branch]
+          | map(if . == null then "" else tostring end | gsub("[[:cntrl:]]"; " "))
+          | (.[], ".")
+        else empty end end' "$f" 2>/dev/null </dev/null) || continue
+    if [[ -z $raw ]]; then continue; fi
+    mapfile -t v <<<"$raw"
+    if ((${#v[@]} != 5)) || [[ ${v[4]} != . ]]; then continue; fi
+    repo=${v[0]} n=${v[1]} project=${v[2]} branch=${v[3]}
+    if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]{1,15}$ ]]; then continue; fi
+    n=$((10#$n))
+    if ((n == 0)); then continue; fi
+    if [[ $seen == *$'\n'"${repo,,}#$n"$'\n'* ]]; then continue; fi
+    name=$(_qff_session_name "$project" "$branch")
+    row=$(jq -nc --arg repo "$repo" --arg n "$n" --arg s "$name" \
+      '{repo: $repo, issue: ($n | tonumber), title: null,
+        url: "https://github.com/\($repo)/issues/\($n)", label: "factory:needs-you",
+        tmux_session: (if $s == "" then null else $s end), label_owed: true}') || continue
+    rows+=("$row")
+    seen+="${repo,,}#$n"$'\n'
   done
   if ((${#rows[@]} == 0)); then echo '[]'; return 0; fi
   printf '%s\n' "${rows[@]}" | jq -sc '.'
@@ -2503,6 +2728,11 @@ _qff_last_pass_json() (
 # refresh its own cache). rc 1, one line on stderr naming the source and nothing
 # on stdout, when a source can't be read: runs.log, factory.log, a waiting
 # search, the queue.
+# waiting is _qff_waiting_json's list: the issues a label search returned
+# (factory:needs-you, then factory:ready), then the hand-overs whose
+# factory:needs-you label is still owed, from the run records (#490), each
+# {repo, issue, title, url, label, tmux_session, label_owed}; label_owed is true
+# only on those, and their title is null.
 # paused_reason is the pause file's first line (control characters become
 # spaces), null without a file or with an empty first line (an owner's touch).
 # retry is null, or the earliest waiting `retry` record (qff_retry_pending), from
@@ -2583,7 +2813,8 @@ qff_status_json() {
 # reasons are other people's text: control characters become spaces, so nothing
 # in them can drive the terminal. It also reads QFF_DAILY_CAP: cap is null in
 # the JSON both for no cap (empty) and for an invalid value, and the Today line
-# tells them apart.
+# tells them apart. A waiting row whose label is still owed has no title: that
+# line says "(label not on yet)" in its place.
 qff_status_text() {
   jq -r --arg cap_knob "$QFF_DAILY_CAP" '
     . as $top |
@@ -2621,7 +2852,7 @@ qff_status_text() {
     "",
     "Waiting for you (\(.waiting | length)):",
     (if (.waiting | length) == 0 then "  nothing" else
-       .waiting[] | "  \(.label | clean)  \(issue)  \(.title | clean)"
+       .waiting[] | "  \(.label | clean)  \(issue)  \(if .label_owed == true then "(label not on yet)" else (.title | clean) end)"
                     + (if .tmux_session == null then "" else "  [tmux \(.tmux_session | clean)]" end) end),
     "",
     "Queue (\(.queue | length))\(if .retry == null then "" else " — on hold while a retry waits" end):",
@@ -2969,6 +3200,55 @@ _qff_session_idle() {
   echo "$live"
 }
 
+# Finish the labels of a hand-over that couldn't finish them itself, for the
+# run record of <owner/repo>#<n> (both checked by the caller), which says
+# outcome needs-you and owed=factory:needs-you: a waiting retry went to the
+# owner, and factory:needs-you couldn't be added (so factory:retry stayed on),
+# or it was added and factory:retry didn't come off (finish_pass, in the CLI).
+# No pass reads factory:retry off an issue whose record says needs-you, so the
+# janitor does, one try per record per pass:
+#   1. the issue's labels are read (gh issue view --json state,labels; open or
+#      closed, its state doesn't matter); a failed call, or an answer that
+#      isn't an object with a list of labels → logged, tried again next pass,
+#      nothing edited blind;
+#   2. factory:needs-you is added unless the issue shows it; a failure →
+#      logged, tried again next pass, and factory:retry is left on (an issue
+#      with neither label would look unclaimed);
+#   3. factory:retry is removed when the issue shows it; a failure → logged,
+#      tried again next pass;
+#   4. owed is cleared in the record (a failure is logged; the next pass then
+#      finds both labels as they should be and has only the record to clear).
+# Labels only, no comment, no notification, no tmux: the owner heard at the
+# hand-over. Known limit: the hand-over's comment was tried once, at the
+# hand-over; when that failed too, it is not posted later.
+# Always rc 0, nothing on stdout.
+_qff_janitor_owed() {
+  local repo="$1" n="$2" raw have
+  raw=$(gh issue view "$n" -R "$repo" --json state,labels 2>/dev/null </dev/null) || raw=""
+  # "<factory:needs-you on> <factory:retry on>", each true or false.
+  have=$(jq -r -e 'if type == "object" and (.labels | type) == "array"
+      then [.labels[] | (.name? // "") | tostring] as $l
+        | "\(any($l[]; . == "factory:needs-you")) \(any($l[]; . == "factory:retry"))"
+      else error("unreadable") end' <<<"$raw" 2>/dev/null) || have=""
+  case $have in
+    "true true" | "true false" | "false true" | "false false") ;;
+    *) qff_log "janitor: $repo#$n — hand-over labels unreadable, retried next pass"; return 0 ;;
+  esac
+  if [[ $have == false* ]] \
+    && ! gh issue edit "$n" -R "$repo" --add-label factory:needs-you >/dev/null 2>&1 </dev/null; then
+    qff_log "janitor: $repo#$n — adding factory:needs-you failed, retried next pass"; return 0
+  fi
+  if [[ $have == *true ]] \
+    && ! gh issue edit "$n" -R "$repo" --remove-label factory:retry >/dev/null 2>&1 </dev/null; then
+    qff_log "janitor: $repo#$n — removing factory:retry failed, retried next pass"; return 0
+  fi
+  if ! qff_record_write "$repo" "$n" owed= 2>/dev/null; then
+    qff_log "janitor: $repo#$n — record update failed"
+  fi
+  qff_log "janitor: $repo#$n — hand-over finished"
+  return 0
+}
+
 # One run record (see qff_janitor). Every early return leaves it in place.
 # First, before any other decision about the record: when it still says
 # locked=1 (its repo and number valid), the factory's own lock is retried, one
@@ -2978,6 +3258,11 @@ _qff_session_idle() {
 # is orphan recovery's, found by its factory:working label; one that can't be
 # read is left for the next pass). A failure is logged, and the record goes on
 # as it would have.
+# Next, a needs-you record that says owed=factory:needs-you (its repo and
+# number valid) has the labels of its hand-over finished (_qff_janitor_owed),
+# one try per record per pass. owed is read from the record only at outcome
+# needs-you; a record at any other outcome, or one that owes nothing, costs no
+# gh call here. Whatever comes of the try, the record goes on as it would have.
 _qff_janitor_one() {
   local file="$1" raw repo n outcome branch pr checkout project bead
   local view verdict merged="" merged_oid="" lookup=1 listed session live b src tip wtdirty have_branch=0
@@ -3011,6 +3296,10 @@ _qff_janitor_one() {
   fi
   if ((unlock)) && ! qff_issue_unlock "$repo" "$n"; then
     qff_log "janitor: $repo#$n — unlock failed"
+  fi
+  if ((valid)) && [[ $outcome == needs-you ]] \
+    && [[ $(qff_record_get "$repo" "$n" owed 2>/dev/null) == factory:needs-you ]]; then
+    _qff_janitor_owed "$repo" "$n"
   fi
   case $outcome in needs-you | ready) ;; *) return 0 ;; esac
   if ((!valid)); then
@@ -3168,7 +3457,17 @@ _qff_janitor_one() {
 # A failed unlock is logged, and tried again next pass only while the record
 # stays: a record that qualifies is cleaned up and deleted as above all the
 # same, and then nothing remembers the lock — it stays until the owner takes
-# it off by hand. Always rc 0; problems are logged.
+# it off by hand.
+# Right after that, for every needs-you record that says
+# owed=factory:needs-you (a waiting retry handed to the owner whose
+# factory:needs-you couldn't be added, or whose factory:retry didn't come off:
+# no pass looks at such an issue again), the hand-over's labels are finished
+# from what the issue shows now: factory:needs-you added when it is missing,
+# then factory:retry removed when it is on, then owed cleared. One try per
+# record per pass (_qff_janitor_owed); a failure is logged and tried again
+# next pass, also only while the record stays. Labels only: no comment, no
+# notification, no tmux session (the owner heard at the hand-over).
+# Always rc 0; problems are logged.
 qff_janitor() {
   local f
   if [[ ! -d $QFF_STATE_DIR/runs ]]; then return 0; fi
