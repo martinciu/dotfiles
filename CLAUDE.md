@@ -215,8 +215,8 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   passes the gate but touches a path in the repo's `.quickfix-factory-hold` (read from
   the base branch; `any` / `new` / `live`, first match wins) isn't merged: it ends
   `factory:ready`, and the issue comment names the step to run after the merge
-  (bootstrap, `install`, `theme-set`); a new whole-linked directory gets a `live`
-  line there. Pause: `touch
+  (bootstrap, `install`, `theme-set`); a directory that starts being linked whole
+  gets a `live` line there, and one that stops loses it. Pause: `touch
   ~/.config/quickfix-factory/pause`. Env `QFF_*` overrides the defaults (timeout
   7200 s, owner, trusted commenters, state/log dirs); no daily cap by default
   (`QFF_DAILY_CAP=<n>` sets one). Before a

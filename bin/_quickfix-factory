@@ -1751,7 +1751,7 @@ _qff_pr_files() {
 # without the file means no rules. Blank lines and lines starting with "#"
 # are skipped; every other line is
 #     <mode> <path> [<hint>]
-# split on runs of spaces / tabs (a CR at the line's end is dropped):
+# split on runs of spaces / tabs (a line ends at LF, CRLF or a lone CR):
 #   mode  any   any change to the path holds the PR
 #         new   a file added, removed or renamed there holds it (every status
 #               but "modified")
@@ -1808,7 +1808,7 @@ qff_hold_reason() {
       then error("bad tree") else .[0].tree end
       | if any(.[]; type != "object") then error("bad entry") else map(select(.path == $p)) end
       | if length == 0 then "none"
-        elif length == 1 and .[0].type == "blob" and (.[0].sha | type) == "string" then .[0].sha
+        elif length == 1 and .[0].type == "blob" and (.[0].sha | type) == "string" and (.[0].sha | test("^[0-9a-f]{40}$")) then .[0].sha
         else error("odd entry") end' <<<"$raw" 2>/dev/null) \
     || { echo "hold rules unavailable"; return 2; }
   if [[ $sha != none ]]; then
@@ -1822,7 +1822,7 @@ qff_hold_reason() {
       def distinct: reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end);
       # The rule lines, in file order: [{mode, path, hint}]; a line that is not a rule is an error.
       def parsed:
-        [ $rules | split("\n")[]
+        [ $rules | gsub("\r\n?"; "\n") | split("\n")[]
           | sub("^[ \t\r]+"; "") | sub("[ \t\r]+$"; "")
           | select(. != "" and (startswith("#") | not))
           | capture("^(?<mode>[^ \t]+)(?:[ \t]+(?<path>[^ \t]+)(?:[ \t]+(?<hint>.*))?)?$")

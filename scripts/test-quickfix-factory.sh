@@ -3918,6 +3918,9 @@ assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/gruppo --add-label
 assert_not_contains "$(logf gh.log)" "pr merge" "pass: merge-ready in gruppo (on QFF_NO_MERGE) -> no pr merge"
 assert_not_contains "$(logf gh.log)" "pr checks" "pass: merge-ready in gruppo (on QFF_NO_MERGE) -> no gate either"
 assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/gruppo --remove-label factory:working" "pass: gruppo (on QFF_NO_MERGE) -> factory:working removed"
+assert_eq "$(comments)" "issue comment 547 -R martinciu/gruppo --body 🏭 quickfix-factory: ready to merge $EM https://github.com/martinciu/gruppo/pull/12" \
+  "pass: merge-ready in gruppo (on QFF_NO_MERGE) -> one issue comment with the reason and the PR link"
+assert_not_contains "$(logf gh.log)" "git/trees" "pass: merge-ready in gruppo (on QFF_NO_MERGE) -> the hold is not evaluated"
 cli_reset
 set_search "$(issue_obj martinciu/gruppo 547 martinciu 2026-11-01T00:00:00Z quick-fix)"
 run_cli
@@ -4065,6 +4068,8 @@ assert_contains "$(logf gh.log)" "repo view martinciu/ccpulse --json defaultBran
 assert_not_contains "$(logf gh.log)" "pr merge" "pass: paused before the merge -> no pr merge"
 assert_contains "$(logf gh.log)" "--add-label factory:ready" "pass: paused before the merge -> factory:ready"
 assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=ready rc=0 reason=paused before merge" "pass: ... reason 'paused before merge'"
+assert_eq "$(comments)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: paused before merge $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "pass: paused before the merge -> one issue comment with the reason and the PR link"
 rm -f "$SHIM/gh.hook"
 
 # ── merge-ready, held by the repo's hold rules ──
@@ -4470,6 +4475,9 @@ assert_eq "$(rec outcome)" "ready" "undecided denial: merge-ready -> ready"
 assert_contains "$(summary)" "reason=ready to merge $EM auto mode couldn't check 1 action(s) (1 permission denial(s): Bash)" "undecided denial: reason + note"
 assert_not_contains "$(logf gh.log)" "pr merge" "undecided denial: no merge"
 assert_not_contains "$(logf gh.log)" "pr checks" "undecided denial: the gate is skipped"
+assert_eq "$(comments)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: ready to merge $EM auto mode couldn't check 1 action(s) (1 permission denial(s): Bash) $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "undecided denial: one issue comment with the reason, the note and the PR link"
+assert_not_contains "$(logf gh.log)" "git/trees" "undecided denial: the hold is not evaluated"
 cli_reset; claude_says $'did the work\nFACTORY: merge-ready PR #12' "$ONE"; run_cli
 assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12 (1 permission denial(s): Bash)" "classifier refusal: the gate as today"
 cli_reset; claude_says $'did the work\nFACTORY: merge-ready PR #12' '.permission_denials = [{tool_name:"Bash"},{tool_name:"Edit"},{tool_name:"Bash"}]'; run_cli
@@ -6779,6 +6787,8 @@ set_hold "$R"
 assert_eq "$(hold "[$(pf bin-old/x "" added),$(pf sbin/x "" added),$(pf Brewfile.lock.json),$(pf xBrewfile)]")" "0|" "hold: look-alike paths -> not held"
 set_hold $'any\tBrewfile\tbootstrap.sh  \r\nnew  bin/   bootstrap.sh\r'
 assert_eq "$(hold "[$(pf Brewfile),$(pf bin/ap "" added)]")" "1|$A bootstrap.sh (Brewfile +1 more)" "hold: CRLF, tabs and trailing spaces parse like their plain twin"
+set_hold $'any Brewfile bootstrap.sh\rnew bin/ bootstrap.sh\rany launchd/ quickfix-factory install'
+assert_eq "$(hold "[$(pf bin/ap "" added),$(pf launchd/a.plist)]")" "1|$A bootstrap.sh; quickfix-factory install (bin/ap +1 more)" "hold: CR-only line ends parse like their LF twin"
 set_hold $'any a*/ star\nany [x]/ bracket'
 assert_eq "$(hold "[$(pf abc/f),$(pf x/f)]")" "0|" "hold: glob characters in a rule are literal (no pattern match)"
 assert_eq "$(hold "[$(pf 'a*/f'),$(pf '[x]/f')]")" "1|$A star; bracket (a*/f +1 more)" "hold: ... and match the literal path"
@@ -6796,7 +6806,8 @@ touch "$SHIM/tree.fail"; assert_eq "$(hold "[$(pf a.go)]")" "2|hold rules unavai
 for bad in '' 'garbage' '[]' '{"tree":[],"truncated":true}' '{"truncated":false}' \
            '{"tree":[],"truncated":false}{"tree":[],"truncated":false}' \
            "{\"truncated\":false,\"tree\":[{\"path\":\"$HF\",\"type\":\"tree\",\"sha\":\"$(printf 'b%.0s' {1..40})\"}]}" \
-           "{\"truncated\":false,\"tree\":[{\"path\":\"$HF\",\"type\":\"blob\",\"sha\":\"zz\"}]}"; do
+           "{\"truncated\":false,\"tree\":[{\"path\":\"$HF\",\"type\":\"blob\",\"sha\":\"zz\"}]}" \
+           "{\"truncated\":false,\"tree\":[{\"path\":\"$HF\",\"type\":\"blob\",\"sha\":\"none\"}]}"; do
   printf '%s' "$bad" >"$SHIM/tree.json"
   assert_eq "$(hold "[$(pf a.go)]")" "2|hold rules unavailable" "hold: tree answer '${bad:0:40}' -> unavailable"
 done
@@ -6869,6 +6880,9 @@ assert_eq "$(hold "[$(pf .config/fish/conf.d/50-x.fish "" added)]")" "1|$A boots
 assert_eq "$(hold "[$(pf .config/fish/conf.d/30-aliases.fish),$(pf .config/tmux/tmux.conf)]")" "0|" "hold (dotfiles): edits to linked files are not held"
 assert_eq "$(hold "[$(pf .config/tmux/bin/tmux-x "" added),$(pf .config/fish/functions/x.fish "" added),$(pf .config/nvim/lua/plugins/x.lua "" added)]")" "0|" \
   "hold (dotfiles): new files in whole-linked directories are not held (#496, #420)"
+while IFS= read -r d; do
+  assert_eq "$(hold "[$(pf "${d}new-file" "" added)]")" "0|" "hold (dotfiles): a new file under live $d is not held"
+done < <(awk '$1 == "live" {print $2}' "$REPO/$HF")
 assert_eq "$(hold "[$(pf .config/lazygit/config-base.yml)]")" \
   "1|$A theme-set to the current theme (bootstrap.sh first for a new file) (.config/lazygit/config-base.yml)" "hold (dotfiles): an input of a generated config"
 assert_eq "$(hold "[$(pf .config/lazygit/config-base.yml),$(pf bin/new "" added)]")" \
