@@ -1978,7 +1978,7 @@ _qff_session_name() {
 # run record whose outcome is needs-you and whose owed is factory:needs-you (a
 # waiting retry went to the owner, but factory:needs-you isn't on its issue yet,
 # so no search finds it; the janitor of a later pass finishes it), unless a
-# searched row already has that repo and issue:
+# searched row already has that repo (any letter case) and issue:
 #   {repo, issue, title: null, url, label: "factory:needs-you", tmux_session,
 #    label_owed: true}
 # The record has no title, and the url is built from its repo and number;
@@ -2013,7 +2013,7 @@ _qff_waiting_json() {
         '. + {tmux_session: (if $s == "" then null else $s end), label_owed: false}' <<<"$line") \
         || return 1
       rows+=("$row")
-      seen+="$repo#$n"$'\n'
+      seen+="${repo,,}#$n"$'\n'
     done <<<"$entries"
   done
   # The owed hand-overs, from the run records (the pattern of qff_retry_pending:
@@ -2033,14 +2033,14 @@ _qff_waiting_json() {
     if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]{1,15}$ ]]; then continue; fi
     n=$((10#$n))
     if ((n == 0)); then continue; fi
-    if [[ $seen == *$'\n'"$repo#$n"$'\n'* ]]; then continue; fi
+    if [[ $seen == *$'\n'"${repo,,}#$n"$'\n'* ]]; then continue; fi
     name=$(_qff_session_name "$project" "$branch")
     row=$(jq -nc --arg repo "$repo" --arg n "$n" --arg s "$name" \
       '{repo: $repo, issue: ($n | tonumber), title: null,
         url: "https://github.com/\($repo)/issues/\($n)", label: "factory:needs-you",
         tmux_session: (if $s == "" then null else $s end), label_owed: true}') || continue
     rows+=("$row")
-    seen+="$repo#$n"$'\n'
+    seen+="${repo,,}#$n"$'\n'
   done
   if ((${#rows[@]} == 0)); then echo '[]'; return 0; fi
   printf '%s\n' "${rows[@]}" | jq -sc '.'

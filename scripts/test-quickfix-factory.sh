@@ -5996,6 +5996,19 @@ qff_record_write martinciu/gruppo 548 owed=factory:needs-you; run_cli status --j
 assert_eq "$(sj '[.waiting[] | select(.issue == 548) | .label_owed]')" "[false]" "status: owed on an issue the search found -> that issue once, label_owed false"
 assert_eq "$(sj '[.waiting[].issue]')" "[548,9,601]" "status: ... and no other row"
 qff_record_write martinciu/gruppo 548 owed=
+# ... whatever the case of the slug in the record (a run record keeps the slug
+# as --issue typed it, a searched row GitHub's nameWithOwner). It has its own
+# file: on a case-insensitive filesystem qff_record_write would reuse the gruppo
+# record's file, which later cases depend on.
+printf '%s' '{"repo":"Martinciu/Gruppo","n":"548","outcome":"needs-you","owed":"factory:needs-you"}' >"$RUNS/case.json"
+run_cli status --json
+assert_eq "$(sj '[.waiting[] | select(.issue == 548) | [.repo, .label_owed]]')" '[["martinciu/gruppo",false]]' \
+  "status: an owed record whose slug differs in case from the search row's -> that issue once, label_owed false"
+assert_eq "$(sj '[.waiting[].issue]')" "[548,9,601]" "status: ... and no other row"
+run_cli status
+assert_contains "$out" "Waiting for you (3):" "status text: ... counted once"
+assert_not_contains "$out" "Martinciu/Gruppo" "status text: ... no second line for the differently cased slug"
+rm -f "$RUNS/case.json"
 # Same number, other repo: another issue.
 qff_record_write martinciu/ccpulse 548 project=ccpulse branch=548 outcome=needs-you owed=factory:needs-you; run_cli status --json
 assert_eq "$(sj '[.waiting[] | select(.issue == 548) | [.repo, .label_owed]]')" '[["martinciu/gruppo",false],["martinciu/ccpulse",true]]' \
