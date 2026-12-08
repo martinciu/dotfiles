@@ -127,8 +127,10 @@ fi
 #                          else createdAt of pr-view-<pr>.json when it has one,
 #                          else now), locked-<pr> (else false; not the world's
 #                          locked default) and lock-events-<pr> (lines
-#                          "LockedEvent <ISO>" / "UnlockedEvent <ISO>")
-#                          (pr-lock.fail). <pr> is the number=<pr> argument.
+#                          "LockedEvent <ISO>" / "UnlockedEvent <ISO>"; any
+#                          other line → exit 99, never an event left out)
+#                          (pr-lock.fail). <pr> is the number=<pr> argument
+#                          (none, or not a number → exit 99).
 #                          Times are whole seconds, UTC (YYYY-MM-DDTHH:MM:SSZ):
 #                          jq's fromdateiso8601 rejects a fraction, which the
 #                          `ago` helper prints. pr_hist writes pr-created and
@@ -390,8 +392,11 @@ case "$1 $2" in
                    else echo 1; fi ;;
   "api graphql")   case $A in
                      *"pullRequest("*)
-                       [ -e "$d/pr-lock.fail" ] && die "HTTP 502"
                        n=""; for a in "$@"; do case $a in number=*) n=${a#number=} ;; esac; done
+                       case $n in
+                         ''|*[!0-9]*) echo "gh shim: a pullRequest( query needs number=<pr>, got '$n'" >&2; exit 99 ;;
+                       esac
+                       [ -e "$d/pr-lock.fail" ] && die "HTTP 502"
                        if [ -f "$d/pr-lock-$n.json" ]; then cat "$d/pr-lock-$n.json"
                        else
                          created=""
@@ -401,7 +406,11 @@ case "$1 $2" in
                          locked=false
                          [ -f "$d/locked-$n" ] && [ "$(cat "$d/locked-$n")" = true ] && locked=true
                          if [ -f "$d/lock-events-$n" ]; then
-                           events=$(jq -Rnc '[inputs | split(" ") | select(length == 2) | {__typename: .[0], createdAt: .[1]}]' "$d/lock-events-$n")
+                           events=$(jq -Rnc '[inputs | split(" ")
+                             | if length == 2 and (.[0] == "LockedEvent" or .[0] == "UnlockedEvent")
+                               then {__typename: .[0], createdAt: .[1]} else error("bad line") end]' \
+                             "$d/lock-events-$n" 2>/dev/null) \
+                             || { echo "gh shim: a line of lock-events-$n is not '<LockedEvent|UnlockedEvent> <time>'" >&2; exit 99; }
                          else events='[]'; fi
                          jq -nc --arg c "$created" --argjson l "$locked" --argjson ev "$events" \
                            '{data:{repository:{pullRequest:{createdAt:$c, locked:$l,
@@ -7794,6 +7803,25 @@ rm -f "$SHIM/graphql.fail"; printf '%s' 'garbage' >"$SHIM/graphql.json"; chk
 assert_eq "$rc:$out" "0:" "pr lock fixtures: ... nor does graphql.json (a pr-lock call is the shim's own branch)"
 out=$(qff_edit_reason martinciu/ccpulse 547); rc=$?
 assert_eq "$rc:$out" "1:edit check failed" "pr lock fixtures: ... while the edit check still reads graphql.json"
+# what the shim can't answer faithfully it refuses, as any call it doesn't
+# know (exit 99, never a made-up answer): a PR lock query that came without its
+# number, and a lock-events line that is not "<LockedEvent|UnlockedEvent> <time>"
+# (left out, it would be a lock or an unlock the history silently lacks)
+clear_fixtures
+out=$(gh api graphql -f owner=martinciu -f name=ccpulse -f query="$_QFF_PR_LOCK_QUERY" 2>&1); rc=$?
+assert_eq "$rc:$out" "99:gh shim: a pullRequest( query needs number=<pr>, got ''" \
+  "pr lock fixtures: a PR lock query without number=<pr> -> exit 99, no default answer"
+out=$(gh api graphql -f owner=martinciu -f name=ccpulse -F number=12x -f query="$_QFF_PR_LOCK_QUERY" 2>&1); rc=$?
+assert_eq "$rc:$out" "99:gh shim: a pullRequest( query needs number=<pr>, got '12x'" \
+  "pr lock fixtures: ... nor with a number that is none"
+for line in 'LockedEvent' 'Locked 2026-12-08T10:00:03Z' 'LockedEvent 2026-12-08T10:00:03Z junk' ''; do
+  printf 'LockedEvent 2026-12-08T10:00:01Z\n%s\n' "$line" >"$SHIM/lock-events-12"
+  out=$(gh api graphql -f owner=martinciu -f name=ccpulse -F number=12 -f query="$_QFF_PR_LOCK_QUERY" 2>&1); rc=$?
+  assert_eq "$rc:$out" "99:gh shim: a line of lock-events-12 is not '<LockedEvent|UnlockedEvent> <time>'" \
+    "pr lock fixtures: a lock-events line '$line' -> exit 99, not an event left out"
+done
+echo true >"$SHIM/locked-12"; chk
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock fixtures: ... which the lock check reads as unavailable, never as clean"
 clear_fixtures
 
 # the call shapes
