@@ -1614,6 +1614,29 @@ qff_pr_watch_round() {
   return 1
 }
 
+# _qff_pr_finding_reason <owner/repo> <n> → reason contract, for what a round
+# read on the claim's PR under its lock: the pr_finding of the run record of
+# <owner/repo>#<n> (_qff_pr_round writes it once and never clears it for the
+# claim). rc 0 and silent when the record holds none, or when there is no
+# record at all (nothing was watched, so nothing was found). Else rc 1 + one
+# line: the finding as it was recorded ("PR review by <login>", "PR comments
+# unavailable", …), or "run record unreadable" when a record is there but can't
+# be read, and for bad arguments: a record that may hide a finding is never
+# taken for one without. No gh call. untrusted_reason (the CLI) and
+# qff_merge_gate ask this before they ask about the PR's lock and read its
+# thread as it is now: what an author posted and deleted again is in no thread
+# any more, only here.
+_qff_pr_finding_reason() {
+  local f out
+  if ! f=$(_qff_record_path "${1-}" "${2-}"); then echo "run record unreadable"; return 1; fi
+  # -L: a dangling link is a record that is there and can't be read.
+  if [[ ! -e $f && ! -L $f ]]; then return 0; fi
+  if ! out=$(qff_record_get "$1" "$2" pr_finding); then echo "run record unreadable"; return 1; fi
+  out=${out//[$'\n\r']/ }
+  if [[ -n $out ]]; then printf '%s\n' "$out"; return 1; fi
+  return 0
+}
+
 # How long a push counts as "just pushed" for qff_pr_watch, in seconds. Not a
 # knob: measured on 20 PRs of this repo (2026-12-02 to 12-07), the PR was
 # opened 1 to 41 s after the branch's last push.
@@ -2119,6 +2142,19 @@ _qff_ci_config_reason() {
 #                          write access could add or delete a comment since)
 #   comment by <login> …   see qff_comment_reason
 #   edited by <login> …    see qff_edit_reason
+#   run record unreadable  the run record of <owner/repo>#<n> is there but can't
+#                          be read, so what the watcher found can't be told (no
+#                          record at all: no finding)
+#   <the watcher's finding>
+#                          that record's pr_finding, as it stands: what the
+#                          watcher read on the PR under its lock, e.g. "PR
+#                          review by <login>" (see _qff_pr_finding_reason); it
+#                          holds even when the thread is clean again by now
+#   PR lock unavailable | PR lock lifted | PR unlocked | PR locked late (<N> s)
+#                          see qff_pr_lock_reason (public repos only): by
+#                          GitHub's history the PR must be locked, have been
+#                          locked within QFF_PR_LOCK_MAX_GAP seconds of its
+#                          creation, and never have been unlocked
 #   PR comment by <login> …
 #                          see qff_pr_comment_reason (public repos only)
 # The PR number comes from the headless run, so it is untrusted: the identity
@@ -2210,6 +2246,12 @@ qff_merge_gate() {
   if ! out=$(qff_lock_reason "$repo" "$n"); then echo "${out:-lock unavailable}"; return 1; fi
   if ! out=$(qff_comment_reason "$repo" "$n"); then echo "${out:-comments unavailable}"; return 1; fi
   if ! out=$(qff_edit_reason "$repo" "$n"); then echo "${out:-edit check failed}"; return 1; fi
+  # The PR's own thread, last, and before it what can vouch for that thread: a
+  # clean thread says nothing when a stranger was seen on it under the lock
+  # (and deleted the comment since), or when the PR wasn't locked in time, so
+  # that anything could have been posted, read by the run and deleted.
+  if ! out=$(_qff_pr_finding_reason "$repo" "$n"); then echo "${out:-run record unreadable}"; return 1; fi
+  if ! out=$(qff_pr_lock_reason "$repo" "$pr"); then echo "${out:-PR lock unavailable}"; return 1; fi
   if ! out=$(qff_pr_comment_reason "$repo" "$pr"); then echo "${out:-PR comments unavailable}"; return 1; fi
   printf '%s\n' "$oid"
   return 0

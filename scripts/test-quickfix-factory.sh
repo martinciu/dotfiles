@@ -178,8 +178,13 @@ fi
 #                          (locked.fail)
 #        api repos/<repo>/issues/<n>/lock -X PUT
 #                       → writes true to $SHIM/locked-<n> and appends
-#                          "LockedEvent <now>" to lock-events-<n> (lock.fail;
-#                          lock.noop succeeds without changing either)
+#                          "LockedEvent <time>" to lock-events-<n>: the time is
+#                          lock-stamp-<n> as is when that file exists (what
+#                          GitHub's history will say, whenever the call really
+#                          comes: pr_lock_gap writes it), else now (lock.fail,
+#                          or lock-<n>.fail for that number only, so a PR's
+#                          lock fails and its issue's doesn't; lock.noop
+#                          succeeds without changing either)
 #        api repos/<repo>/issues/<n>/lock -X DELETE
 #                       → writes false to $SHIM/locked-<n> and appends
 #                          "UnlockedEvent <now>" to lock-events-<n> (unlock.fail,
@@ -414,9 +419,10 @@ case "$1 $2" in
   "api repos/"*/issues/*/lock)
                    n=${2%/lock}; n=${n##*/}
                    case $A in
-                     *" -X PUT "*)    [ -e "$d/lock.fail" ] && die "HTTP 403"
+                     *" -X PUT "*)    { [ -e "$d/lock.fail" ] || [ -e "$d/lock-$n.fail" ]; } && die "HTTP 403"
                                       [ -e "$d/lock.noop" ] || { echo true >"$d/locked-$n"
-                                        echo "LockedEvent $(date -u +%FT%TZ)" >>"$d/lock-events-$n"; } ;;
+                                        at=""; [ -f "$d/lock-stamp-$n" ] && at=$(cat "$d/lock-stamp-$n")
+                                        echo "LockedEvent ${at:-$(date -u +%FT%TZ)}" >>"$d/lock-events-$n"; } ;;
                      *" -X DELETE "*) { [ -e "$d/unlock.fail" ] || [ -e "$d/unlock-$n.fail" ]; } && die "HTTP 403"
                                       [ -e "$d/unlock.noop" ] || { echo false >"$d/locked-$n"
                                         echo "UnlockedEvent $(date -u +%FT%TZ)" >>"$d/lock-events-$n"; } ;;
@@ -743,6 +749,24 @@ pr_hist() {
     printf '%s %s\n' "$1" "$(date -u -r $((now - $2)) +%FT%TZ)" >>"$SHIM/lock-events-$pr"
     shift 2
   done
+}
+# pr_locked_in_time <pr> → PR <pr> as GitHub shows one that was locked in time
+# and still is: opened 100 s ago, locked 2 s later, locked now. What a world
+# needs wherever the lock check (qff_pr_lock_reason) is to find nothing: the
+# merge gate's passing world, a waiting retry's recorded PR, a PR somebody else
+# locked. A bare `echo true >locked-<pr>` is no such PR: locked with no lock
+# event on record reads "PR lock unavailable".
+pr_locked_in_time() { pr_hist "$1" 100 LockedEvent 98; echo true >"$SHIM/locked-$1"; }
+# pr_lock_gap <pr> <gap-s> → PR <pr>, not locked yet, as GitHub will date it:
+# opened at one whole second (pr-created-<pr>), and a lock call on it stamped
+# <gap-s> seconds after that (lock-stamp-<pr>), whenever the call really comes.
+# The gap the lock check measures is then this number, never the time a pass
+# took to reach its PUT: no CLI case depends on the wall clock for it.
+pr_lock_gap() {
+  local now
+  now=$(date +%s)
+  date -u -r $((now - 100)) +%FT%TZ >"$SHIM/pr-created-$1"
+  date -u -r $((now - 100 + $2)) +%FT%TZ >"$SHIM/lock-stamp-$1"
 }
 
 HF=.quickfix-factory-hold
@@ -1812,7 +1836,7 @@ clear_fixtures() {
     "${SHIM:?}"/review-comments*.json "${SHIM:?}"/reviews*.json "${SHIM:?}/visibility" \
     "${SHIM:?}/ccpulse.json" "${SHIM:?}/ccpulse.out" "${SHIM:?}/ccpulse.sleep" "${SHIM:?}/ccpulse.fork" \
     "${SHIM:?}"/locked-* "${SHIM:?}"/*.noop "${SHIM:?}/rec-at-put.json" \
-    "${SHIM:?}"/pr-lock-*.json "${SHIM:?}"/pr-created-* "${SHIM:?}"/lock-events-* \
+    "${SHIM:?}"/pr-lock-*.json "${SHIM:?}"/pr-created-* "${SHIM:?}"/lock-events-* "${SHIM:?}"/lock-stamp-* \
     "${SHIM:?}/pr-lookup.json" \
     "${SHIM:?}/tree.json" "${SHIM:?}/hold-rules"
 }
@@ -2328,6 +2352,7 @@ echo "qff_merge_gate"
 new_world
 echo true >"$SHIM/locked"   # the pass locked the issue before the run; clear_fixtures keeps this
 claimed_issue
+pr_locked_in_time 12        # ... and the watcher locked the run's PR in time (clear_fixtures drops this: seed it again)
 QFF_MERGEABLE_WAIT=0
 GW=$(mk_repo "$T/gate" martinciu/ccpulse)     # stands in for the run's worktree
 git -C "$GW" switch -q -c 547-fix
@@ -2734,6 +2759,93 @@ rm -f "$SHIM/visibility" "$SHIM/reviews-12.json"; touch "$SHIM/reviews.fail"
 out=$(gate); rc=$?
 assert_eq "$rc:$out" "1:PR comments unavailable" "gate: the PR's reviews unreadable -> 'PR comments unavailable'"
 rm -f "$SHIM/reviews.fail"
+
+# The PR's lock, from GitHub's history (qff_pr_lock_reason), and before it what
+# the watcher read on the PR under that lock (the run record's pr_finding).
+# Both come after the issue's own checks and before the PR's thread as it is
+# now: a thread somebody cleaned up since can't vouch for a PR that wasn't
+# locked in time, or for one a stranger was seen on.
+GREC="$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json"
+PR_HIST_Q="api graphql -f owner=martinciu -f name=ccpulse -F number=12 -f query="
+set_pr; set_checks 0 "$GREEN"; reset_logs
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: a PR locked 2 s after it was opened, still locked -> pass"
+assert_contains "$(logf gh.log)" "$PR_HIST_Q" "gate: reads the PR's lock history (one graphql query naming the PR)"
+assert_order "gate: ... after the issue's edit history, before the PR's thread" \
+  "-F number=547 -f query=" "$PR_HIST_Q" "api repos/martinciu/ccpulse/issues/12/comments --paginate"
+pr_hist 12 100; echo false >"$SHIM/locked-12"; reset_logs
+out=$(gate_then_merge); rc=$?
+assert_eq "$rc:$out" "1:blocked: PR unlocked" "gate: a PR that was never locked -> no merge"
+assert_not_contains "$(logf gh.log)" "pr merge" "gate: a PR that was never locked -> no pr merge"
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:PR unlocked" "gate: a PR that was never locked"
+pr_hist 12 100 LockedEvent 40; echo true >"$SHIM/locked-12"
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:PR locked late (60 s)" "gate: a PR locked a minute after it was opened"
+out=$(QFF_PR_LOCK_MAX_GAP=60 gate); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: ... which QFF_PR_LOCK_MAX_GAP=60 lets through (the knob is the check's)"
+pr_hist 12 100 LockedEvent 98 UnlockedEvent 50 LockedEvent 40
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:PR lock lifted" "gate: a lock that was taken off"
+pr_locked_in_time 12; touch "$SHIM/pr-lock.fail"
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:PR lock unavailable" "gate: a lock history that can't be read"
+rm -f "$SHIM/pr-lock.fail"
+pr_hist 12 100; echo true >"$SHIM/locked-12"
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:PR lock unavailable" "gate: a PR that reads locked with no lock event in its history"
+# The order around the lock check.
+pr_hist 12 100; echo false >"$SHIM/locked-12"; set_pr_thread reviews 12 bob
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:PR unlocked" "gate: the lock is checked before the thread"
+rm -f "$SHIM/reviews-12.json"; set_graphql ".editor = $(actor mallory)"
+out=$(gate); assert_eq "$out" "edited by mallory" "gate: the issue's edits before the PR's lock"
+rm -f "$SHIM/graphql.json"; set_pr '.mergeable = "CONFLICTING"'
+out=$(gate); assert_eq "$out" "mergeable CONFLICTING" "gate: mergeable before the PR's lock"
+set_pr
+# A private repo: no lock was ever asked of the PR, and none is checked.
+echo PRIVATE >"$SHIM/visibility"; reset_logs
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: a private repo -> a PR that was never locked passes"
+assert_not_contains "$(logf gh.log)" "number=12" "gate: a private repo -> no graphql call for the PR"
+assert_contains "$(logf gh.log)" "-F number=547 -f query=" "gate: a private repo -> (the issue's edit history is still read)"
+rm -f "$SHIM/visibility"
+pr_locked_in_time 12
+
+# What the watcher found under the lock stays found: the stranger's review is
+# gone from the thread by now, the PR is locked in time, and the gate refuses.
+qff_record_write martinciu/ccpulse 547 outcome=running pr=12 pr_locked=12; reset_logs
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: a run record without a finding -> pass"
+qff_record_write martinciu/ccpulse 547 pr_finding="PR review by bob"; reset_logs
+out=$(gate_then_merge); rc=$?
+assert_eq "$rc:$out" "1:blocked: PR review by bob" "gate: what the watcher found under the lock -> no merge"
+assert_not_contains "$(logf gh.log)" "pr merge" "gate: what the watcher found under the lock -> no pr merge"
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:PR review by bob" "gate: what the watcher found under the lock"
+assert_not_contains "$(logf gh.log)" "number=12" "gate: ... decided before the PR's lock history is read"
+pr_hist 12 100; echo false >"$SHIM/locked-12"
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:PR review by bob" "gate: the finding is the reason before the lock's"
+pr_locked_in_time 12; set_graphql ".editor = $(actor mallory)"
+out=$(gate); assert_eq "$out" "edited by mallory" "gate: the issue's edits before the finding"
+rm -f "$SHIM/graphql.json"
+qff_record_write martinciu/ccpulse 547 pr_finding="PR comments unavailable"
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "1:PR comments unavailable" "gate: a thread the watcher couldn't read under the lock is a finding too"
+# A record that exists but can't be read may hide a finding: never a pass.
+for bad in 'garbage' '[]' ''; do
+  printf '%s' "$bad" >"$GREC"
+  out=$(gate 2>&1); rc=$?
+  assert_eq "$rc:$out" "1:run record unreadable" "gate: a run record that can't be read ('${bad:-<empty>}') -> 'run record unreadable'"
+done
+rm -f "$GREC"; mkdir "$GREC"
+out=$(gate 2>&1); rc=$?
+assert_eq "$rc:$out" "1:run record unreadable" "gate: a run record that is no file -> 'run record unreadable'"
+rmdir "$GREC"; reset_logs
+out=$(gate); rc=$?
+assert_eq "$rc:$out" "0:$GSHA" "gate: no run record -> no finding, pass"
+rm -rf "${QFF_STATE_DIR:?}"
 
 touch "$SHIM/pr-view.fail"
 out=$(gate 2>&1); rc=$?
@@ -3509,6 +3621,7 @@ CHILD
 new_world
 echo true >"$SHIM/locked"   # the pass locked the issue before the run; clear_fixtures keeps this
 claimed_issue
+pr_locked_in_time 12        # ... and the watcher locked the run's PR in time: the gate's passing world
 QFF_MERGEABLE_WAIT=0
 SW=$(mk_repo "$T/strictops" martinciu/ccpulse)
 git -C "$SW" switch -q -c 547-fix
@@ -3676,7 +3789,10 @@ cli_pr() {
 }
 # cli_reset → a fresh pass world: ccpulse#547 is the one eligible issue, its
 # run says merge-ready PR #12, the PR lookup by head shows that PR (so the
-# watcher beside the run has one to lock), and the gate would pass.
+# watcher beside the run has one to lock), and the gate would pass. PR #12 is
+# not locked yet; GitHub will date the pass's lock 2 s after the PR was opened
+# (pr_lock_gap), whenever the pass gets to it, so the lock check finds a lock
+# that came in time however slowly a loaded machine runs the pass.
 cli_reset() {
   clear_fixtures; reset_logs
   rm -f "${SHIM:?}"/claude.* "${SHIM:?}/labels.json" "${SHIM:?}/issue-meta.json" \
@@ -3690,6 +3806,7 @@ cli_reset() {
   claude_says $'did the work\nFACTORY: merge-ready PR #12'
   cli_pr
   set_pr_lookup 12
+  pr_lock_gap 12 2
   set_checks 0 "$GREEN"
   printf '%s' "$CSHA" >"$SHIM/pr-head"
   CLI_ENV=()
@@ -5231,10 +5348,12 @@ assert_not_contains "$(logf gh.log)" "--label quick-fix" "untrusted before resum
 cli_reset; waiting_retry 1 $((WNOW - 1)); set_graphql ".userContentEdits.nodes = [{editor: $(actor mallory)}]"; run_cli
 assert_contains "$(comments)" "untrusted input since claim: edited by mallory" "untrusted edit before resume: needs-you"
 assert_eq "$(logf claude.log)" "" "untrusted edit before resume: no run"
-# The PR an earlier attempt recorded (verified then) is re-checked before the
-# resume too (public repos): a stranger's comment or review on it during the
-# cooldown hands the issue to the owner, nothing runs.
-cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12; set_comments 12 bob; run_cli
+# The PR an earlier attempt recorded (verified then, and locked in time by that
+# attempt's watcher) is re-checked before the resume too (public repos): a
+# stranger's comment or review on it during the cooldown hands the issue to the
+# owner, nothing runs.
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12; pr_locked_in_time 12
+set_comments 12 bob; run_cli
 assert_eq "$rc" "0" "untrusted PR comment before resume: exit 0"
 assert_eq "$(logf claude.log)" "" "untrusted PR comment before resume: no run"
 assert_contains "$(comments)" "quickfix-factory: untrusted input since claim: PR comment by bob" \
@@ -5250,7 +5369,8 @@ assert_eq "$(rec outcome)" "needs-you" "untrusted PR comment before resume: reco
 assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=untrusted input since claim: PR comment by bob" \
   "untrusted PR comment before resume: summary (no run: rc=-)"
 assert_not_contains "$(logf gh.log)" "--label quick-fix" "untrusted PR comment before resume: the pass ends there (no queue)"
-cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12; set_pr_thread reviews 12 bob; run_cli
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12; pr_locked_in_time 12
+set_pr_thread reviews 12 bob; run_cli
 assert_eq "$(logf claude.log)" "" "untrusted PR review before resume: no run"
 assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=untrusted input since claim: PR review by bob" \
   "untrusted PR review before resume: needs-you 'untrusted input since claim: PR review by bob'"
@@ -5413,7 +5533,7 @@ assert_contains "$(logf claude.log)" "[--resume]" "retry + PR: the next due pass
 assert_true "retry + PR: the first run's JSON is kept, the resume's beside it" test -s "$RUNJSON" -a -s "$R1"
 assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" "retry + PR: the resume ends merge-ready -> merged"
 # A resume's recorded PR never stands in for one this run can't verify.
-cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12; pr_locked_in_time 12
 claimed_during_run; cli_pr '.headRefName = "999-other"'; no_pr; claude_says $'resumed\nFACTORY: merge-ready PR #12'
 run_cli
 assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=merge-ready PR #12 ignored: head 999-other" \
@@ -5491,7 +5611,8 @@ assert_not_contains "$(logf gh.log)" "--label quick-fix" "bound: the queue isn't
 
 # The labels can't be read at the re-claim, three passes in a row (the issue
 # itself answers, so the hand-over's label and comment land).
-cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12; touch "$SHIM/label-list.fail"
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12; pr_locked_in_time 12
+touch "$SHIM/label-list.fail"
 run_cli
 assert_eq "$rc|$(rec outcome)|$(rec misses)" "1|retry|1" "bound, labels: first miss"
 assert_contains "$(flog)" "$P $EM labels unavailable, the retry keeps waiting (miss 1 of 3)" "bound, labels: logged with its count"
@@ -8750,8 +8871,8 @@ assert_order "watch, resume: ... after the resume, before it is judged" "claude 
 assert_eq "$(grep -B1 '^claude -p' "$SHIM/calls.log" | head -n1)" "gh $VIS" "watch, resume: the watcher starts right before the resume"
 assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" "watch, resume: ... and the pass merges"
 # A resume whose record names its PR (an earlier attempt's watcher locked and
-# recorded it): no loop, and the pass's round has nothing to do.
-wcli; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12 pr_locked=12; echo true >"$SHIM/locked-12"
+# recorded it, in time): no loop, and the pass's round has nothing to do.
+wcli; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12 pr_locked=12; pr_locked_in_time 12
 claimed_during_run; CLI_ENV=(QFF_PR_WATCH_TICK=0.1 QFF_PR_WATCH_SLOW=1)
 run_hook <<HOOK
 cp "$SHIM/issue-state.claimed" "$SHIM/issue-state-547.json"
@@ -8775,9 +8896,12 @@ assert_eq "$(sed 's/ .*//' "$SHIM/lock-events-12" | tr '\n' ' ')|$(cat "$SHIM/cl
 # The watcher can't find the PR (the lookup by head fails): a log line, never
 # a failed pass, and nothing is locked blind. The run names its PR and gh
 # shows it is this run's, so the pass has it from judge_run as before the
-# watcher: the one case here where the record's pr is not a round's.
+# watcher: the one case here where the record's pr is not a round's. A PR
+# nobody locked: that, and not what the run said, is why the owner gets it.
 wcli; touch "$SHIM/pr-lookup.fail"; claude_says "FACTORY: needs-you PR #12 $EM x"; run_cli
 assert_eq "$rc|$(rec outcome)" "0|needs-you" "watch, the lookup fails: the pass goes on to its hand-off"
+assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=untrusted input since claim: PR unlocked" \
+  "watch, the lookup fails: ... whose reason is the PR nobody locked, not the run's own"
 assert_contains "$(flog)" "PR watch martinciu/ccpulse#547: PR lookup failed" "watch, the lookup fails: ... logged"
 assert_not_contains "$(logf gh.log)" "issues/12/lock" "watch, the lookup fails: ... nothing is locked blind"
 assert_eq "$(rec pr)|$(rec pr_locked)" "12|" \
@@ -8836,8 +8960,10 @@ assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM unlock failed after t
 assert_eq "$(told "still locked")" "2" "pr unlock, merged, both unlocks fail: ... one notification each"
 assert_contains "$(summary)" "outcome=merged" "pr unlock, merged, both unlocks fail: ... the merge stands"
 
-# A PR found locked was never the factory's: no site unlocks it.
-wcli; echo true >"$SHIM/locked-12"; run_cli
+# A PR found locked was never the factory's: no site unlocks it. (Somebody with
+# write access locked it as it was opened: GitHub's history shows that lock, in
+# time, so the pass can vouch for the thread and merges.)
+wcli; pr_locked_in_time 12; run_cli
 assert_contains "$(summary)" "outcome=merged" "pr unlock, a PR found locked: the pass merges"
 assert_not_contains "$(logf gh.log)" "issues/12/lock" "pr unlock, a PR found locked, merged: neither locked nor unlocked by the factory"
 assert_eq "$(cat "$SHIM/locked-12")|$(cat "$SHIM/locked-547")" "true|false" "pr unlock, a PR found locked, merged: ... it stays locked, the issue is unlocked"
@@ -8886,7 +9012,8 @@ assert_order "pr unlock, held: the hand-off label, then the PR's unlock, then fa
   "--add-label factory:ready" "$PR_DEL" "--remove-label factory:working"
 assert_eq "$(cat "$SHIM/locked-12")|$(rec pr_locked)" "false|" "pr unlock, held: ... the PR is unlocked, the mark cleared"
 
-wcli; echo true >"$SHIM/locked-12"; run_cli --no-merge
+wcli; pr_locked_in_time 12; run_cli --no-merge
+assert_contains "$(summary)" "outcome=ready" "pr unlock, a PR found locked, ready: --no-merge -> a ready hand-off"
 assert_not_contains "$(logf gh.log)" "issues/12/lock" "pr unlock, a PR found locked, ready: neither locked nor unlocked by the factory"
 assert_eq "$(cat "$SHIM/locked-12")|$(rec pr_locked)" "true|" "pr unlock, a PR found locked, ready: ... it stays locked, nothing is marked"
 
@@ -8898,10 +9025,10 @@ assert_not_contains "$(logf gh.log)" "-X DELETE" "pr unlock, retry hand-off: ...
 
 # ── finish_pass: the hand-over of a waiting retry ──
 # The record says the PR is marked (pr_locked) and may name another one (pr).
-retry_pr() {   # retry_pr <attempts> <retry_at> [<field=value> …] → waiting_retry, PRs #12 (marked) and #13 locked
+retry_pr() {   # retry_pr <attempts> <retry_at> [<field=value> …] → waiting_retry, PRs #12 (marked, locked in time) and #13 locked
   waiting_retry "$1" "$2"; shift 2
   qff_record_write martinciu/ccpulse 547 pr_locked=12 "$@"
-  echo true >"$SHIM/locked-12"; echo true >"$SHIM/locked-13"
+  pr_locked_in_time 12; echo true >"$SHIM/locked-13"
 }
 cli_reset; retry_pr 1 $((WNOW - 1)) pr=13 worktree="$T/gone"; run_cli
 assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=worktree missing" "pr unlock, retry handed over: the hand-over (worktree gone)"
@@ -9146,6 +9273,290 @@ fresh_jan; qff_janitor
 assert_not_contains "$(logf gh.log)" "/lock" "pr janitor: a record with neither mark -> no unlock call"
 
 wcli; clear_fixtures
+
+# ─── section: trust is checked against the PR's lock ──
+# After every run and before every resume (untrusted_reason), and once more in
+# the merge gate, the pass asks two things about the claim's PR before it reads
+# the PR's thread as it is now: what the watcher read on it under the lock (the
+# run record's pr_finding), and whether GitHub's own history shows it locked in
+# time and never unlocked since (qff_pr_lock_reason). Either one hands the issue
+# to the owner, whatever the run said, and never to a retry. These are CLI
+# cases (the gate's own are in its section); they sit here because they use
+# what the watcher sections define (run_hook, wcli).
+echo
+echo "quickfix-factory: trust is checked against the PR's lock"
+
+new_world; write_cli_shims; set_sesh ccpulse "$CCO" gruppo "$GCO"; QFF_MERGEABLE_WAIT=0
+U="untrusted input since claim"
+API_ERR='.is_error = true | .api_error_status = 529'
+# tcli → wcli, without the markers a hook of this section left.
+tcli() { wcli; rm -f "${SHIM:?}/lifted" "${SHIM:?}/deleted"; }
+
+# ── the record's finding (_qff_pr_finding_reason) ──
+fr() { out=$(_qff_pr_finding_reason "${1-martinciu/ccpulse}" "${2-547}" 2>&1); rc=$?; }
+tcli; fr
+assert_eq "$rc:$out" "0:" "finding: no run record -> none"
+qff_record_write martinciu/ccpulse 547 outcome=running pr=12; fr
+assert_eq "$rc:$out" "0:" "finding: a record without one -> none"
+qff_record_write martinciu/ccpulse 547 pr_finding="PR review by bob"; fr
+assert_eq "$rc:$out" "1:PR review by bob" "finding: the record's pr_finding is the reason (rc 1)"
+jq -c '.pr_finding = "PR comment by a\nb"' "$RECF" >"$RECF.new" && mv "$RECF.new" "$RECF"; fr
+assert_eq "$rc:$out" "1:PR comment by a b" "finding: ... on one line, whatever a hand-edited record holds"
+for bad in 'garbage' '"text"' ''; do
+  printf '%s' "$bad" >"$RECF"; fr
+  assert_eq "$rc:$out" "1:run record unreadable" "finding: a record that can't be read ('${bad:-<empty>}') -> 'run record unreadable', never none"
+done
+rm -f "$RECF"; ln -s "$T/no-such-record" "$RECF"; fr
+assert_eq "$rc:$out" "1:run record unreadable" "finding: a record that is a dangling link -> 'run record unreadable'"
+rm -f "$RECF"
+fr x 547; assert_eq "$rc:$out" "1:run record unreadable" "finding: a bad repo slug -> 'run record unreadable'"
+fr martinciu/ccpulse 5x; assert_eq "$rc:$out" "1:run record unreadable" "finding: a bad issue number -> 'run record unreadable'"
+assert_eq "$(logf gh.log)" "" "finding: ... and gh is never asked"
+cat >"$T/finding-strict.sh" <<'CHILD'
+set -euo pipefail
+source "$1"
+if ! r=$(_qff_pr_finding_reason martinciu/ccpulse 547); then echo "if=$r"; fi
+r=$(_qff_pr_finding_reason martinciu/ccpulse 547) || echo "or=$r"
+_qff_pr_finding_reason martinciu/ccpulse 547 >/dev/null || echo "bare=rc$?"
+echo end
+CHILD
+qff_record_write martinciu/ccpulse 547 outcome=running pr_finding="PR review by bob"
+out=$("$BASH" "$T/finding-strict.sh" "$LIB" 2>&1)
+assert_eq "$out" $'if=PR review by bob\nor=PR review by bob\nbare=rc1\nend' \
+  "strict: the finding under 'if ! r=\$(…)', '\$(…) || …' and a bare call guarded by ||: read each time, the script reaches its last line"
+printf 'garbage' >"$RECF"
+out=$("$BASH" "$T/finding-strict.sh" "$LIB" 2>&1)
+assert_eq "$out" $'if=run record unreadable\nor=run record unreadable\nbare=rc1\nend' "strict: ... the same for a record that can't be read"
+rm -f "$RECF"
+out=$("$BASH" "$T/finding-strict.sh" "$LIB" 2>&1)
+assert_eq "$out" "end" "strict: ... and with no record every call is clean in a plain shape"
+
+# ── after a run: the PR's lock ──
+# The passing world: GitHub dates the pass's lock 2 s after the PR was opened.
+# The run is judged on the issue's lock, thread and edits, then on the PR's
+# lock history and thread; the gate asks all of it once more before the merge.
+# Both rounds of gh calls are pinned whole (the tick is longer than the run, so
+# the loop puts none of its own among them).
+# gh_between <a> <b> → between, the gh calls only, a query's text cut off.
+gh_between() { between "$1" "$2" | grep '^gh ' | sed 's/ -f query=.*/ -f query=/'; }
+TRUST_CALLS="gh $LOCK_READ
+gh api repos/martinciu/ccpulse/issues/547/comments --paginate
+gh api graphql -f owner=martinciu -f name=ccpulse -F number=547 -f query=
+gh $VIS
+gh $PR_HIST_Q
+gh $VIS
+gh api repos/martinciu/ccpulse/issues/12/comments --paginate
+gh api repos/martinciu/ccpulse/pulls/12/comments --paginate
+gh api repos/martinciu/ccpulse/pulls/12/reviews --paginate"
+tcli; CLI_ENV=(QFF_PR_WATCH_TICK=60); run_cli
+assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" "lock check, locked in time: the pass merges"
+assert_eq "$(gh_between "gh pr view 12" "gh issue view 547")" "$TRUST_CALLS" \
+  "lock check, locked in time: ... the trust checks after the run, whole: the issue's lock, thread and edits, then the PR's lock history, then its thread"
+assert_eq "$(gh_between "gh pr checks 12" "gh api repos/martinciu/ccpulse/pulls/12/files")" "$TRUST_CALLS" \
+  "lock check, locked in time: ... and the same calls once more at the end of the gate, before the hold rules and the merge"
+assert_eq "$(ghc "$PR_HIST_Q")" "2" "lock check, locked in time: ... GitHub's history of the PR is asked for exactly twice"
+
+# The watcher could not lock the PR (the PUT fails for #12 only: the issue's
+# own lock is fine). The run says merge-ready and names its PR; gh shows it is
+# this run's. Nothing is merged: the owner takes over.
+tcli; touch "$SHIM/lock-12.fail"; run_cli
+assert_eq "$rc|$(summary)" "0|$P outcome=needs-you rc=0 reason=$U: PR unlocked" \
+  "lock check, the PR's lock failed: a merge-ready run is handed to the owner ('PR unlocked')"
+assert_not_contains "$(logf gh.log)" "pr merge" "lock check, the PR's lock failed: ... no pr merge"
+assert_not_contains "$(logf gh.log)" "pr checks" "lock check, the PR's lock failed: ... the gate is never reached"
+assert_contains "$(flog)" "PR watch martinciu/ccpulse#547: PR #12 not locked" "lock check, the PR's lock failed: (the pass's round could not lock it)"
+assert_contains "$(logf gh.log)" "$LOCK_PUT" "lock check, the PR's lock failed: (the issue's own lock call went through)"
+assert_order "lock check, the PR's lock failed: GitHub's history is asked after the run, once gh showed the PR is this run's" \
+  "claude -p" "pr view 12" "$PR_HIST_Q"
+assert_eq "$(comments)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: $U: PR unlocked $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "lock check, the PR's lock failed: ... the hand-off says why and links the PR"
+assert_eq "$(rec outcome)|$(rec pr)" "needs-you|12" "lock check, the PR's lock failed: ... record needs-you, the PR named"
+# The thread is not what decides: a stranger's review that is still there
+# changes nothing about the reason, the lock comes first.
+tcli; touch "$SHIM/lock-12.fail"; set_pr_thread reviews 12 bob; run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=$U: PR unlocked" "lock check: the PR's lock is checked before its thread"
+# ... and the issue's own checks come before the PR's.
+tcli; touch "$SHIM/lock-12.fail"; stranger_comments_during_run; run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=$U: comment by bob" "lock check: the issue's thread is checked before the PR's lock"
+
+# Locked, but a minute after the PR was opened (GitHub's two times, not the
+# pass's clock): late.
+tcli; pr_lock_gap 12 60; run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=$U: PR locked late (60 s)" \
+  "lock check, locked a minute late: handed to the owner, the reason names the gap"
+assert_not_contains "$(logf gh.log)" "pr merge" "lock check, locked a minute late: ... no pr merge"
+assert_contains "$(logf gh.log)" "$PR_PUT" "lock check, locked a minute late: (the pass did lock it)"
+tcli; pr_lock_gap 12 60; CLI_ENV=(QFF_PR_LOCK_MAX_GAP=60); run_cli
+assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" \
+  "lock check, locked a minute late: QFF_PR_LOCK_MAX_GAP=60 lets it through, after the run and in the gate"
+
+# The lock was on in time and is lifted while the run still works: somebody
+# with write access took it off, and whatever was posted since is unknown.
+tcli; pr_later; CLI_ENV=(QFF_PR_WATCH_TICK=0.1 QFF_PR_WATCH_PUSHED=1)
+run_hook <<HOOK
+poll 30 looks_ge 2 || exit 0
+cp "$SHIM/pr-lookup.after" "$SHIM/pr-lookup.json"
+"$REAL_GIT_BIN" -C "$CWT" update-ref $CREF HEAD
+locked() { [ "\$(cat "$SHIM/locked-12" 2>/dev/null)" = true ]; }
+poll 30 locked || exit 0
+echo "UnlockedEvent \$(date -u +%FT%TZ)" >>"$SHIM/lock-events-12"
+echo false >"$SHIM/locked-12"
+touch "$SHIM/lifted"
+exit 0
+HOOK
+run_cli
+assert_true "lock check, lifted mid-run: (the watcher had locked the PR, and the lock was taken off while the run was going)" test -e "$SHIM/lifted"
+assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=$U: PR lock lifted" "lock check, lifted mid-run: handed to the owner ('PR lock lifted')"
+assert_not_contains "$(logf gh.log)" "pr merge" "lock check, lifted mid-run: ... no pr merge"
+
+# GitHub's history can't be read: a lock that can't be confirmed is no lock.
+tcli; touch "$SHIM/pr-lock.fail"; run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=$U: PR lock unavailable" "lock check, the history can't be read: handed to the owner ('PR lock unavailable')"
+assert_not_contains "$(logf gh.log)" "pr merge" "lock check, the history can't be read: ... no pr merge"
+
+# Lifted after the run was judged, while the gate read the PR's checks: the
+# gate asks GitHub's history once more, and that answer stops the merge.
+tcli
+printf '#!/opt/homebrew/bin/bash\ncase " $* " in *" pr checks 12 "*)\n  echo "UnlockedEvent $(date -u +%%FT%%TZ)" >>"%s"; echo false >"%s" ;;\nesac\n' \
+  "$SHIM/lock-events-12" "$SHIM/locked-12" >"$SHIM/gh.hook"
+chmod +x "$SHIM/gh.hook"
+run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=gate: PR lock lifted" "lock check, lifted before the merge: the gate refuses ('gate: PR lock lifted')"
+assert_not_contains "$(logf gh.log)" "pr merge" "lock check, lifted before the merge: ... no pr merge"
+assert_eq "$(ghc "$PR_HIST_Q")" "2" "lock check, lifted before the merge: (the history was clean after the run, and asked for again in the gate)"
+
+# A private repo: its PRs are never locked, and nothing asks whether they were.
+tcli; echo PRIVATE >"$SHIM/visibility"; run_cli
+assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" "lock check, private repo: the pass merges a PR nobody locked"
+assert_not_contains "$(logf gh.log)" "number=12" "lock check, private repo: ... GitHub's history of the PR is never asked for"
+assert_not_contains "$(logf gh.log)" "issues/12/lock" "lock check, private repo: ... (no lock call on the PR)"
+
+# ── after a run: what the watcher read under the lock ──
+# Posted, seen, deleted: a stranger reviews the PR as it appears, the watcher
+# locks the PR and reads its thread, the stranger's review is gone again before
+# the run returns. Every check of the thread as it is then finds it clean; the
+# record's finding is what stops the merge.
+# seen_then_deleted → the hook: the run pushes and opens PR #12 with bob's
+# review already on it (once the loop has taken its baseline), waits until the
+# watcher has recorded the PR (its last step, after the read), deletes the review.
+seen_then_deleted() {
+  pr_later; CLI_ENV=(QFF_PR_WATCH_TICK=0.1 QFF_PR_WATCH_PUSHED=1)
+  set_pr_thread reviews 12 bob; mv "$SHIM/reviews-12.json" "$SHIM/reviews.after"
+  run_hook <<HOOK
+poll 30 looks_ge 2 || exit 0
+cp "$SHIM/reviews.after" "$SHIM/reviews-12.json"
+cp "$SHIM/pr-lookup.after" "$SHIM/pr-lookup.json"
+"$REAL_GIT_BIN" -C "$CWT" update-ref $CREF HEAD
+recorded() { [ "\$(jq -r '.pr // empty' "$RECF" 2>/dev/null)" = 12 ]; }
+poll 30 recorded || exit 0
+rm -f "$SHIM/reviews-12.json"
+touch "$SHIM/deleted"
+exit 0
+HOOK
+}
+tcli; seen_then_deleted; run_cli
+assert_true "finding, posted-seen-deleted: (the review was there when the watcher read the thread, and gone before the run returned)" \
+  test -e "$SHIM/deleted" -a ! -e "$SHIM/reviews-12.json"
+assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=$U: PR review by bob" \
+  "finding, posted-seen-deleted: a merge-ready run is handed to the owner, the reason is what the watcher saw"
+assert_not_contains "$(logf gh.log)" "pr merge" "finding, posted-seen-deleted: ... no pr merge"
+assert_not_contains "$(logf gh.log)" "pr checks" "finding, posted-seen-deleted: ... the gate is never reached"
+assert_eq "$(rec pr_finding)|$(sed 's/ .*//' "$SHIM/lock-events-12" | tr '\n' ' ')" "PR review by bob|LockedEvent UnlockedEvent " \
+  "finding, posted-seen-deleted: ... the record keeps the finding; the PR was locked once, and unlocked at the hand-off"
+assert_not_contains "$(logf gh.log)" "number=12" "finding, posted-seen-deleted: ... decided by the finding, before the lock's history is asked for"
+assert_eq "$(grep -c -F -- "pulls/12/reviews" "$SHIM/gh.log")" "1" \
+  "finding, posted-seen-deleted: ... the thread was read once, by the watcher: its state after the run decides nothing"
+assert_eq "$(comments)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: $U: PR review by bob $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "finding, posted-seen-deleted: ... the hand-off says who and links the PR"
+out=$(qff_pr_comment_reason martinciu/ccpulse 12); rc=$?
+assert_eq "$rc:$out" "0:" "finding, posted-seen-deleted: (the thread reads clean afterwards: only the finding could tell)"
+
+# A run that names no PR: the PR the watcher recorded is the claim's all the
+# same, and so is what it read on it.
+tcli; seen_then_deleted; claude_says "FACTORY: stopped $EM Step 3: x"; run_cli
+assert_true "finding, PR not named: (the review was read under the lock and deleted during the run)" \
+  test -e "$SHIM/deleted" -a ! -e "$SHIM/reviews-12.json"
+assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=$U: PR review by bob" \
+  "finding, PR not named: the reason is the watcher's finding, not what the run said"
+assert_not_contains "$(logf gh.log)" "pr view 12" "finding, PR not named: (the run named no PR: gh was never asked whose #12 is)"
+
+# The finding comes before the lock's own answer: a PR locked late, with a
+# stranger's review read under that lock and deleted since (the thread as it
+# is now has nothing to say, so the reason can only be one of those two).
+tcli; pr_lock_gap 12 60; seen_then_deleted; run_cli
+assert_true "finding before the lock: (the review was read under the late lock and deleted during the run)" \
+  test -e "$SHIM/deleted" -a ! -e "$SHIM/reviews-12.json"
+assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=$U: PR review by bob" "finding before the lock: it is the reason, not 'PR locked late'"
+
+# The record can't be read when the run is judged (it goes bad once gh has
+# shown the PR is this run's): what the watcher found can't be told, so the
+# run is not trusted. The pass fails too (exit 1): the record is the factory's.
+tcli
+printf '#!/opt/homebrew/bin/bash\ncase " $* " in *" pr view 12 "*) echo garbage >"%s" ;; esac\n' "$RECF" >"$SHIM/gh.hook"
+chmod +x "$SHIM/gh.hook"
+run_cli
+assert_eq "$rc|$(summary)" "1|$P outcome=needs-you rc=0 reason=$U: run record unreadable" \
+  "finding, the record can't be read: handed to the owner ('run record unreadable'), exit 1"
+assert_not_contains "$(logf gh.log)" "pr merge" "finding, the record can't be read: ... no pr merge"
+assert_not_contains "$(logf gh.log)" "number=12" "finding, the record can't be read: ... decided before the lock's history is asked for"
+
+# ── an infrastructure failure is retried only with a PR locked in time ──
+# The run dies of an API error after it opened its PR (its last text names
+# it). With the PR never locked the owner takes over: a resume would work
+# against a thread anyone could have written to.
+tcli; touch "$SHIM/lock-12.fail"; printf 1 >"$SHIM/claude.rc"
+claude_says $'gave up\nFACTORY: needs-you PR #12 '"$EM"' x' "$API_ERR"; run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=$U: PR unlocked" \
+  "infra + PR never locked: outcome=needs-you, not retry"
+assert_eq "$(rec outcome)|$(rec attempts)|$(rec retry_at)" "needs-you||" "infra + PR never locked: ... no retry is recorded"
+assert_not_contains "$(logf gh.log)" "--add-label factory:retry" "infra + PR never locked: ... no factory:retry"
+assert_contains "$(logf gh.log)" "--add-label factory:needs-you" "infra + PR never locked: ... factory:needs-you"
+# The same failure with the PR locked in time: a retry, as before, and both
+# locks stay on while it waits.
+tcli; printf 1 >"$SHIM/claude.rc"
+claude_says $'gave up\nFACTORY: needs-you PR #12 '"$EM"' x' "$API_ERR"; run_cli
+assert_contains "$(summary)" "$P outcome=retry rc=1 reason=infrastructure $EM API error 529; resume at " \
+  "infra + PR locked in time: outcome=retry, as today"
+assert_eq "$(rec outcome)|$(rec attempts)|$(rec pr)|$(rec pr_locked)|$(cat "$SHIM/locked-12")|$(cat "$SHIM/locked-547")" "retry|1|12|12|true|true" \
+  "infra + PR locked in time: ... the retry is recorded, the PR and the issue stay locked"
+assert_not_contains "$(logf gh.log)" "--add-label factory:needs-you" "infra + PR locked in time: ... no factory:needs-you"
+# ... and the next pass confirms that lock from GitHub's history before it
+# resumes the run: no second lock call, the resume merges.
+printf '%s' "$WAITING" >"$SHIM/issue-state-547.json"; rm -f "$SHIM/claude.rc"; reset_logs
+claimed_during_run; claude_says $'resumed\nFACTORY: merge-ready PR #12'; run_cli --issue martinciu/ccpulse#547
+assert_order "resume + PR locked in time: the PR's lock is confirmed before the resume" "$PR_HIST_Q" "claude -p --resume"
+assert_not_contains "$(logf gh.log)" "$PR_PUT" "resume + PR locked in time: ... it is not locked a second time"
+assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" "resume + PR locked in time: ... the resume merges"
+assert_eq "$(sed 's/ .*//' "$SHIM/lock-events-12" | tr '\n' ' ')" "LockedEvent UnlockedEvent " \
+  "resume + PR locked in time: ... one lock over both passes, taken off at the merge"
+# A failed run that names no PR: the PR the watcher recorded is checked all
+# the same (here: locked, but late).
+tcli; pr_lock_gap 12 60; printf 1 >"$SHIM/claude.rc"; claude_says 'gave up' "$API_ERR"; run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=$U: PR locked late (60 s)" \
+  "infra + PR locked late, not named by the run: outcome=needs-you, not retry"
+assert_not_contains "$(logf gh.log)" "--add-label factory:retry" "infra + PR locked late, not named by the run: ... no factory:retry"
+
+# ── before a resume ──
+# A waiting retry whose record names a PR nobody locked in time (one recorded
+# before the factory locked PRs, or after a lock that failed) is handed over
+# at the check before the resume: the run is not started again.
+tcli; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12; run_cli
+assert_eq "$rc|$(summary)" "0|$P outcome=needs-you rc=- reason=$U: PR unlocked" "before a resume, the recorded PR was never locked: handed to the owner"
+assert_eq "$(logf claude.log)" "" "before a resume, the recorded PR was never locked: ... no resume"
+assert_not_contains "$(logf gh.log)" "$PR_PUT" "before a resume, the recorded PR was never locked: ... and it is not locked now (a late lock proves nothing)"
+assert_contains "$(logf gh.log)" "--remove-label factory:retry" "before a resume, the recorded PR was never locked: ... factory:retry comes off"
+# The lock was taken off while the retry waited.
+tcli; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12 pr_locked=12
+pr_hist 12 100 LockedEvent 98 UnlockedEvent 50; echo false >"$SHIM/locked-12"; run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=$U: PR lock lifted" "before a resume, the PR's lock was lifted during the wait: handed to the owner"
+assert_eq "$(logf claude.log)" "" "before a resume, the PR's lock was lifted during the wait: ... no resume"
+# A finding on record (an older one never goes away) stops the resume too.
+tcli; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12 pr_locked=12 pr_finding="PR review by bob"
+pr_locked_in_time 12; run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=$U: PR review by bob" "before a resume, a finding on record: handed to the owner"
+assert_eq "$(logf claude.log)" "" "before a resume, a finding on record: ... no resume"
+
+tcli; clear_fixtures
 
 # ─── sections end here — append new sections ABOVE this line ──
 
