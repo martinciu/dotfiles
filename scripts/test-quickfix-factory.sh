@@ -164,6 +164,12 @@ fi
 #        api repos/<repo>/issues/<n>/lock -X DELETE
 #                       → writes false to $SHIM/locked-<n> (unlock.fail;
 #                          unlock.noop succeeds without changing the state)
+#        api repos/<repo>/git/trees/<ref> (a branch's root tree; no other argument)
+#                       → $SHIM/tree.json as is, else a tree holding only
+#                          README.md (tree.fail)
+#        api repos/<repo>/git/blobs/<sha> -H "Accept: application/vnd.github.raw+json"
+#                       (a file's bytes; the raw Accept header is required)
+#                       → $SHIM/hold-rules as is (blob.fail)
 #        anything else  → exit 99 (extend the shim when a task needs more)
 #   sesh list -c -j     → $SHIM/sesh.json              (sesh.fail)
 #   bd -C <dir> status  → exit 0 unless <dir> is listed in $SHIM/bd.fail
@@ -303,6 +309,18 @@ case "$1 $2" in
                    esac
                    [ -e "$d/workflows.fail" ] && die "HTTP 404: Not Found"
                    if [ -f "$d/workflows-count" ]; then cat "$d/workflows-count"; else echo 0; fi ;;
+  "api repos/"*/git/trees/*)
+                   [ $# -eq 2 ] || { echo "gh shim: unsupported args: $*" >&2; exit 99; }
+                   [ -e "$d/tree.fail" ] && die "HTTP 502"
+                   if [ -f "$d/tree.json" ]; then cat "$d/tree.json"
+                   else echo '{"sha":"t","tree":[{"path":"README.md","mode":"100644","type":"blob","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"truncated":false}'; fi ;;
+  "api repos/"*/git/blobs/*)
+                   case $A in
+                     *" -H Accept: application/vnd.github.raw+json "*) ;;
+                     *) echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
+                   esac
+                   [ -e "$d/blob.fail" ] && die "HTTP 502"
+                   cat "$d/hold-rules" ;;
   "api repos/"*/pulls/*/files)
                    case $A in
                      *" --paginate "*) ;;
@@ -650,6 +668,18 @@ set_pr_thread() {
   local kind="$1" pr="$2"; shift 2
   jq -nc '$ARGS.positional | map({user:{login:.}, body:"x", state:"COMMENTED"})' --args "$@" >"$SHIM/$kind-$pr.json"
 }
+
+HF=.quickfix-factory-hold
+# set_hold <rules text> → the base branch carries the rule file; no_hold → it doesn't.
+set_hold() {
+  printf '%s\n' "$1" >"$SHIM/hold-rules"
+  jq -nc --arg p "$HF" '{sha:"t", truncated:false, tree:[
+    {path:"README.md", mode:"100644", type:"blob", sha:("a" * 40)},
+    {path:$p, mode:"100644", type:"blob", sha:("b" * 40)}]}' >"$SHIM/tree.json"
+}
+no_hold() { rm -f "$SHIM/hold-rules" "$SHIM/tree.json"; }
+# hold <pages> → "<rc>|<stdout>" of qff_hold_reason for a PR with those files.
+hold() { local o r=0; printf '%s' "$1" >"$SHIM/pr-files.json"; o=$(qff_hold_reason martinciu/ccpulse 12) || r=$?; printf '%s|%s' "$r" "$o"; }
 
 # set_graphql <jq-filter> → the edit-history answer: the clean fixture with
 # <jq-filter> applied to .data.repository.issue (so a test names only what differs).
@@ -1691,7 +1721,8 @@ clear_fixtures() {
     "${SHIM:?}/repo-name.rc" "${SHIM:?}/issue-state.rc" \
     "${SHIM:?}"/review-comments*.json "${SHIM:?}"/reviews*.json "${SHIM:?}/visibility" \
     "${SHIM:?}/ccpulse.json" "${SHIM:?}/ccpulse.out" "${SHIM:?}/ccpulse.sleep" "${SHIM:?}/ccpulse.fork" \
-    "${SHIM:?}"/locked-* "${SHIM:?}"/*.noop "${SHIM:?}/rec-at-put.json"
+    "${SHIM:?}"/locked-* "${SHIM:?}"/*.noop "${SHIM:?}/rec-at-put.json" \
+    "${SHIM:?}/tree.json" "${SHIM:?}/hold-rules"
 }
 # claimed_issue → the world's default live issue: open, a claimed quick-fix
 # (what the gate re-reads); per-issue issue-state-<n>.json still wins.
@@ -1853,7 +1884,8 @@ reset_logs
 out=$(ny factory:ready "ready to merge" "$NCO" 547-fix "$SID" 12); rc=$?
 assert_eq "$rc:$out" "0:" "ready: rc 0"
 assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --add-label factory:ready" "ready: adds factory:ready"
-assert_not_contains "$(logf gh.log)" "issue comment" "ready: no comment"
+assert_eq "$(comment_line)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: ready to merge $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "ready: one comment '🏭 quickfix-factory: <reason> — <PR link>', as needs-you"
 assert_contains "$(logf s.log)" "argv: [ccpulse] [547-fix]" "ready: still opens the tmux resume"
 assert_eq "$(logf osascript.args)" "$NOTE_TITLE"$'\n'"martinciu/ccpulse#547: ready to merge $EM tmux ccpulse/547-fix" "ready: notifies"
 
@@ -3872,7 +3904,8 @@ assert_eq "$(rec outcome)|$(rec pr)|$(rec branch)|$(rec worktree)|$(rec session_
   "ready|12|547|$CWT|$CSID|ccpulse-547|ccpulse|$CCO" "pass: --no-merge -> the record holds outcome ready and everything known"
 assert_true "pass: ... and its start epoch" bash -c '[[ $1 =~ ^[1-9][0-9]+$ ]]' _ "$(rec started)"
 assert_contains "$(logf s.log)" "S_CLAUDE_CMD=claude --resume $CSID" "pass: ready -> tmux resumes the run's session"
-assert_eq "$(comments)" "" "pass: ready -> no issue comment"
+assert_eq "$(comments)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: ready to merge $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "pass: ready -> one issue comment '🏭 quickfix-factory: <reason> — <PR link>'"
 assert_contains "$(logf osascript.args)" "martinciu/ccpulse#547: ready to merge $EM tmux ccpulse/547" "pass: ready -> notified 'ready to merge'"
 assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=ready rc=0 reason=ready to merge" "pass: --no-merge -> summary line"
 
@@ -3885,6 +3918,9 @@ assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/gruppo --add-label
 assert_not_contains "$(logf gh.log)" "pr merge" "pass: merge-ready in gruppo (on QFF_NO_MERGE) -> no pr merge"
 assert_not_contains "$(logf gh.log)" "pr checks" "pass: merge-ready in gruppo (on QFF_NO_MERGE) -> no gate either"
 assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/gruppo --remove-label factory:working" "pass: gruppo (on QFF_NO_MERGE) -> factory:working removed"
+assert_eq "$(comments)" "issue comment 547 -R martinciu/gruppo --body 🏭 quickfix-factory: ready to merge $EM https://github.com/martinciu/gruppo/pull/12" \
+  "pass: merge-ready in gruppo (on QFF_NO_MERGE) -> one issue comment with the reason and the PR link"
+assert_not_contains "$(logf gh.log)" "git/trees" "pass: merge-ready in gruppo (on QFF_NO_MERGE) -> the hold is not evaluated"
 cli_reset
 set_search "$(issue_obj martinciu/gruppo 547 martinciu 2026-11-01T00:00:00Z quick-fix)"
 run_cli
@@ -4032,6 +4068,69 @@ assert_contains "$(logf gh.log)" "repo view martinciu/ccpulse --json defaultBran
 assert_not_contains "$(logf gh.log)" "pr merge" "pass: paused before the merge -> no pr merge"
 assert_contains "$(logf gh.log)" "--add-label factory:ready" "pass: paused before the merge -> factory:ready"
 assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=ready rc=0 reason=paused before merge" "pass: ... reason 'paused before merge'"
+assert_eq "$(comments)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: paused before merge $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "pass: paused before the merge -> one issue comment with the reason and the PR link"
+rm -f "$SHIM/gh.hook"
+
+# ── merge-ready, held by the repo's hold rules ──
+# A PR that passes the whole gate but touches a path on the base branch's
+# .quickfix-factory-hold needs a step after the merge only the owner runs: no
+# merge, factory:ready, and the hand-off names the step.
+HELD="ready to merge $EM after the merge run: bootstrap.sh (bin/ap)"
+cli_reset; set_hold 'new bin/ bootstrap.sh'
+printf '%s' "[$(pf cmd/main.go),$(pf bin/ap "" added)]" >"$SHIM/pr-files.json"
+run_cli
+assert_eq "$rc" "0" "pass: held -> exit 0"
+assert_contains "$(logf gh.log)" "issue edit 547 -R martinciu/ccpulse --add-label factory:ready" "pass: held -> factory:ready"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: held -> no pr merge"
+assert_not_contains "$(logf gh.log)" "--add-label factory:needs-you" "pass: held -> never factory:needs-you"
+assert_order "pass: held -> the whole gate ran first" "gh pr checks 12" "gh api repos/martinciu/ccpulse/git/trees/main"
+assert_eq "$(comments)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: $HELD $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "pass: held -> the comment names the step and the PR"
+assert_contains "$(logf osascript.args)" "martinciu/ccpulse#547: $HELD" "pass: held -> the notification names the step"
+assert_eq "$(rec outcome)" "ready" "pass: held -> the record says ready"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=ready rc=0 reason=$HELD" "pass: held -> summary line"
+
+cli_reset; set_hold 'new bin/ bootstrap.sh'; touch "$SHIM/tree.fail"
+run_cli
+assert_contains "$(logf gh.log)" "--add-label factory:needs-you" "pass: hold rules unavailable -> factory:needs-you"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: ... no pr merge"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=0 reason=gate: hold rules unavailable" "pass: ... 'gate: hold rules unavailable'"
+
+cli_reset; set_hold 'bogus bin/'
+run_cli
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: hold rules unreadable -> no pr merge"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=0 reason=gate: hold rules unreadable" "pass: ... 'gate: hold rules unreadable'"
+
+cli_reset; set_hold 'new bin/ bootstrap.sh'; set_checks 0 '[{"bucket":"fail"}]'
+printf '%s' "[$(pf bin/ap "" added)]" >"$SHIM/pr-files.json"
+run_cli
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=0 reason=gate: checks fail" "pass: a gate refusal wins over a hold"
+assert_not_contains "$(logf gh.log)" "git/trees" "pass: ... the hold is not evaluated"
+
+cli_reset; set_hold 'new bin/ bootstrap.sh'
+printf '%s' "[$(pf bin/ap "" added)]" >"$SHIM/pr-files.json"
+run_cli --no-merge
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=ready rc=0 reason=ready to merge" "pass: --no-merge -> reason unchanged"
+assert_not_contains "$(logf gh.log)" "git/trees" "pass: --no-merge -> the hold is not evaluated"
+
+cli_reset
+run_cli
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=merged rc=0 reason=merged PR #12" "pass: no rule file -> merged as before"
+assert_eq "$(grep -c 'git/trees/main' "$SHIM/gh.log")" "1" "pass: ... after one look for the rule file"
+assert_order "pass: ... between the gate and the merge" "gh pr checks 12" "gh api repos/martinciu/ccpulse/git/trees/main" "gh pr merge 12"
+
+# The hold is decided before the pause is looked at: a held PR says what to
+# run after the merge, paused or not.
+cli_reset; set_hold 'new bin/ bootstrap.sh'
+printf '%s' "[$(pf cmd/main.go),$(pf bin/ap "" added)]" >"$SHIM/pr-files.json"
+printf '#!/opt/homebrew/bin/bash\ncase " $* " in *" defaultBranchRef "*) mkdir -p "%s"; touch "%s/pause" ;; esac\n' \
+  "$QFF_STATE_DIR" "$QFF_STATE_DIR" >"$SHIM/gh.hook"
+chmod +x "$SHIM/gh.hook"
+run_cli
+assert_true "pass: held + paused while the gate ran -> (the pause did land)" test -e "$QFF_STATE_DIR/pause"
+assert_not_contains "$(logf gh.log)" "pr merge" "pass: held + paused -> no pr merge"
+assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=ready rc=0 reason=$HELD" "pass: held + paused -> the hold's reason, not 'paused before merge'"
 rm -f "$SHIM/gh.hook"
 
 # ── the issue lock ──
@@ -4376,6 +4475,9 @@ assert_eq "$(rec outcome)" "ready" "undecided denial: merge-ready -> ready"
 assert_contains "$(summary)" "reason=ready to merge $EM auto mode couldn't check 1 action(s) (1 permission denial(s): Bash)" "undecided denial: reason + note"
 assert_not_contains "$(logf gh.log)" "pr merge" "undecided denial: no merge"
 assert_not_contains "$(logf gh.log)" "pr checks" "undecided denial: the gate is skipped"
+assert_eq "$(comments)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: ready to merge $EM auto mode couldn't check 1 action(s) (1 permission denial(s): Bash) $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "undecided denial: one issue comment with the reason, the note and the PR link"
+assert_not_contains "$(logf gh.log)" "git/trees" "undecided denial: the hold is not evaluated"
 cli_reset; claude_says $'did the work\nFACTORY: merge-ready PR #12' "$ONE"; run_cli
 assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12 (1 permission denial(s): Bash)" "classifier refusal: the gate as today"
 cli_reset; claude_says $'did the work\nFACTORY: merge-ready PR #12' '.permission_denials = [{tool_name:"Bash"},{tool_name:"Edit"},{tool_name:"Bash"}]'; run_cli
@@ -6620,6 +6722,172 @@ assert_eq "$(lstate)" "true" "unlock: ... an issue it can't show it locked stays
 lworld
 out=$(qff_record_write $LR 547 locked=2 2>&1); rc=$?
 assert_eq "$rc:$out" "1:qff_record_write: bad locked: 2" "record: locked takes 1 or nothing"
+
+# ─── section: qff_hold_reason ───────────────
+echo
+echo "qff_hold_reason"
+
+# A fresh world: no pr-view-12.json from the CLI sections (it would win over
+# pr-view.json). The PR goes into main.
+new_world
+echo '{"baseRefName":"main"}' >"$SHIM/pr-view.json"
+A="ready to merge $EM after the merge run:"
+B="ready to merge $EM held by $HF:"
+R=$'any  Brewfile  bootstrap.sh\nlive .config/tmux/\nnew  .config/  bootstrap.sh\nnew  bin/  bootstrap.sh\nany  launchd/  quickfix-factory install'
+
+# no rule file on the base
+no_hold
+assert_eq "$(hold "[$(pf bin/ap "" added)]")" "0|" "hold: no rule file on the base -> not held"
+assert_not_contains "$(logf gh.log)" "git/blobs" "hold: ... and no blob is read"
+assert_eq "$(hold "[$(pf "$HF" "" added)]")" "1|$B $HF" "hold: a PR that adds the rule file is held, with none on the base"
+
+# any / new / live, first match wins
+set_hold "$R"; reset_logs
+assert_eq "$(hold "[$(pf Brewfile)]")" "1|$A bootstrap.sh (Brewfile)" "hold: any + modified -> held, with the hint"
+assert_contains "$(logf gh.log)" "pr view 12 -R martinciu/ccpulse --json baseRefName" "hold: the base branch from the PR"
+assert_contains "$(logf gh.log)" "api repos/martinciu/ccpulse/git/trees/main" "hold: the base branch's root tree"
+assert_contains "$(logf gh.log)" "api repos/martinciu/ccpulse/git/blobs/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb -H Accept: application/vnd.github.raw+json" "hold: the rule file by its blob sha, raw"
+assert_order "hold: the file list, the base, its tree, the rule file — in that order" \
+  "gh api repos/martinciu/ccpulse/pulls/12/files --paginate" "gh api repos/martinciu/ccpulse/pulls/12 --jq .changed_files" \
+  "gh pr view 12" "gh api repos/martinciu/ccpulse/git/trees/main" "gh api repos/martinciu/ccpulse/git/blobs/"
+assert_eq "$(hold "[$(pf bin/s)]")" "0|" "hold: new + modified -> not held"
+assert_eq "$(hold "[$(pf bin/ap "" added)]")" "1|$A bootstrap.sh (bin/ap)" "hold: new + added -> held"
+assert_eq "$(hold "[$(pf bin/dashboard "" removed)]")" "1|$A bootstrap.sh (bin/dashboard)" "hold: new + removed -> held"
+assert_eq "$(hold "[$(pf .config/btop/btop.conf.template docs/x renamed)]")" "1|$A bootstrap.sh (.config/btop/btop.conf.template)" "hold: new + renamed to a path under it -> held"
+assert_eq "$(hold "[$(pf docs/x .config/btop/btop.conf renamed)]")" "1|$A bootstrap.sh (.config/btop/btop.conf)" "hold: new + renamed away from it (the old name) -> held"
+assert_eq "$(hold "[$(pf bin/x "" changed)]")" "1|$A bootstrap.sh (bin/x)" "hold: new + any status but modified -> held"
+assert_eq "$(hold "[$(pf .config/tmux/bin/x "" added)]")" "0|" "hold: live before new -> not held"
+assert_eq "$(hold "[$(pf docs/a.md "" added),$(pf scripts/t.sh)]")" "0|" "hold: no rule matches -> not held"
+set_hold $'new  .config/  bootstrap.sh\nlive .config/tmux/'
+assert_eq "$(hold "[$(pf .config/tmux/bin/x "" added)]")" "1|$A bootstrap.sh (.config/tmux/bin/x)" "hold: the same rules in the other order -> held (first match wins)"
+
+# several hits: hints by their first appearance in the file, first path + count
+set_hold "$R"
+assert_eq "$(hold "[$(pf launchd/a.plist),$(pf bin/x "" added),$(pf Brewfile),$(pf docs/a.md)]")" \
+  "1|$A bootstrap.sh; quickfix-factory install (launchd/a.plist +2 more)" "hold: several hits -> distinct hints in file order, first path +k more"
+assert_eq "$(hold "[$(pf "$HF"),$(pf Brewfile)]")" "1|$A bootstrap.sh ($HF +1 more)" "hold: the rule file itself changed -> always a hit"
+set_hold $'any a/ X\nany b/ Y\nany c/ X'
+assert_eq "$(hold "[$(pf b/f),$(pf c/f)]")" "1|$A X; Y (b/f +1 more)" "hold: hints by the hint text's first line in the file, not by the rule that hit"
+set_hold "$R"; printf '%s' $'live docs/\nany Brewfile bootstrap.sh' >"$SHIM/hold-rules"
+assert_eq "$(hold "[$(pf Brewfile)]")" "1|$A bootstrap.sh (Brewfile)" "hold: a last line without a newline still counts"
+set_hold $'# only a comment\n\nany docs/'
+assert_eq "$(hold "[$(pf docs/a.md)]")" "1|$B docs/a.md" "hold: a rule without a hint -> 'held by'"
+set_hold $'# nothing but comments\n\n'
+assert_eq "$(hold "[$(pf bin/ap "" added)]")" "0|" "hold: an empty rule file -> not held"
+assert_eq "$(hold "[$(pf "$HF")]")" "1|$B $HF" "hold: ... but its own change still is"
+set_hold "live $HF"
+assert_eq "$(hold "[$(pf "$HF")]")" "1|$B $HF" "hold: a live rule can't cover the rule file itself"
+set_hold "$R"
+assert_eq "$(hold "[$(pf $'bin/a\nb' "" added)]")" "1|$A bootstrap.sh (bin/a?b)" "hold: a control character in a path is shown as ?"
+set_hold $'any docs/ run \x1b[31mthis'
+assert_eq "$(hold "[$(pf docs/a.md)]")" "1|$A run ?[31mthis (docs/a.md)" "hold: a control character in a hint is shown as ?"
+
+# Review Focus 1-4
+set_hold "$R"
+assert_eq "$(hold "[$(pf bin-old/x "" added),$(pf sbin/x "" added),$(pf Brewfile.lock.json),$(pf xBrewfile)]")" "0|" "hold: look-alike paths -> not held"
+set_hold $'any\tBrewfile\tbootstrap.sh  \r\nnew  bin/   bootstrap.sh\r'
+assert_eq "$(hold "[$(pf Brewfile),$(pf bin/ap "" added)]")" "1|$A bootstrap.sh (Brewfile +1 more)" "hold: CRLF, tabs and trailing spaces parse like their plain twin"
+set_hold $'any Brewfile bootstrap.sh\rnew bin/ bootstrap.sh\rany launchd/ quickfix-factory install'
+assert_eq "$(hold "[$(pf bin/ap "" added),$(pf launchd/a.plist)]")" "1|$A bootstrap.sh; quickfix-factory install (bin/ap +1 more)" "hold: CR-only line ends parse like their LF twin"
+set_hold $'any a*/ star\nany [x]/ bracket'
+assert_eq "$(hold "[$(pf abc/f),$(pf x/f)]")" "0|" "hold: glob characters in a rule are literal (no pattern match)"
+assert_eq "$(hold "[$(pf 'a*/f'),$(pf '[x]/f')]")" "1|$A star; bracket (a*/f +1 more)" "hold: ... and match the literal path"
+set_hold "$R"
+assert_eq "$(hold "[$(pf a.go)][$(pf b.go),$(pf Brewfile)]")" "1|$A bootstrap.sh (Brewfile)" "hold: a hit on the second page"
+
+# can't tell -> rc 2, fail closed
+for bad in 'bogus bin/' 'any' $'any Brewfile x\nnew'; do
+  set_hold "$bad"
+  assert_eq "$(hold "[$(pf a.go)]")" "2|hold rules unreadable" "hold: rule file '$bad' -> unreadable"
+done
+set_hold "$R"
+touch "$SHIM/blob.fail"; assert_eq "$(hold "[$(pf a.go)]")" "2|hold rules unavailable" "hold: the blob read fails"; rm -f "$SHIM/blob.fail"
+touch "$SHIM/tree.fail"; assert_eq "$(hold "[$(pf a.go)]")" "2|hold rules unavailable" "hold: the tree read fails"; rm -f "$SHIM/tree.fail"
+for bad in '' 'garbage' '[]' '{"tree":[],"truncated":true}' '{"truncated":false}' \
+           '{"tree":[],"truncated":false}{"tree":[],"truncated":false}' \
+           "{\"truncated\":false,\"tree\":[{\"path\":\"$HF\",\"type\":\"tree\",\"sha\":\"$(printf 'b%.0s' {1..40})\"}]}" \
+           "{\"truncated\":false,\"tree\":[{\"path\":\"$HF\",\"type\":\"blob\",\"sha\":\"zz\"}]}" \
+           "{\"truncated\":false,\"tree\":[{\"path\":\"$HF\",\"type\":\"blob\",\"sha\":\"none\"}]}"; do
+  printf '%s' "$bad" >"$SHIM/tree.json"
+  assert_eq "$(hold "[$(pf a.go)]")" "2|hold rules unavailable" "hold: tree answer '${bad:0:40}' -> unavailable"
+done
+set_hold "$R"
+touch "$SHIM/pr-files.fail"; assert_eq "$(hold "[$(pf Brewfile)]")" "2|hold check failed" "hold: the files API fails"; rm -f "$SHIM/pr-files.fail"
+printf '2' >"$SHIM/pr-changed-files"; assert_eq "$(hold "[$(pf a.go)]")" "2|hold check failed" "hold: an incomplete file list"; rm -f "$SHIM/pr-changed-files"
+assert_eq "$(hold '[{"filename":"a.go","status":7}]')" "2|hold check failed" "hold: an entry without a string status"
+touch "$SHIM/pr-view.fail"; assert_eq "$(hold "[$(pf a.go)]")" "2|hold check failed" "hold: the PR's base can't be read"; rm -f "$SHIM/pr-view.fail"
+for bad in '{"baseRefName":"ma in"}' '{"baseRefName":null}' '{}' '[]' ''; do
+  printf '%s\n' "$bad" >"$SHIM/pr-view.json"
+  assert_eq "$(hold "[$(pf a.go)]")" "2|hold check failed" "hold: base answer '${bad:-<empty>}' -> check failed"
+done
+echo '{"baseRefName":"main"}' >"$SHIM/pr-view.json"
+reset_logs
+out=$(qff_hold_reason martinciu 12); rc=$?
+assert_eq "$rc:$out" "2:hold check failed" "hold: a bad repo -> 'hold check failed'"
+out=$(qff_hold_reason martinciu/ccpulse 1x); rc=$?
+assert_eq "$rc:$out" "2:hold check failed" "hold: a bad PR number -> 'hold check failed'"
+assert_eq "$(logf gh.log)" "" "hold: bad arguments never reach gh"
+
+# Review Focus 5: strict mode and a bare environment
+cat >"$T/strict-hold.sh" <<'CHILD'
+set -euo pipefail
+source "$1"
+case $2 in
+  clear)
+    qff_hold_reason martinciu/ccpulse 12
+    echo "plain=survived" ;;
+  held)
+    if ! out=$(qff_hold_reason martinciu/ccpulse 12); then echo "if=$out"; fi
+    rc=0
+    out=$(qff_hold_reason martinciu/ccpulse 12) || rc=$?
+    echo "or=$rc|$out" ;;
+esac
+echo end
+CHILD
+run_strict_hold() { PATH="$SHIM:$ORIG_PATH" "$BASH" "$T/strict-hold.sh" "$LIB" "$1" 2>&1; }
+set_hold "$R"
+printf '%s' "[$(pf docs/a.md)]" >"$SHIM/pr-files.json"
+assert_eq "$(run_strict_hold clear)" $'plain=survived\nend' "strict: a plain call on a PR nothing holds -> silent, the script survives"
+printf '%s' "[$(pf Brewfile)]" >"$SHIM/pr-files.json"
+out=$(run_strict_hold held)
+assert_contains "$out" "if=$A bootstrap.sh (Brewfile)" "strict: held under 'if ! out=\$(…)' -> the reason"
+assert_contains "$out" "or=1|$A bootstrap.sh (Brewfile)" "strict: held under '\$(…) || rc=\$?' -> rc 1 + the reason"
+assert_contains "$out" "end" "strict: held — the script survives"
+touch "$SHIM/tree.fail"
+out=$(run_strict_hold held)
+assert_contains "$out" "or=2|hold rules unavailable" "strict: a failing tree read -> rc 2 + the reason"
+assert_contains "$out" "end" "strict: can't tell — the script survives"
+rm -f "$SHIM/tree.fail"
+out=$(env -i HOME="$HOME" PATH="$SHIM:$ORIG_PATH" "$BASH" "$T/strict-hold.sh" "$LIB" held 2>&1)
+assert_contains "$out" "or=1|$A bootstrap.sh (Brewfile)" "bare env (no LANG / LC_*): the same answer, the non-ASCII reason intact"
+assert_contains "$out" "end" "bare env: the script survives"
+
+# dotfiles' own rule file, as the base would serve it
+set_hold "$(cat "$REPO/$HF")"
+assert_eq "$(grep -E '^live[[:space:]]' "$REPO/$HF" | awk '{print $2}' | sort | tr '\n' ' ')" \
+  ".config/atuin/ .config/basalt/ .config/ccstatusline/ .config/fish/functions/ .config/ghostty/bg/ .config/lnav/formats/installed/ .config/nvim/lua/ .config/nvimpager/ .config/procs/ .config/tailspin/ .config/tmux/ .config/xh/ .vim/colors/ " \
+  "hold (dotfiles): the live list is the 13 directories checked on the Studio"
+assert_eq "$(hold "[$(pf bin/quickfix-factory),$(pf scripts/test-quickfix-factory.sh),$(pf CLAUDE.md),$(pf scripts/test-new.sh "" added),$(pf docs/x.html "" added)]")" "0|" \
+  "hold (dotfiles): an ordinary factory PR is not held"
+assert_eq "$(hold "[$(pf bin/_quickfix-factory "" added),$(pf bin/quickfix-factory "" added),$(pf launchd/com.martinciu.quickfix-factory.plist "" added),$(pf scripts/test-quickfix-factory.sh "" added)]")" \
+  "1|$A bootstrap.sh; quickfix-factory install (bin/_quickfix-factory +2 more)" "hold (dotfiles): a PR shaped like #446 -> bootstrap.sh, then install"
+assert_eq "$(hold "[$(pf launchd/com.martinciu.quickfix-factory.plist)]")" "1|$A quickfix-factory install (launchd/com.martinciu.quickfix-factory.plist)" "hold (dotfiles): #455, a changed plist"
+assert_eq "$(hold "[$(pf mise.global.toml)]")" "1|$A bootstrap.sh (mise.global.toml)" "hold (dotfiles): #444, mise.global.toml"
+assert_eq "$(hold "[$(pf bootstrap.sh)]")" "1|$A bootstrap.sh (bootstrap.sh)" "hold (dotfiles): #494, bootstrap.sh itself"
+assert_eq "$(hold "[$(pf bin/dashboard "" removed)]")" "1|$A bootstrap.sh (bin/dashboard)" "hold (dotfiles): #242, a removed bin file"
+assert_eq "$(hold "[$(pf .config/btop/btop.conf.template .config/btop/btop.conf renamed)]")" "1|$A bootstrap.sh (.config/btop/btop.conf.template +1 more)" "hold (dotfiles): #315, a rename under .config/"
+assert_eq "$(hold "[$(pf .config/fish/conf.d/50-x.fish "" added)]")" "1|$A bootstrap.sh (.config/fish/conf.d/50-x.fish)" "hold (dotfiles): a new conf.d file"
+assert_eq "$(hold "[$(pf .config/fish/conf.d/30-aliases.fish),$(pf .config/tmux/tmux.conf)]")" "0|" "hold (dotfiles): edits to linked files are not held"
+assert_eq "$(hold "[$(pf .config/tmux/bin/tmux-x "" added),$(pf .config/fish/functions/x.fish "" added),$(pf .config/nvim/lua/plugins/x.lua "" added)]")" "0|" \
+  "hold (dotfiles): new files in whole-linked directories are not held (#496, #420)"
+while IFS= read -r d; do
+  assert_eq "$(hold "[$(pf "${d}new-file" "" added)]")" "0|" "hold (dotfiles): a new file under live $d is not held"
+done < <(awk '$1 == "live" {print $2}' "$REPO/$HF")
+assert_eq "$(hold "[$(pf .config/lazygit/config-base.yml)]")" \
+  "1|$A theme-set to the current theme (bootstrap.sh first for a new file) (.config/lazygit/config-base.yml)" "hold (dotfiles): an input of a generated config"
+assert_eq "$(hold "[$(pf .config/lazygit/config-base.yml),$(pf bin/new "" added)]")" \
+  "1|$A bootstrap.sh; theme-set to the current theme (bootstrap.sh first for a new file) (.config/lazygit/config-base.yml +1 more)" \
+  "hold (dotfiles): bootstrap.sh is named first, whichever file hit first"
 
 # ─── sections end here — append new sections ABOVE this line ──
 

@@ -1,0 +1,59 @@
+# .quickfix-factory-hold — changes the quick-fix factory must not merge by
+# itself, because they need a step after the merge that only the owner runs.
+# A PR that hits a rule passes the whole merge gate first, then ends
+# factory:ready with the step to run (qff_hold_reason, bin/_quickfix-factory).
+#
+#   <mode> <path> [<what to run after the merge>]
+#
+#   mode  any   any change to the path holds the PR
+#         new   a file added, removed or renamed under the path holds it
+#         live  never holds: the directory is ONE symlink into this checkout,
+#               so a new file is in place after the pull
+#   path  a file, or a directory ending in "/" (everything under it);
+#         literal, no globs, no spaces
+#
+# For each changed file the FIRST matching rule decides; no match: not held.
+# Hints are shown in the order they first appear here, so bootstrap.sh stands
+# first and launchd/ last. A change to this file always holds the PR. The
+# factory reads it from the base branch, never from the PR.
+#
+# `live` was checked on the Studio (test -L on each $HOME counterpart), not
+# read off bootstrap.sh: link_tracked_entries skips a tracked subdirectory
+# whose destination is already a real directory. When bootstrap.sh stops
+# linking a directory whole, delete its line.
+
+# bootstrap.sh consumes these whole
+any  bootstrap.sh                     bootstrap.sh
+any  Brewfile                         bootstrap.sh
+any  mise.global.toml                 bootstrap.sh
+
+# theme-set generates the live config from these (base + theme fragment)
+any  .config/gh-dash/                 theme-set to the current theme (bootstrap.sh first for a new file)
+any  .config/lazygit/                 theme-set to the current theme (bootstrap.sh first for a new file)
+any  .config/hunk/                    theme-set to the current theme (bootstrap.sh first for a new file)
+
+# one symlink into the checkout
+live .config/atuin/
+live .config/basalt/
+live .config/ccstatusline/
+live .config/fish/functions/
+live .config/ghostty/bg/
+live .config/lnav/formats/installed/
+live .config/nvim/lua/
+live .config/nvimpager/
+live .config/procs/
+live .config/tailspin/
+live .config/tmux/
+live .config/xh/
+live .vim/colors/
+
+# linked per file or per entry
+new  bin/                             bootstrap.sh
+new  .config/                         bootstrap.sh
+new  .vim/                            bootstrap.sh
+new  .vimrc                           bootstrap.sh
+new  .gitignore_global                bootstrap.sh
+new  .claude/                         bootstrap.sh
+
+# rendered by `quickfix-factory install`
+any  launchd/                         quickfix-factory install

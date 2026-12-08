@@ -100,9 +100,9 @@
 #                                  none; rc 0; read-only
 #   qff_notify <title> <text>      macOS notification; always rc 0
 #   qff_needs_you <owner/repo> <n> <label> <reason> <checkout> <branch|-> <session_id|-> <pr|->
-#                                  label (+ one comment for needs-you), tmux
-#                                  resume, notification; rc 1 when the label
-#                                  couldn't be added
+#                                  label + one comment (needs-you and ready
+#                                  alike), tmux resume, notification; rc 1
+#                                  when the label couldn't be added
 #   qff_recover_orphans            factory:working issues of a dead pass →
 #                                  needs-you (already factory:merged: only
 #                                  factory:working comes off); the factory's own
@@ -114,6 +114,12 @@
 #                                  it to qff_merge); else rc 1 + the first failure
 #                                  (the issue itself is re-read first: still open,
 #                                  a claimed quick-fix, not handed off)
+#   qff_hold_reason <owner/repo> <pr>
+#                                  rc 0 silent: nothing holds the PR; rc 1 +
+#                                  reason: a changed path is on the base
+#                                  branch's .quickfix-factory-hold (a step is
+#                                  due after the merge: the owner merges);
+#                                  rc 2 + reason: can't tell (fails closed)
 #   qff_merge <owner/repo> <n> <pr> <checkout> <branch> <bead_id> <head_oid>
 #                                  squash-merge exactly <head_oid>, label the
 #                                  issue factory:merged, then best-effort
@@ -1226,10 +1232,13 @@ qff_notify() {
 # Hand <owner/repo>#<n> to the owner. <label> is factory:needs-you or
 # factory:ready; <branch>, <session_id> and <pr> may be "-" (unknown).
 #   1. adds <label>;
-#   2. factory:needs-you only: one comment "🏭 quickfix-factory: <reason>",
-#      plus " — <PR link>" when <pr> is a number. The reason is the run's
-#      text: cut to 300 characters ("…" marks a cut) and every "@" followed
-#      by a zero-width space, so it can't flood the issue or @mention anyone;
+#   2. one comment "🏭 quickfix-factory: <reason>", plus " — <PR link>" when
+#      <pr> is a number — for factory:ready too: there the reason says why
+#      the factory didn't merge and, for a held PR, what to run after the
+#      merge (qff_hold_reason). The reason is the run's text, a PR's paths
+#      or a rule file's hint: cut to 300 characters ("…" marks a cut) and
+#      every "@" followed by a zero-width space, so it can't flood the issue
+#      or @mention anyone;
 #   3. when <branch> is the issue's branch and <session_id> a UUID, opens the
 #      tmux session <project>/<branch> resuming the stopped conversation:
 #      S_NO_ATTACH=1 S_CLAUDE_CMD="claude --resume <id>" $QFF_BIN_DIR/s
@@ -1256,16 +1265,14 @@ qff_needs_you() {
     rc=1
   fi
 
-  if [[ $label == factory:needs-you ]]; then
-    # jq counts characters (not bytes) whatever the locale.
-    shown=$(jq -rn --arg r "$reason" \
-      '$r | (if length > 300 then .[:300] + "…" else . end) | gsub("@"; "@\u200b")' 2>/dev/null) \
-      || shown="(reason unreadable — see the factory log)"
-    body="🏭 quickfix-factory: $shown"
-    if [[ $pr =~ ^[0-9]+$ ]]; then body+=" — https://github.com/$repo/pull/$pr"; fi
-    if ! gh issue comment "$n" -R "$repo" --body "$body" >/dev/null 2>&1 </dev/null; then
-      qff_log "needs-you: $repo#$n — comment failed"
-    fi
+  # jq counts characters (not bytes) whatever the locale.
+  shown=$(jq -rn --arg r "$reason" \
+    '$r | (if length > 300 then .[:300] + "…" else . end) | gsub("@"; "@\u200b")' 2>/dev/null) \
+    || shown="(reason unreadable — see the factory log)"
+  body="🏭 quickfix-factory: $shown"
+  if [[ $pr =~ ^[0-9]+$ ]]; then body+=" — https://github.com/$repo/pull/$pr"; fi
+  if ! gh issue comment "$n" -R "$repo" --body "$body" >/dev/null 2>&1 </dev/null; then
+    qff_log "needs-you: $repo#$n — comment failed"
   fi
 
   if ! _qff_issue_branch_ok "$n" "$branch"; then
@@ -1700,6 +1707,157 @@ qff_merge_gate() {
   if ! out=$(qff_pr_comment_reason "$repo" "$pr"); then echo "${out:-PR comments unavailable}"; return 1; fi
   printf '%s\n' "$oid"
   return 0
+}
+
+# ─── the hold: a step after the merge ────────────
+
+# The file a repo may track at its root to name the changes the factory must
+# not merge by itself (qff_hold_reason). A constant, not a knob.
+_QFF_HOLD_FILE=.quickfix-factory-hold
+
+# PR <pr>'s changed files: the number of entries on the first line, then one
+# compact JSON array of {filename, previous_filename, status}, every page of
+# `gh api repos/<repo>/pulls/<pr>/files --paginate` in order (stdout only: gh
+# prints hints on stderr). rc 1 and nothing on stdout when the list can't be
+# read in full: an API error, an empty / unparsable / non-array page, an entry
+# without a string filename and a string status (previous_filename: a string,
+# null or absent), or a number of entries that isn't the PR's changed_files
+# (the list is capped, so a short read can hide a file) — the completeness
+# rule of _qff_ci_config_reason.
+_qff_pr_files() {
+  local repo="$1" pr="$2" raw out total
+  raw=$(gh api "repos/$repo/pulls/$pr/files" --paginate 2>/dev/null </dev/null) || return 1
+  out=$(jq -c -s '
+      if length == 0 or any(.[]; type != "array") then error("bad page") else . end
+      | [.[][]]
+      | if any(.[]; type != "object" or (.filename | type) != "string" or (.status | type) != "string"
+                    or ((.previous_filename | type) != "string" and .previous_filename != null))
+        then error("bad entry") else . end
+      | length, map({filename, previous_filename, status})' <<<"$raw" 2>/dev/null) || return 1
+  total=$(gh api "repos/$repo/pulls/$pr" --jq .changed_files 2>/dev/null </dev/null) || return 1
+  if [[ ! $total =~ ^[0-9]+$ || $total != "${out%%$'\n'*}" ]]; then return 1; fi
+  printf '%s\n' "$out"
+}
+
+# Whether PR <pr> of <owner/repo> needs a step after the merge that only the
+# owner runs (bootstrap, an install, a regenerated config), on the reason
+# contract of qff_quota_reason: rc 0 and silent when nothing holds the PR;
+# rc 1 + the reason when it is held (the factory must not merge it: it ends
+# factory:ready); rc 2 + the reason when that can't be told (fails closed).
+#
+# The repo says which paths those are in $_QFF_HOLD_FILE at its root, read
+# from the PR's BASE branch as GitHub has it now, never from the PR head or a
+# working tree: a run can't change the rules that judge its own PR. A base
+# without the file means no rules. Blank lines and lines starting with "#"
+# are skipped; every other line is
+#     <mode> <path> [<hint>]
+# split on runs of spaces / tabs (a line ends at LF, CRLF or a lone CR):
+#   mode  any   any change to the path holds the PR
+#         new   a file added, removed or renamed there holds it (every status
+#               but "modified")
+#         live  never holds
+#   path  literal, no globs: that one path, or with a trailing "/" everything
+#         under it
+#   hint  the rest of the line: what to run after the merge (free text)
+# For each changed file, by its new name and by its old one
+# (previous_filename), the FIRST rule whose path covers the name decides; no
+# rule: not held. A change to $_QFF_HOLD_FILE itself always holds, whatever
+# the rules say and also when the base has no such file.
+#
+# Held (rc 1):
+#     ready to merge — after the merge run: <hints> (<path>[ +<k> more])
+# <path> is the first name that hit, <k> the number of further distinct names
+# that hit, <hints> the distinct hints of the rules that hit, in the order
+# each hint text first appears in the rule file, joined with "; ". When no
+# rule that hit has a hint:
+#     ready to merge — held by .quickfix-factory-hold: <path>[ +<k> more]
+# Paths come from the run's PR and hints from a file, so both are data: they
+# are compared and printed inside one jq program, never word-split or
+# pattern-matched by bash, and control characters are shown as "?".
+#
+# Can't tell (rc 2), in the order checked:
+#   hold check failed       a bad repo / PR number; the PR's file list can't
+#                           be read in full (_qff_pr_files); the PR's base
+#                           branch can't be read, or its name isn't
+#                           [A-Za-z0-9._/-]+
+#   hold rules unavailable  the base branch's root tree can't be read, is
+#                           truncated or odd, or lists the rule file as
+#                           anything but one blob with a 40-hex sha; the blob
+#                           can't be read
+#   hold rules unreadable   a line of the rule file isn't a rule (an unknown
+#                           mode, or no path)
+qff_hold_reason() {
+  local repo="${1-}" pr="${2-}" files raw base sha rules="" verdict
+  if ! _qff_repo_ok "$repo" || [[ ! $pr =~ ^[0-9]+$ ]]; then echo "hold check failed"; return 2; fi
+  files=$(_qff_pr_files "$repo" "$pr") || { echo "hold check failed"; return 2; }
+  files=${files#*$'\n'}
+
+  raw=$(gh pr view "$pr" -R "$repo" --json baseRefName 2>/dev/null </dev/null) \
+    || { echo "hold check failed"; return 2; }
+  base=$(jq -r -s 'if length == 1 and (.[0] | type) == "object" and (.[0].baseRefName | type) == "string"
+      then .[0].baseRefName else error("no base") end' <<<"$raw" 2>/dev/null) \
+    || { echo "hold check failed"; return 2; }
+  if [[ ! $base =~ ^[A-Za-z0-9._/-]+$ ]]; then echo "hold check failed"; return 2; fi
+
+  # "The base has no such file" is a positive answer: a root tree, read whole,
+  # without that path. Everything else that isn't the file's blob fails closed.
+  raw=$(gh api "repos/$repo/git/trees/$base" 2>/dev/null </dev/null) \
+    || { echo "hold rules unavailable"; return 2; }
+  sha=$(jq -r -s --arg p "$_QFF_HOLD_FILE" '
+      if length != 1 or (.[0] | type) != "object" or (.[0].tree | type) != "array" or .[0].truncated != false
+      then error("bad tree") else .[0].tree end
+      | if any(.[]; type != "object") then error("bad entry") else map(select(.path == $p)) end
+      | if length == 0 then "none"
+        elif length == 1 and .[0].type == "blob" and (.[0].sha | type) == "string" and (.[0].sha | test("^[0-9a-f]{40}$")) then .[0].sha
+        else error("odd entry") end' <<<"$raw" 2>/dev/null) \
+    || { echo "hold rules unavailable"; return 2; }
+  if [[ $sha != none ]]; then
+    if [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then echo "hold rules unavailable"; return 2; fi
+    rules=$(gh api "repos/$repo/git/blobs/$sha" -H "Accept: application/vnd.github.raw+json" 2>/dev/null </dev/null) \
+      || { echo "hold rules unavailable"; return 2; }
+  fi
+
+  verdict=$(jq -r --arg hf "$_QFF_HOLD_FILE" --arg rules "$rules" '
+      def clean: explode | map(if . < 32 or . == 127 then 63 else . end) | implode;
+      def distinct: reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end);
+      # The rule lines, in file order: [{mode, path, hint}]; a line that is not a rule is an error.
+      def parsed:
+        [ $rules | gsub("\r\n?"; "\n") | split("\n")[]
+          | sub("^[ \t\r]+"; "") | sub("[ \t\r]+$"; "")
+          | select(. != "" and (startswith("#") | not))
+          | capture("^(?<mode>[^ \t]+)(?:[ \t]+(?<path>[^ \t]+)(?:[ \t]+(?<hint>.*))?)?$")
+          | if (.mode == "any" or .mode == "new" or .mode == "live") and .path != null
+            then .hint //= "" else error("bad rule") end ];
+      # Every name of the PR that holds it, in page order: {name, hint}.
+      def hits($rs):
+        [ .[] | . as $e | (.filename, (.previous_filename // empty)) as $name
+          | if $name == $hf then {name: $name, hint: ""}
+            else (first($rs[] | select(.path as $p
+                    | $name == $p or (($p | endswith("/")) and ($name | startswith($p))))) // null) as $r
+              | if $r == null or $r.mode == "live" then empty
+                elif $r.mode == "new" and $e.status == "modified" then empty
+                else {name: $name, hint: $r.hint} end
+            end ];
+      (try {rules: parsed} catch null) as $p
+      | if $p == null then "unreadable" else
+          $p.rules as $rs | hits($rs) as $h
+          | if ($h | length) == 0 then "clear" else
+              ([$h[].name] | distinct) as $names
+              | ([$rs[].hint | select(. != "")] | distinct | map(select(. as $x | any($h[]; .hint == $x)))) as $hints
+              | ($names[0] + (if ($names | length) > 1 then " +\(($names | length) - 1) more" else "" end)) as $where
+              | if ($hints | length) > 0
+                then "ready to merge — after the merge run: " + ($hints | join("; ")) + " (" + $where + ")"
+                else "ready to merge — held by " + $hf + ": " + $where end
+              | "held " + clean
+            end
+        end' <<<"$files" 2>/dev/null) || { echo "hold check failed"; return 2; }
+  case $verdict in
+    clear) return 0 ;;
+    unreadable) echo "hold rules unreadable"; return 2 ;;
+    "held "*) printf '%s\n' "${verdict#held }"; return 1 ;;
+  esac
+  echo "hold check failed"
+  return 2
 }
 
 # ─── after the merge ─────────────────────────────
