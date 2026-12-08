@@ -50,6 +50,15 @@
 #                                  PR comment, review comment and review is by
 #                                  the owner or a trusted commenter; else rc 1 +
 #                                  reason (fails closed)
+#   qff_pr_lock_reason <owner/repo> <pr>
+#                                  rc 0 silent when the repo is private, or the PR
+#                                  is locked, was locked within QFF_PR_LOCK_MAX_GAP
+#                                  seconds of its creation and was never unlocked,
+#                                  by GitHub's own history; else rc 1 + reason: PR
+#                                  lock unavailable | PR lock lifted | PR unlocked |
+#                                  PR locked late (<N> s) (fails closed)
+#   qff_pr_knobs_reason            rc 0 silent when the QFF_PR_* knobs are valid;
+#                                  else rc 1 + "bad <NAME> (<value>)"
 #   qff_lock_reason <owner/repo> <n>
 #                                  rc 0 silent when the issue's conversation is
 #                                  locked; else rc 1 + reason: issue unlocked, or
@@ -157,8 +166,9 @@
 #     means no retries); set-but-empty stays empty for all three.
 #     Sourcing creates nothing on disk.
 #   • qff_comment_reason, qff_edit_reason, qff_pr_comment_reason,
-#     qff_skip_reason, qff_lock_reason and qff_issue_lock share one contract:
-#     rc 0 and silent when clean, else rc 1 and the reason on stdout.
+#     qff_pr_lock_reason, qff_skip_reason, qff_lock_reason and qff_issue_lock
+#     share one contract: rc 0 and silent when clean, else rc 1 and the reason
+#     on stdout.
 #     qff_merge_gate is the same on failure, but on success prints the head
 #     oid it verified. Call them as `if ! out=$(qff_…); then …` — never
 #     `if out=$(…)`.
@@ -199,6 +209,10 @@
 : "${QFF_QUOTA_TIMEOUT:=60}"          # seconds ccpulse may take
 : "${QFF_RETRY_DELAYS=1800 7200}"   # no colon: set-but-empty stays empty (no retries)
 : "${QFF_INFRA_DENIALS:=3}"      # denials on a clean run that mean auto mode is off
+: "${QFF_PR_LOCK_MAX_GAP:=10}"   # seconds a PR may be open before it is locked; later is a refusal
+: "${QFF_PR_WATCH_TICK:=2}"      # seconds (may be fractional) between two looks of the PR watcher
+: "${QFF_PR_WATCH_PUSHED:=5}"    # seconds between PR lookups while the branch is pushed
+: "${QFF_PR_WATCH_SLOW:=30}"     # seconds between PR lookups while no push was seen
 
 # Append "<date> <time> <msg>" to $QFF_LOG_DIR/factory.log. A diagnostic must
 # never break the caller: an unwritable log dir is silently ignored. With
@@ -514,19 +528,28 @@ qff_comment_reason() {
   esac
 }
 
+# rc 0 only when <owner/repo>'s visibility reads exactly PRIVATE (only people the
+# owner let in can write there, so nothing on a PR there needs checking); rc 1
+# for anything else: PUBLIC, INTERNAL, another answer, or a failed call. Not
+# knowing is never "private".
+_qff_pr_private() {
+  local vis
+  vis=$(gh repo view "${1-}" --json visibility --jq .visibility 2>/dev/null </dev/null) || return 1
+  [[ $vis == PRIVATE ]]
+}
+
 # qff_pr_comment_reason <owner/repo> <pr> → reason contract. On a public repo
 # anyone can comment on or review the factory's PR, so an author other than the
 # owner / QFF_TRUSTED_COMMENTERS stops the run. Only a repo whose visibility
-# reads exactly PRIVATE skips the check (only people the owner let in can write
-# there); PUBLIC, INTERNAL, a gh error or any other answer runs it. The
-# conversation, the review comments and the reviews are read in that order;
-# the first untrusted author is the reason. Fails closed: an unreadable list
-# is "PR comments unavailable", never an empty one.
+# reads exactly PRIVATE skips the check (_qff_pr_private); PUBLIC, INTERNAL, a
+# gh error or any other answer runs it. The conversation, the review comments
+# and the reviews are read in that order; the first untrusted author is the
+# reason. Fails closed: an unreadable list is "PR comments unavailable", never
+# an empty one.
 qff_pr_comment_reason() {
-  local repo="${1-}" pr="${2-}" vis login rc i
+  local repo="${1-}" pr="${2-}" login rc i
   if [[ $repo != */* || ! $pr =~ ^[0-9]+$ ]]; then echo "PR comments unavailable"; return 1; fi
-  vis=$(gh repo view "$repo" --json visibility --jq .visibility 2>/dev/null </dev/null) || vis=""
-  if [[ $vis == PRIVATE ]]; then return 0; fi
+  if _qff_pr_private "$repo"; then return 0; fi
   local -a checks=(
     "PR comment"        "repos/$repo/issues/$pr/comments"
     "PR review comment" "repos/$repo/pulls/$pr/comments"
@@ -540,6 +563,125 @@ qff_pr_comment_reason() {
       1) echo "${checks[i]} by $login"; return 1 ;;
       *) echo "PR comments unavailable"; return 1 ;;
     esac
+  done
+  return 0
+}
+
+# One GraphQL query for what GitHub's own history says about a PR's lock: when
+# the PR was created, whether it is locked now, and every lock / unlock event
+# with its time (first: 100, a longer history is judged unreadable below).
+IFS= read -r -d '' _QFF_PR_LOCK_QUERY <<'GQL' || true
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      createdAt
+      locked
+      timelineItems(itemTypes: [LOCKED_EVENT, UNLOCKED_EVENT], first: 100) {
+        pageInfo { hasNextPage }
+        nodes { __typename ... on LockedEvent { createdAt } ... on UnlockedEvent { createdAt } }
+      }
+    }
+  }
+}
+GQL
+
+# Reads that query's answer on stdin (arg: $max = QFF_PR_LOCK_MAX_GAP, a plain
+# non-negative integer) and prints the reason, or an empty string when clean.
+# Any shape surprise is a jq error, which the caller turns into "PR lock
+# unavailable": errors in the answer, no pullRequest object, a createdAt or
+# locked that isn't a time / boolean, a truncated history, an event that is
+# neither a lock nor an unlock or has no time, or a PR that is locked with no
+# lock event on record (GitHub's history can lag behind the lock itself).
+# Judged in this order, the first match wins:
+#   PR lock lifted           any unlock event, whatever came after it
+#   PR unlocked              locked is false now
+#   PR locked late (<N> s)   N = earliest lock event − createdAt, whole seconds,
+#                            greater than $max (a second lock event, e.g. from
+#                            a loop stopped while its call still ran, counts
+#                            for nothing: only the earliest does)
+# Both times are GitHub's, so no clock here matters. fromdateiso8601 takes
+# whole seconds only, which is what GitHub prints.
+IFS= read -r -d '' _QFF_PR_LOCK_JQ <<'JQ' || true
+def arr: if type == "array" then .[] else error("not an array") end;
+def bool: if type == "boolean" then . else error("not a boolean") end;
+def stamp: if type == "string" then fromdateiso8601 else error("no timestamp") end;
+if .errors then error("graphql errors") else . end
+| .data.repository.pullRequest as $p
+| if ($p | type) != "object" then error("no pull request") else . end
+| ($p.createdAt | stamp) as $created
+| ($p.locked | bool) as $locked
+| if ($p.timelineItems.pageInfo.hasNextPage | bool) then error("history truncated") else . end
+| [ $p.timelineItems.nodes | arr
+    | if type == "object" then . else error("not an object") end
+    | {kind: .__typename, at: (.createdAt | stamp)}
+    | if .kind == "LockedEvent" or .kind == "UnlockedEvent" then . else error("unknown event") end
+  ] as $events
+| [$events[] | select(.kind == "LockedEvent") | .at] as $locks
+| [$events[] | select(.kind == "UnlockedEvent")] as $unlocks
+| if $locked and ($locks | length) == 0 then error("locked, but no lock event on record")
+  elif ($unlocks | length) > 0 then "PR lock lifted"
+  elif ($locked | not) then "PR unlocked"
+  else (($locks | min) - $created) as $gap
+    | if $gap > $max then "PR locked late (\($gap) s)" else "" end
+  end
+JQ
+
+# qff_pr_lock_reason <owner/repo> <pr> → reason contract. Whether the PR was
+# locked in time, read from GitHub's history (not from a log of ours): clean
+# only when it is locked now, its first lock came at most QFF_PR_LOCK_MAX_GAP
+# seconds after it was created and it was never unlocked. A repo whose
+# visibility reads exactly PRIVATE is clean at once (_qff_pr_private). Else one
+# GraphQL read, and the first reason that applies, in this order:
+#   PR lock unavailable      bad arguments (no gh call), a QFF_PR_LOCK_MAX_GAP
+#                            that is not a plain integer, a failed call or an
+#                            odd or truncated answer (see _QFF_PR_LOCK_JQ): a
+#                            lock that can't be confirmed is never a lock
+#   PR lock lifted           the history holds an unlock event
+#   PR unlocked              it isn't locked now
+#   PR locked late (<N> s)   the first lock came N s after the PR, N > the bound
+# Fails closed: an unreadable answer is never a clean one.
+qff_pr_lock_reason() {
+  local repo="${1-}" pr="${2-}" max="${QFF_PR_LOCK_MAX_GAP-}" raw reason
+  # The number goes out as a typed -F parameter, so it must be a plain integer.
+  if ! _qff_repo_ok "$repo" || [[ ! $pr =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "PR lock unavailable"; return 1
+  fi
+  if _qff_pr_private "$repo"; then return 0; fi
+  if [[ ! $max =~ ^(0|[1-9][0-9]{0,8})$ ]]; then echo "PR lock unavailable"; return 1; fi
+  # -f (raw string) for owner/name so an odd repo name is never type-coerced.
+  raw=$(gh api graphql -f owner="${repo%%/*}" -f name="${repo#*/}" -F number="$pr" \
+    -f query="$_QFF_PR_LOCK_QUERY" 2>/dev/null </dev/null) \
+    || { echo "PR lock unavailable"; return 1; }
+  # -e: an empty answer produces no output at all, which must fail (a clean
+  # answer prints an empty string, which -e accepts).
+  reason=$(printf '%s' "$raw" | jq -r -e --argjson max "$max" "$_QFF_PR_LOCK_JQ" 2>/dev/null) \
+    || { echo "PR lock unavailable"; return 1; }
+  if [[ -n $reason ]]; then echo "$reason"; return 1; fi
+  return 0
+}
+
+# rc 0 silent when every QFF_PR_* knob is valid; else rc 1 and "bad <NAME>
+# (<value>)" for the first bad one. LOCK_MAX_GAP: an integer ≥ 0; WATCH_PUSHED
+# and WATCH_SLOW: an integer ≥ 1; WATCH_TICK: a number of seconds, fractions
+# allowed, above zero (it only ever goes to `sleep`). The integers have no
+# leading zero (bash arithmetic would read it as octal) and a bounded length
+# (no value overflows the arithmetic).
+qff_pr_knobs_reason() {
+  local name val re zero='^0+(\.0+)?$' bad
+  for name in QFF_PR_LOCK_MAX_GAP QFF_PR_WATCH_TICK QFF_PR_WATCH_PUSHED QFF_PR_WATCH_SLOW; do
+    val=${!name-}
+    case $name in
+      QFF_PR_LOCK_MAX_GAP) re='^(0|[1-9][0-9]{0,8})$' ;;
+      QFF_PR_WATCH_TICK) re='^[0-9]+(\.[0-9]+)?$' ;;
+      *) re='^[1-9][0-9]{0,5}$' ;;
+    esac
+    bad=0
+    if [[ ! $val =~ $re ]]; then bad=1; fi
+    if [[ $name == QFF_PR_WATCH_TICK && $val =~ $zero ]]; then bad=1; fi
+    if ((bad)); then
+      echo "bad $name (${val//[$'\n\r']/ })"
+      return 1
+    fi
   done
   return 0
 }

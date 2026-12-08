@@ -120,6 +120,19 @@ fi
 #                          else []                     (comments.fail)
 #        api graphql    → $SHIM/graphql.json, else a clean edit history
 #                          (graphql-clean.json)        (graphql.fail)
+#          arguments holding "pullRequest(" (the PR lock check; matched first,
+#                          graphql.json / graphql.fail don't apply)
+#                          → $SHIM/pr-lock-<pr>.json as is when it exists, else
+#                          an answer built from pr-created-<pr> (an ISO time,
+#                          else createdAt of pr-view-<pr>.json when it has one,
+#                          else now), locked-<pr> (else false; not the world's
+#                          locked default) and lock-events-<pr> (lines
+#                          "LockedEvent <ISO>" / "UnlockedEvent <ISO>")
+#                          (pr-lock.fail). <pr> is the number=<pr> argument.
+#                          Times are whole seconds, UTC (YYYY-MM-DDTHH:MM:SSZ):
+#                          jq's fromdateiso8601 rejects a fraction, which the
+#                          `ago` helper prints. pr_hist writes pr-created and
+#                          lock-events.
 #        pr list        → $SHIM/prs.json, else []      (prs.fail)
 #          --state merged → $SHIM/prs-merged.json, else [] (prs-merged.fail)
 #        pr view        → $SHIM/pr-view-<pr>.json, else pr-view.json (pr-view.fail);
@@ -159,11 +172,13 @@ fi
 #                          default, like issue-state.json), else false
 #                          (locked.fail)
 #        api repos/<repo>/issues/<n>/lock -X PUT
-#                       → writes true to $SHIM/locked-<n> (lock.fail; lock.noop
-#                          succeeds without changing the state)
+#                       → writes true to $SHIM/locked-<n> and appends
+#                          "LockedEvent <now>" to lock-events-<n> (lock.fail;
+#                          lock.noop succeeds without changing either)
 #        api repos/<repo>/issues/<n>/lock -X DELETE
-#                       → writes false to $SHIM/locked-<n> (unlock.fail;
-#                          unlock.noop succeeds without changing the state)
+#                       → writes false to $SHIM/locked-<n> and appends
+#                          "UnlockedEvent <now>" to lock-events-<n> (unlock.fail;
+#                          unlock.noop succeeds without changing either)
 #        anything else  → exit 99 (extend the shim when a task needs more)
 #   sesh list -c -j     → $SHIM/sesh.json              (sesh.fail)
 #   bd -C <dir> status  → exit 0 unless <dir> is listed in $SHIM/bd.fail
@@ -339,8 +354,28 @@ case "$1 $2" in
                    if [ -f "$d/pr-changed-files" ]; then cat "$d/pr-changed-files"
                    elif [ -f "$d/pr-files.json" ]; then jq -s '[.[][]] | length' "$d/pr-files.json" 2>/dev/null || echo 1
                    else echo 1; fi ;;
-  "api graphql")   [ -e "$d/graphql.fail" ] && die "HTTP 502"
-                   if [ -f "$d/graphql.json" ]; then cat "$d/graphql.json"; else cat "$d/graphql-clean.json"; fi ;;
+  "api graphql")   case $A in
+                     *"pullRequest("*)
+                       [ -e "$d/pr-lock.fail" ] && die "HTTP 502"
+                       n=""; for a in "$@"; do case $a in number=*) n=${a#number=} ;; esac; done
+                       if [ -f "$d/pr-lock-$n.json" ]; then cat "$d/pr-lock-$n.json"
+                       else
+                         created=""
+                         if [ -f "$d/pr-created-$n" ]; then created=$(cat "$d/pr-created-$n")
+                         elif [ -f "$d/pr-view-$n.json" ]; then created=$(jq -r '.createdAt // empty' "$d/pr-view-$n.json" 2>/dev/null); fi
+                         [ -n "$created" ] || created=$(date -u +%FT%TZ)
+                         locked=false
+                         [ -f "$d/locked-$n" ] && [ "$(cat "$d/locked-$n")" = true ] && locked=true
+                         if [ -f "$d/lock-events-$n" ]; then
+                           events=$(jq -Rnc '[inputs | split(" ") | select(length == 2) | {__typename: .[0], createdAt: .[1]}]' "$d/lock-events-$n")
+                         else events='[]'; fi
+                         jq -nc --arg c "$created" --argjson l "$locked" --argjson ev "$events" \
+                           '{data:{repository:{pullRequest:{createdAt:$c, locked:$l,
+                              timelineItems:{pageInfo:{hasNextPage:false}, nodes:$ev}}}}}'
+                       fi ;;
+                     *) [ -e "$d/graphql.fail" ] && die "HTTP 502"
+                        if [ -f "$d/graphql.json" ]; then cat "$d/graphql.json"; else cat "$d/graphql-clean.json"; fi ;;
+                   esac ;;
   "api repos/"*/comments)
                    [ -e "$d/comments.fail" ] && die "HTTP 502"
                    n=${2%/comments}; n=${n##*/}
@@ -351,9 +386,11 @@ case "$1 $2" in
                    n=${2%/lock}; n=${n##*/}
                    case $A in
                      *" -X PUT "*)    [ -e "$d/lock.fail" ] && die "HTTP 403"
-                                      [ -e "$d/lock.noop" ] || echo true >"$d/locked-$n" ;;
+                                      [ -e "$d/lock.noop" ] || { echo true >"$d/locked-$n"
+                                        echo "LockedEvent $(date -u +%FT%TZ)" >>"$d/lock-events-$n"; } ;;
                      *" -X DELETE "*) [ -e "$d/unlock.fail" ] && die "HTTP 403"
-                                      [ -e "$d/unlock.noop" ] || echo false >"$d/locked-$n" ;;
+                                      [ -e "$d/unlock.noop" ] || { echo false >"$d/locked-$n"
+                                        echo "UnlockedEvent $(date -u +%FT%TZ)" >>"$d/lock-events-$n"; } ;;
                      *) echo "gh shim: unsupported args: $*" >&2; exit 99 ;;
                    esac ;;
   "api repos/"*/issues/*)
@@ -651,6 +688,24 @@ set_pr_thread() {
   jq -nc '$ARGS.positional | map({user:{login:.}, body:"x", state:"COMMENTED"})' --args "$@" >"$SHIM/$kind-$pr.json"
 }
 
+# pr_hist <pr> <created-ago-s> [<LockedEvent|UnlockedEvent> <ago-s>]… → the PR's
+# history for the shim's lock-check answer: pr-created-<pr> and lock-events-<pr>
+# (one event per line, in the order given), each time that many seconds back.
+# Times are whole-second UTC (what GitHub's GraphQL prints and jq's
+# fromdateiso8601 accepts; `ago` prints a fraction). `now` is read once, so
+# 100 and 90 are always exactly 10 s apart.
+pr_hist() {
+  local pr="$1" now
+  now=$(date +%s)
+  date -u -r $((now - $2)) +%FT%TZ >"$SHIM/pr-created-$pr"
+  : >"$SHIM/lock-events-$pr"
+  shift 2
+  while [ "$#" -ge 2 ]; do
+    printf '%s %s\n' "$1" "$(date -u -r $((now - $2)) +%FT%TZ)" >>"$SHIM/lock-events-$pr"
+    shift 2
+  done
+}
+
 # set_graphql <jq-filter> → the edit-history answer: the clean fixture with
 # <jq-filter> applied to .data.repository.issue (so a test names only what differs).
 set_graphql() {
@@ -677,6 +732,9 @@ assert_eq "$out" "8|5|14400|60" "defaults: quota knobs"
 out=$(env -i HOME=/nohome PATH="$ORIG_PATH" "$BASH" -c \
   'source "$1"; printf "%s|%s" "$QFF_RETRY_DELAYS" "$QFF_INFRA_DENIALS"' _ "$LIB")
 assert_eq "$out" "1800 7200|3" "defaults: retry knobs"
+out=$(env -i HOME=/nohome PATH="$ORIG_PATH" "$BASH" -c \
+  'source "$1"; printf "%s|%s|%s|%s" "$QFF_PR_LOCK_MAX_GAP" "$QFF_PR_WATCH_TICK" "$QFF_PR_WATCH_PUSHED" "$QFF_PR_WATCH_SLOW"' _ "$LIB")
+assert_eq "$out" "10|2|5|30" "defaults: PR lock and watcher knobs"
 out=$(env -i HOME=/nohome PATH="$ORIG_PATH" QFF_RETRY_DELAYS= QFF_INFRA_DENIALS= "$BASH" -c \
   'source "$1"; printf "[%s][%s]" "$QFF_RETRY_DELAYS" "$QFF_INFRA_DENIALS"' _ "$LIB")
 assert_eq "$out" "[][3]" "defaults: QFF_RETRY_DELAYS set-but-empty stays empty; QFF_INFRA_DENIALS gets its default"
@@ -1691,7 +1749,8 @@ clear_fixtures() {
     "${SHIM:?}/repo-name.rc" "${SHIM:?}/issue-state.rc" \
     "${SHIM:?}"/review-comments*.json "${SHIM:?}"/reviews*.json "${SHIM:?}/visibility" \
     "${SHIM:?}/ccpulse.json" "${SHIM:?}/ccpulse.out" "${SHIM:?}/ccpulse.sleep" "${SHIM:?}/ccpulse.fork" \
-    "${SHIM:?}"/locked-* "${SHIM:?}"/*.noop "${SHIM:?}/rec-at-put.json"
+    "${SHIM:?}"/locked-* "${SHIM:?}"/*.noop "${SHIM:?}/rec-at-put.json" \
+    "${SHIM:?}"/pr-lock-*.json "${SHIM:?}"/pr-created-* "${SHIM:?}"/lock-events-*
 }
 # claimed_issue → the world's default live issue: open, a claimed quick-fix
 # (what the gate re-reads); per-issue issue-state-<n>.json still wins.
@@ -6620,6 +6679,242 @@ assert_eq "$(lstate)" "true" "unlock: ... an issue it can't show it locked stays
 lworld
 out=$(qff_record_write $LR 547 locked=2 2>&1); rc=$?
 assert_eq "$rc:$out" "1:qff_record_write: bad locked: 2" "record: locked takes 1 or nothing"
+
+# ─── section: qff_pr_lock_reason ────────────
+echo
+echo "qff_pr_lock_reason"
+
+new_world
+chk() { out=$(qff_pr_lock_reason martinciu/ccpulse 12); rc=$?; }
+# pr_ans <created> <locked-json> <more-json> <nodes-json> [<jq-filter>] → a
+# hand-made answer for PR 12 (what the shim prints as is), optionally reshaped
+# by <jq-filter> afterwards.
+pr_ans() {
+  jq -nc --arg c "$1" --argjson l "$2" --argjson more "$3" --argjson n "$4" \
+    '{data:{repository:{pullRequest:{createdAt:$c, locked:$l,
+       timelineItems:{pageInfo:{hasNextPage:$more}, nodes:$n}}}}} | '"${5:-.}" >"$SHIM/pr-lock-12.json"
+}
+LK_AT='{"__typename":"LockedEvent","createdAt":"2026-12-08T10:00:03Z"}'
+UL_AT='{"__typename":"UnlockedEvent","createdAt":"2026-12-08T10:00:30Z"}'
+
+# the timing
+pr_hist 12 100 LockedEvent 97; echo true >"$SHIM/locked-12"; chk
+assert_eq "$rc:$out" "0:" "pr lock check: locked 3 s after creation -> clean"
+assert_order "pr lock check: the visibility first, then the PR's history" \
+  "repo view martinciu/ccpulse --json visibility --jq .visibility" \
+  "api graphql -f owner=martinciu -f name=ccpulse -F number=12 -f query="
+assert_eq "$(grep -c 'api graphql' "$SHIM/gh.log")" "1" "pr lock check: ... one graphql call, no more"
+pr_hist 12 100 LockedEvent 90; chk
+assert_eq "$rc:$out" "0:" "pr lock check: a gap of exactly 10 s is in time"
+pr_hist 12 100 LockedEvent 89; chk
+assert_eq "$rc:$out" "1:PR locked late (11 s)" "pr lock check: 11 s is late"
+pr_hist 12 100 LockedEvent 40; chk
+assert_eq "$rc:$out" "1:PR locked late (60 s)" "pr lock check: the reason names the gap in seconds"
+pr_hist 12 100 LockedEvent 97 LockedEvent 50; chk
+assert_eq "$rc:$out" "0:" "pr lock check: a second lock event changes nothing"
+pr_hist 12 100 LockedEvent 50 LockedEvent 97; chk
+assert_eq "$rc:$out" "0:" "pr lock check: ... whatever order the events come in, the earliest counts"
+pr_hist 12 100; echo false >"$SHIM/locked-12"; chk
+assert_eq "$rc:$out" "1:PR unlocked" "pr lock check: never locked"
+pr_hist 12 100 LockedEvent 40 UnlockedEvent 30; chk
+assert_eq "$rc:$out" "1:PR lock lifted" "pr lock check: late, lifted and unlocked at once -> lifted"
+pr_hist 12 100 LockedEvent 97 UnlockedEvent 30; chk
+assert_eq "$rc:$out" "1:PR lock lifted" "pr lock check: in time, then lifted and unlocked -> lifted"
+pr_hist 12 100 LockedEvent 97 UnlockedEvent 30 LockedEvent 20; echo true >"$SHIM/locked-12"; chk
+assert_eq "$rc:$out" "1:PR lock lifted" "pr lock check: locked again after an unlock is still lifted"
+pr_hist 12 100 LockedEvent 40 UnlockedEvent 30 LockedEvent 20; chk
+assert_eq "$rc:$out" "1:PR lock lifted" "pr lock check: late, lifted, locked again -> lifted before late"
+pr_hist 12 100; echo true >"$SHIM/locked-12"; chk
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: locked with no lock event"
+pr_hist 12 100 LockedEvent 97; echo false >"$SHIM/locked-12"; chk
+assert_eq "$rc:$out" "1:PR unlocked" "pr lock check: a lock event but not locked now -> unlocked"
+
+# the knob
+pr_hist 12 100 LockedEvent 50; echo true >"$SHIM/locked-12"
+out=$(QFF_PR_LOCK_MAX_GAP=60 qff_pr_lock_reason martinciu/ccpulse 12); rc=$?
+assert_eq "$rc:$out" "0:" "pr lock check: QFF_PR_LOCK_MAX_GAP=60 allows a 50 s gap"
+out=$(QFF_PR_LOCK_MAX_GAP=49 qff_pr_lock_reason martinciu/ccpulse 12); rc=$?
+assert_eq "$rc:$out" "1:PR locked late (50 s)" "pr lock check: ... and 49 does not"
+pr_hist 12 100 LockedEvent 100
+out=$(QFF_PR_LOCK_MAX_GAP=0 qff_pr_lock_reason martinciu/ccpulse 12); rc=$?
+assert_eq "$rc:$out" "0:" "pr lock check: QFF_PR_LOCK_MAX_GAP=0 allows a lock in the same second"
+pr_hist 12 100 LockedEvent 99
+out=$(QFF_PR_LOCK_MAX_GAP=0 qff_pr_lock_reason martinciu/ccpulse 12); rc=$?
+assert_eq "$rc:$out" "1:PR locked late (1 s)" "pr lock check: ... and not one second later"
+reset_logs
+for bad in abc '' 010 -1 1.5 ' 5' 1234567890; do
+  out=$(QFF_PR_LOCK_MAX_GAP=$bad qff_pr_lock_reason martinciu/ccpulse 12); rc=$?
+  assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: QFF_PR_LOCK_MAX_GAP='${bad:-<empty>}' -> 'PR lock unavailable'"
+done
+assert_not_contains "$(logf gh.log)" "graphql" "pr lock check: ... and a bad knob never reaches the graphql read"
+
+# an answer that can't be trusted is never a clean one
+pr_hist 12 100 LockedEvent 97; echo true >"$SHIM/locked-12"; touch "$SHIM/pr-lock.fail"; chk
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: the call fails -> 'PR lock unavailable'"
+clear_fixtures
+pr_ans 2026-12-08T10:00:00Z true false "[$LK_AT]"; chk
+assert_eq "$rc:$out" "0:" "pr lock check: a hand-made in-time answer is clean (the fixtures below are one change away from it)"
+pr_ans 2026-12-08T10:00:00Z true false "[$LK_AT]" '.errors = [{message: "boom"}]'; chk
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: errors in the answer -> 'PR lock unavailable' (even with data beside them)"
+: >"$SHIM/pr-lock-12.json"; chk
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: an empty answer -> 'PR lock unavailable'"
+printf '%s' 'not json' >"$SHIM/pr-lock-12.json"; chk
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: an answer that is not JSON -> 'PR lock unavailable'"
+printf '%s' '[]' >"$SHIM/pr-lock-12.json"; chk
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: an answer that is not an object -> 'PR lock unavailable'"
+pr_ans 2026-12-08T10:00:00Z true false "[$LK_AT]" '.data.repository.pullRequest = null'; chk
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: pullRequest null -> 'PR lock unavailable'"
+pr_ans 2026-12-08T10:00:00Z true false "[$LK_AT]" '.data.repository = null'; chk
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: repository null -> 'PR lock unavailable'"
+pr_ans 2026-12-08T10:00:00Z true true "[$LK_AT]"; chk
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: hasNextPage true -> 'PR lock unavailable' (a history cut off is not read)"
+pr_ans 2026-12-08T10:00:00Z false true "[$LK_AT, $UL_AT]"; chk
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: ... even when the page shown already says lifted"
+pr_ans 2026-12-08T10:00:00Z true false "[$LK_AT]" 'del(.data.repository.pullRequest.timelineItems.pageInfo)'; chk
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: no pageInfo -> 'PR lock unavailable'"
+pr_ans 2026-12-08T10:00:00Z null false "[$LK_AT]"; chk
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: locked null -> 'PR lock unavailable'"
+pr_ans 2026-12-08T10:00:00Z true false "[$LK_AT]" '.data.repository.pullRequest.createdAt = null'; chk
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: no creation time -> 'PR lock unavailable'"
+pr_ans 2026-12-08T10:00:00Z true false "[$LK_AT]" '.data.repository.pullRequest.createdAt = "yesterday"'; chk
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: a creation time that isn't one -> 'PR lock unavailable'"
+pr_ans 2026-12-08T10:00:00Z true false '[{"__typename":"LockedEvent","createdAt":null}]'; chk
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: a lock event with no time -> 'PR lock unavailable'"
+pr_ans 2026-12-08T10:00:00Z true false '[{"__typename":"ClosedEvent","createdAt":"2026-12-08T10:00:03Z"}]'; chk
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: an event that is neither a lock nor an unlock -> 'PR lock unavailable'"
+pr_ans 2026-12-08T10:00:00Z true false '[{}]'; chk
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: an empty event node -> 'PR lock unavailable'"
+pr_ans 2026-12-08T10:00:00Z true false '{}'; chk
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: nodes that aren't a list -> 'PR lock unavailable'"
+pr_ans 2026-12-08T10:00:00Z true false "[$LK_AT]" '.errors = null'; chk
+assert_eq "$rc:$out" "0:" "pr lock check: errors null is no error"
+
+# arguments
+clear_fixtures; reset_logs
+out=$(qff_pr_lock_reason x 12); rc=$?
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: a repo that isn't owner/name -> 'PR lock unavailable'"
+out=$(qff_pr_lock_reason martinciu/ccpulse 12a); rc=$?
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock check: a PR number that isn't one -> 'PR lock unavailable'"
+assert_eq "$(logf gh.log)" "" "pr lock check: ... and bad arguments reach no gh call"
+for args in "" "martinciu/ccpulse" "martinciu/ccpulse 0" "martinciu/ccpulse 012" "../ccpulse 12" "martinciu/ccpulse 1234567890"; do
+  # shellcheck disable=SC2086
+  out=$(qff_pr_lock_reason $args); rc=$?
+  assert_eq "$rc:$out:$(logf gh.log)" "1:PR lock unavailable:" "pr lock check: arguments '$args' -> 'PR lock unavailable', no gh call"
+done
+
+# the visibility
+pr_hist 12 100; echo false >"$SHIM/locked-12"; echo PRIVATE >"$SHIM/visibility"; reset_logs; chk
+assert_eq "$rc:$out" "0:" "pr lock check: a PRIVATE repo -> clean, locked or not"
+assert_not_contains "$(logf gh.log)" "graphql" "pr lock check: ... and the history is not read"
+for v in PUBLIC INTERNAL private ''; do
+  echo "$v" >"$SHIM/visibility"; chk
+  assert_eq "$rc:$out" "1:PR unlocked" "pr lock check: visibility '${v:-<empty>}' is checked like a public repo"
+done
+rm -f "$SHIM/visibility"; touch "$SHIM/visibility.fail"; chk
+assert_eq "$rc:$out" "1:PR unlocked" "pr lock check: visibility unreadable -> the check still runs (never skipped)"
+clear_fixtures
+
+# what the shim writes, which later tasks' tests lean on: a lock call leaves a
+# lock event, an unlock call an unlock event, a no-op neither
+reset_logs
+gh api repos/martinciu/ccpulse/issues/12/lock -X PUT >/dev/null; chk
+assert_eq "$rc:$out" "0:" "pr lock fixtures: a PUT on the lock endpoint leaves a locked PR with a lock event just now -> clean"
+assert_eq "$(sed 's/ .*//' "$SHIM/lock-events-12")" "LockedEvent" "pr lock fixtures: ... one LockedEvent line"
+gh api repos/martinciu/ccpulse/issues/12/lock -X DELETE >/dev/null; chk
+assert_eq "$rc:$out" "1:PR lock lifted" "pr lock fixtures: a DELETE adds an unlock event -> lifted"
+assert_eq "$(sed 's/ .*//' "$SHIM/lock-events-12" | tr '\n' ' ')" "LockedEvent UnlockedEvent " "pr lock fixtures: ... in order"
+clear_fixtures; touch "$SHIM/lock.noop" "$SHIM/unlock.noop"
+gh api repos/martinciu/ccpulse/issues/12/lock -X PUT >/dev/null
+gh api repos/martinciu/ccpulse/issues/12/lock -X DELETE >/dev/null
+assert_eq "$(ls "$SHIM"/lock-events-* "$SHIM"/locked-* 2>/dev/null)" "" "pr lock fixtures: lock.noop / unlock.noop leave no event and no state"
+clear_fixtures; touch "$SHIM/lock.fail"
+gh api repos/martinciu/ccpulse/issues/12/lock -X PUT >/dev/null 2>&1
+assert_eq "$(ls "$SHIM"/lock-events-* "$SHIM"/locked-* 2>/dev/null)" "" "pr lock fixtures: a failing PUT leaves no event"
+clear_fixtures
+printf '%s' '{"createdAt":"2026-12-08T10:00:00Z"}' >"$SHIM/pr-view-12.json"
+printf 'LockedEvent 2026-12-08T10:00:07Z\n' >"$SHIM/lock-events-12"; echo true >"$SHIM/locked-12"; chk
+assert_eq "$rc:$out" "0:" "pr lock fixtures: without pr-created the creation time is the createdAt of pr-view-<pr>.json (7 s gap -> clean)"
+printf 'LockedEvent 2026-12-08T10:00:11Z\n' >"$SHIM/lock-events-12"; chk
+assert_eq "$rc:$out" "1:PR locked late (11 s)" "pr lock fixtures: ... (11 s gap -> late)"
+echo 2026-12-08T10:00:03Z >"$SHIM/pr-created-12"; chk
+assert_eq "$rc:$out" "0:" "pr lock fixtures: ... pr-created-<pr> wins over pr-view-<pr>.json (8 s from its time, 11 s from the view's -> clean)"
+clear_fixtures; printf '%s' '{"state":"OPEN"}' >"$SHIM/pr-view-12.json"
+printf 'LockedEvent %s\n' "$(date -u +%FT%TZ)" >"$SHIM/lock-events-12"; echo true >"$SHIM/locked-12"; chk
+assert_eq "$rc:$out" "0:" "pr lock fixtures: ... a pr-view-<pr>.json without createdAt falls back to now"
+clear_fixtures; echo true >"$SHIM/locked-13"; printf 'LockedEvent 2026-12-08T10:00:03Z\n' >"$SHIM/lock-events-13"
+out=$(qff_pr_lock_reason martinciu/ccpulse 12); rc=$?
+assert_eq "$rc:$out" "1:PR unlocked" "pr lock fixtures: the files are per PR (13 is locked, 12 is not)"
+clear_fixtures; touch "$SHIM/graphql.fail"; echo true >"$SHIM/locked-12"; printf 'LockedEvent %s\n' "$(date -u +%FT%TZ)" >"$SHIM/lock-events-12"; chk
+assert_eq "$rc:$out" "0:" "pr lock fixtures: graphql.fail does not touch the PR lock read"
+rm -f "$SHIM/graphql.fail"; printf '%s' 'garbage' >"$SHIM/graphql.json"; chk
+assert_eq "$rc:$out" "0:" "pr lock fixtures: ... nor does graphql.json (a pr-lock call is the shim's own branch)"
+out=$(qff_edit_reason martinciu/ccpulse 547); rc=$?
+assert_eq "$rc:$out" "1:edit check failed" "pr lock fixtures: ... while the edit check still reads graphql.json"
+clear_fixtures
+
+# the call shapes
+pr_hist 12 100 LockedEvent 97; echo true >"$SHIM/locked-12"
+if ! r=$(qff_pr_lock_reason martinciu/ccpulse 12); then v="blocked: $r"; else v="clean"; fi
+assert_eq "$v" "clean" "pr lock check: 'if ! r=\$(qff_pr_lock_reason …)' passes an in-time PR"
+pr_hist 12 100 LockedEvent 40
+if ! r=$(qff_pr_lock_reason martinciu/ccpulse 12); then v="blocked: $r"; else v="clean"; fi
+assert_eq "$v" "blocked: PR locked late (60 s)" "pr lock check: ... and blocks a late one"
+out=$("$BASH" -c 'set -euo pipefail; source "$1"; if ! r=$(qff_pr_lock_reason martinciu/ccpulse 12); then echo "blocked: $r"; fi' _ "$LIB" 2>&1)
+assert_eq "$out" "blocked: PR locked late (60 s)" "pr lock check: ... the same under the caller's set -euo pipefail"
+touch "$SHIM/pr-lock.fail"
+out=$("$BASH" -c 'set -euo pipefail; source "$1"; if ! r=$(qff_pr_lock_reason martinciu/ccpulse 12); then echo "blocked: $r"; fi' _ "$LIB" 2>&1)
+assert_eq "$out" "blocked: PR lock unavailable" "pr lock check: ... and a failing call under set -euo pipefail"
+clear_fixtures
+
+# qff_pr_knobs_reason
+out=$(qff_pr_knobs_reason); rc=$?
+assert_eq "$rc:$out" "0:" "pr knobs: the defaults are valid"
+out=$(QFF_PR_LOCK_MAX_GAP=010 qff_pr_knobs_reason); rc=$?
+assert_eq "$rc:$out" "1:bad QFF_PR_LOCK_MAX_GAP (010)" "pr knobs: a leading zero in LOCK_MAX_GAP -> rc 1"
+out=$(QFF_PR_LOCK_MAX_GAP=0 qff_pr_knobs_reason); rc=$?
+assert_eq "$rc:$out" "0:" "pr knobs: LOCK_MAX_GAP 0 is valid"
+out=$(QFF_PR_LOCK_MAX_GAP= qff_pr_knobs_reason); rc=$?
+assert_eq "$rc:$out" "1:bad QFF_PR_LOCK_MAX_GAP ()" "pr knobs: an empty LOCK_MAX_GAP -> rc 1"
+out=$(QFF_PR_WATCH_TICK=0 qff_pr_knobs_reason); rc=$?
+assert_eq "$rc:$out" "1:bad QFF_PR_WATCH_TICK (0)" "pr knobs: a TICK of 0 -> rc 1"
+out=$(QFF_PR_WATCH_TICK=0.0 qff_pr_knobs_reason); rc=$?
+assert_eq "$rc:$out" "1:bad QFF_PR_WATCH_TICK (0.0)" "pr knobs: ... and 0.0"
+out=$(QFF_PR_WATCH_TICK=0.2 qff_pr_knobs_reason); rc=$?
+assert_eq "$rc:$out" "0:" "pr knobs: a fractional TICK is valid"
+out=$(QFF_PR_WATCH_TICK=3 qff_pr_knobs_reason); rc=$?
+assert_eq "$rc:$out" "0:" "pr knobs: a whole TICK is valid"
+for bad in .5 2. -1 1e3 abc ''; do
+  out=$(QFF_PR_WATCH_TICK=$bad qff_pr_knobs_reason); rc=$?
+  assert_eq "$rc:$out" "1:bad QFF_PR_WATCH_TICK ($bad)" "pr knobs: a TICK of '${bad:-<empty>}' -> rc 1"
+done
+out=$(QFF_PR_WATCH_PUSHED=0 qff_pr_knobs_reason); rc=$?
+assert_eq "$rc:$out" "1:bad QFF_PR_WATCH_PUSHED (0)" "pr knobs: a PUSHED of 0 -> rc 1"
+out=$(QFF_PR_WATCH_PUSHED=1 qff_pr_knobs_reason); rc=$?
+assert_eq "$rc:$out" "0:" "pr knobs: a PUSHED of 1 is valid"
+out=$(QFF_PR_WATCH_PUSHED=1000000 qff_pr_knobs_reason); rc=$?
+assert_eq "$rc:$out" "1:bad QFF_PR_WATCH_PUSHED (1000000)" "pr knobs: a PUSHED of seven digits -> rc 1"
+out=$(QFF_PR_WATCH_SLOW=0 qff_pr_knobs_reason); rc=$?
+assert_eq "$rc:$out" "1:bad QFF_PR_WATCH_SLOW (0)" "pr knobs: a SLOW of 0 -> rc 1"
+out=$(QFF_PR_WATCH_SLOW=0x10 qff_pr_knobs_reason); rc=$?
+assert_eq "$rc:$out" "1:bad QFF_PR_WATCH_SLOW (0x10)" "pr knobs: a SLOW that isn't decimal -> rc 1"
+out=$(QFF_PR_WATCH_SLOW=999999 qff_pr_knobs_reason); rc=$?
+assert_eq "$rc:$out" "0:" "pr knobs: a SLOW of six digits is valid"
+out=$(QFF_PR_WATCH_TICK=0 QFF_PR_WATCH_SLOW=0 qff_pr_knobs_reason); rc=$?
+assert_eq "$rc:$out" "1:bad QFF_PR_WATCH_TICK (0)" "pr knobs: the first bad one is named (LOCK_MAX_GAP, TICK, PUSHED, SLOW)"
+out=$(QFF_PR_WATCH_SLOW=$'5\n6' qff_pr_knobs_reason); rc=$?
+assert_eq "$rc:$out" "1:bad QFF_PR_WATCH_SLOW (5 6)" "pr knobs: a newline in a value never reaches the reason"
+out=$("$BASH" -c 'set -euo pipefail; source "$1"; QFF_PR_WATCH_PUSHED=x; if ! r=$(qff_pr_knobs_reason); then echo "blocked: $r"; fi' _ "$LIB" 2>&1)
+assert_eq "$out" "blocked: bad QFF_PR_WATCH_PUSHED (x)" "pr knobs: 'if ! r=\$(qff_pr_knobs_reason)' blocks a bad knob under set -euo pipefail"
+
+# qff_pr_comment_reason keeps asking _qff_pr_private (the section above covers it)
+clear_fixtures; echo PRIVATE >"$SHIM/visibility"; set_pr_thread reviews 12 bob
+out=$(qff_pr_comment_reason martinciu/ccpulse 12); rc=$?
+assert_eq "$rc:$out" "0:" "pr lock: qff_pr_comment_reason still skips a PRIVATE repo"
+clear_fixtures; echo private >"$SHIM/visibility"; set_pr_thread reviews 12 bob
+out=$(qff_pr_comment_reason martinciu/ccpulse 12); rc=$?
+assert_eq "$rc:$out" "1:PR review by bob" "pr lock: ... and only an exact PRIVATE does"
+clear_fixtures
+rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
 
 # ─── sections end here — append new sections ABOVE this line ──
 
