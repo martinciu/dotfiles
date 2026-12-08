@@ -3673,12 +3673,13 @@ cli_pr() {
       mergeable:"MERGEABLE"} | '"${1:-.}" >"$SHIM/pr-view-12.json"
 }
 # cli_reset → a fresh pass world: ccpulse#547 is the one eligible issue, its
-# run says merge-ready PR #12, and the gate would pass.
+# run says merge-ready PR #12, the PR lookup by head shows that PR (so the
+# watcher beside the run has one to lock), and the gate would pass.
 cli_reset() {
   clear_fixtures; reset_logs
   rm -f "${SHIM:?}"/claude.* "${SHIM:?}/labels.json" "${SHIM:?}/issue-meta.json" \
     "${SHIM:?}/hostname" "${SHIM:?}/launchctl.loaded" "${SHIM:?}/search.json" "${SHIM:?}/issue-view.json" \
-    "${SHIM:?}/comments.after" "${SHIM:?}/graphql.after" "${SHIM:?}/reviews.after"
+    "${SHIM:?}/comments.after" "${SHIM:?}/graphql.after" "${SHIM:?}/reviews.after" "${SHIM:?}/pr-lookup.after"
   rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
   echo Studio >"$SHIM/hostname"
   claimed_issue
@@ -3686,10 +3687,22 @@ cli_reset() {
   printf '%s\n' "$CWT" >"$SHIM/wt-switch.path"
   claude_says $'did the work\nFACTORY: merge-ready PR #12'
   cli_pr
+  set_pr_lookup 12
   set_checks 0 "$GREEN"
   printf '%s' "$CSHA" >"$SHIM/pr-head"
   CLI_ENV=()
 }
+# no_pr → the claim has no pull request: the lookup by head answers []. For a
+# case whose run opens none of the claim's (it stops before one, or names a PR
+# that isn't this run's): cli_reset's lookup would show PR #12 all the same,
+# and the watcher would lock and record it.
+no_pr() { echo '[]' >"$SHIM/pr-lookup.json"; }
+# gruppo_pr → the lookup shows PR #12 as gruppo's: for a case whose claim is
+# martinciu/gruppo#547 (cli_reset's lookup is ccpulse's PR, no match there).
+gruppo_pr() { set_pr_lookup 12 '.head.repo.full_name = "martinciu/gruppo"'; }
+# pr_later → the claim has no PR yet; a hook opens PR #12 during the run by
+# copying pr-lookup.after over pr-lookup.json.
+pr_later() { set_pr_lookup 12; mv "$SHIM/pr-lookup.json" "$SHIM/pr-lookup.after"; no_pr; }
 # run_cli [args…] → out (stdout), rc, and the child's stderr in $SHIM/cli.err.
 run_cli() {
   out=$(cd "$CLI_CWD" && env PATH="$SHIM:$ORIG_PATH" QFF_BIN_DIR="$SHIM/bin" QFF_MERGEABLE_WAIT=0 \
@@ -4186,7 +4199,7 @@ assert_contains "$(logf osascript.args)" "martinciu/ccpulse#547: ready to merge 
 assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=ready rc=0 reason=ready to merge" "pass: --no-merge -> summary line"
 
 cli_reset
-set_search "$(issue_obj martinciu/gruppo 547 martinciu 2026-11-01T00:00:00Z quick-fix)"
+set_search "$(issue_obj martinciu/gruppo 547 martinciu 2026-11-01T00:00:00Z quick-fix)"; gruppo_pr
 CLI_ENV=(QFF_NO_MERGE="gruppo dotfiles")
 run_cli
 assert_eq "$rc" "0" "pass: merge-ready in gruppo (on QFF_NO_MERGE) -> exit 0"
@@ -4198,7 +4211,7 @@ assert_eq "$(comments)" "issue comment 547 -R martinciu/gruppo --body 🏭 quick
   "pass: merge-ready in gruppo (on QFF_NO_MERGE) -> one issue comment with the reason and the PR link"
 assert_not_contains "$(logf gh.log)" "git/trees" "pass: merge-ready in gruppo (on QFF_NO_MERGE) -> the hold is not evaluated"
 cli_reset
-set_search "$(issue_obj martinciu/gruppo 547 martinciu 2026-11-01T00:00:00Z quick-fix)"
+set_search "$(issue_obj martinciu/gruppo 547 martinciu 2026-11-01T00:00:00Z quick-fix)"; gruppo_pr
 run_cli
 assert_eq "$rc" "0" "pass: merge-ready in gruppo, default QFF_NO_MERGE -> exit 0"
 assert_not_contains "$(logf gh.log)" "--add-label factory:ready" "pass: merge-ready in gruppo, default QFF_NO_MERGE -> not factory:ready (the gate decides)"
@@ -4209,7 +4222,7 @@ assert_eq "$(summary)" "pass: martinciu/gruppo#547 outcome=merged rc=0 reason=me
 # The run's PR number is untrusted: a PR whose head isn't this run's branch
 # drives nothing.
 cli_reset
-cli_pr '.headRefName = "999-other"'
+cli_pr '.headRefName = "999-other"'; no_pr
 stranger_reviews_during_run
 run_cli
 assert_eq "$rc" "0" "pass: merge-ready naming someone else's PR -> exit 0"
@@ -4224,12 +4237,12 @@ assert_not_contains "$(logf gh.log)" "issues/12/comments" "pass: ... nor its iss
 assert_not_contains "$(comments)" "PR review by" "pass: ... a stranger's review on it is not the reason"
 assert_not_contains "$(comments)" "PR comments unavailable" "pass: ... and the PR thread is not reported unavailable"
 cli_reset
-cli_pr '.isCrossRepository = true'
+cli_pr '.isCrossRepository = true'; no_pr
 run_cli
 assert_not_contains "$(logf gh.log)" "pr merge" "pass: merge-ready naming a fork PR -> no pr merge"
 assert_eq "$(rec pr)" "" "pass: fork PR -> the record keeps no pr"
 cli_reset
-cli_pr '.headRefName = "999-other"'
+cli_pr '.headRefName = "999-other"'; no_pr
 run_cli --no-merge
 assert_contains "$(logf gh.log)" "--add-label factory:needs-you" "pass: --no-merge with someone else's PR -> needs-you, not ready"
 assert_not_contains "$(logf gh.log)" "--add-label factory:ready" "pass: ... never factory:ready"
@@ -4255,7 +4268,7 @@ assert_contains "$(logf gh.log)" "--remove-label factory:working" "pass: the mer
 # Strangers' input since the claim: re-checked after every run, before any
 # outcome. It overrides merge-ready (no gate, no factory:ready).
 cli_reset
-set_search "$(issue_obj martinciu/gruppo 547 martinciu 2026-11-01T00:00:00Z quick-fix)"
+set_search "$(issue_obj martinciu/gruppo 547 martinciu 2026-11-01T00:00:00Z quick-fix)"; gruppo_pr
 CLI_ENV=(QFF_NO_MERGE="gruppo dotfiles")
 stranger_comments_during_run
 run_cli
@@ -4265,7 +4278,7 @@ assert_contains "$(comments)" "quickfix-factory: untrusted input since claim: co
 assert_not_contains "$(logf gh.log)" "--add-label factory:ready" "pass: ... never factory:ready"
 assert_eq "$(qff_record_get martinciu/gruppo 547 outcome)" "needs-you" "pass: ... record outcome needs-you"
 cli_reset
-set_search "$(issue_obj martinciu/gruppo 547 martinciu 2026-11-01T00:00:00Z quick-fix)"
+set_search "$(issue_obj martinciu/gruppo 547 martinciu 2026-11-01T00:00:00Z quick-fix)"; gruppo_pr
 CLI_ENV=(QFF_NO_MERGE="gruppo dotfiles")
 stranger_edits_during_run
 run_cli
@@ -4283,7 +4296,7 @@ run_cli
 assert_contains "$(comments)" "untrusted input since claim: comment by bob" "pass: may-merge repo + a foreign comment -> needs-you"
 assert_not_contains "$(logf gh.log)" "pr checks" "pass: ... the gate is never reached"
 assert_not_contains "$(logf gh.log)" "pr merge" "pass: ... no pr merge"
-cli_reset
+cli_reset; no_pr
 claude_says "FACTORY: stopped $EM Step 1: x"
 stranger_comments_during_run
 run_cli
@@ -4312,7 +4325,7 @@ stranger_reviews_during_run
 run_cli
 assert_contains "$(comments)" "untrusted input since claim: PR review by bob" \
   "pass: a needs-you run + a foreign review on its PR -> the owner is told about the stranger"
-cli_reset
+cli_reset; no_pr
 claude_says "FACTORY: stopped $EM Step 1: x"
 stranger_reviews_during_run
 run_cli
@@ -4415,6 +4428,7 @@ rm -f "$SHIM/gh.hook"
 between() { awk -v a="$1" -v b="$2" 'on && index($0, b) {exit} on {print} !on && index($0, a) {on=1}' "$SHIM/calls.log"; }
 LOCK_PUT="api repos/martinciu/ccpulse/issues/547/lock -X PUT"
 LOCK_DEL="api repos/martinciu/ccpulse/issues/547/lock -X DELETE"
+PR_PUT="api repos/martinciu/ccpulse/issues/12/lock -X PUT"   # the watcher's lock on the run's PR
 # after_claim <shell code> → runs once, right after the claim's label call.
 after_claim() {
   printf '#!/opt/homebrew/bin/bash\ncase " $* " in *" --add-label factory:working "*) %s ;; esac\n' "$1" >"$SHIM/gh.hook"
@@ -4471,7 +4485,8 @@ assert_not_contains "$(logf gh.log)" "/lock" "lock: ... nothing locked or unlock
 cli_reset; echo true >"$SHIM/locked-547"   # the owner locked it by hand
 run_cli
 assert_contains "$(summary)" "outcome=merged" "lock: an issue the owner had locked -> the pass runs and merges"
-assert_not_contains "$(logf gh.log)" "/lock" "lock: ... the factory neither locks nor unlocks it"
+assert_eq "$(grep -F -- '/lock' "$SHIM/gh.log")" "$PR_PUT" \
+  "lock: ... the factory neither locks nor unlocks it (the pass's one lock call is on the run's PR)"
 assert_eq "$(cat "$SHIM/locked-547")" "true" "lock: ... it stays locked"
 
 # A lock an earlier failed unlock left is still the factory's: the claim's
@@ -4481,10 +4496,11 @@ cli_reset
 qff_record_write martinciu/ccpulse 547 outcome=running locked=1; echo true >"$SHIM/locked-547"
 run_cli
 assert_contains "$(summary)" "outcome=merged" "lock: a leftover locked=1 from an earlier claim -> the pass runs and merges"
-assert_not_contains "$(logf gh.log)" "-X PUT" "lock: ... it doesn't lock the issue again"
+assert_eq "$(grep -F -- '-X PUT' "$SHIM/gh.log")" "$PR_PUT" \
+  "lock: ... it doesn't lock the issue again (the pass's one lock call is on the run's PR)"
 assert_eq "$(cat "$SHIM/locked-547")" "false" "lock: ... and takes the leftover lock off at its end"
 
-cli_reset; claude_says $'stuck\nFACTORY: stopped — Step 3: no idea'; touch "$SHIM/unlock.fail"
+cli_reset; no_pr; claude_says $'stuck\nFACTORY: stopped — Step 3: no idea'; touch "$SHIM/unlock.fail"
 run_cli
 assert_eq "$rc" "0" "lock: the unlock fails on a needs-you hand-off -> exit 0"
 assert_contains "$(logf gh.log)" "--add-label factory:needs-you" "lock: ... the owner is still told"
@@ -4496,13 +4512,13 @@ assert_eq "$(rec locked)" "1" "lock: ... the record still says locked=1"
 # The unlock doesn't wait for the hand-off label: when factory:needs-you
 # can't be added, the issue is unlocked all the same, and factory:working
 # stays for the label's sake only.
-cli_reset; claude_says $'stuck\nFACTORY: stopped — Step 3: no idea'; touch "$SHIM/add-label.factory:needs-you.fail"
+cli_reset; no_pr; claude_says $'stuck\nFACTORY: stopped — Step 3: no idea'; touch "$SHIM/add-label.factory:needs-you.fail"
 run_cli
 assert_eq "$(cat "$SHIM/locked-547")|$(rec locked)" "false|" "lock: the hand-off label can't be added -> unlocked all the same, locked cleared"
 assert_not_contains "$(logf gh.log)" "--remove-label factory:working" "lock: ... factory:working stays for the label"
 assert_contains "$(flog)" "factory:needs-you not added; factory:working kept for the next pass" "lock: ... logged as a failed label"
 assert_not_contains "$(flog)" "unlock failed" "lock: ... and not as a failed unlock"
-cli_reset; claude_says $'stuck\nFACTORY: stopped — Step 3: no idea'
+cli_reset; no_pr; claude_says $'stuck\nFACTORY: stopped — Step 3: no idea'
 touch "$SHIM/add-label.factory:needs-you.fail" "$SHIM/unlock.fail"
 run_cli
 assert_contains "$(flog)" "factory:needs-you not added; factory:working kept for the next pass" "lock: the hand-off label and the unlock both fail -> the failed label is logged"
@@ -4549,7 +4565,7 @@ assert_not_contains "$(logf gh.log)" "pr merge" "lock: ... never merged"
 assert_not_contains "$(logf gh.log)" "--remove-label factory:working" "lock: ... and the unlock can't be confirmed either: factory:working stays"
 
 # ── the run stops ──
-cli_reset
+cli_reset; no_pr
 claude_says "FACTORY: stopped $EM Step 1: no usable sketch"
 run_cli
 assert_eq "$rc" "0" "pass: stopped -> exit 0"
@@ -4564,7 +4580,7 @@ assert_contains "$(logf gh.log)" "--remove-label factory:working" "pass: stopped
 assert_eq "$(rec outcome)" "needs-you" "pass: stopped -> record outcome needs-you"
 assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=0 reason=stopped $EM Step 1: no usable sketch" \
   "pass: stopped -> summary line"
-cli_reset
+cli_reset; no_pr
 claude_says "FACTORY: stopped $EM Step 1: no usable sketch"
 CLI_ENV=(LC_ALL=C LANG=)
 run_cli
@@ -4591,13 +4607,13 @@ assert_contains "$(logf s.log)" "S_CLAUDE_CMD=claude --resume" "pass: alarm -> t
 assert_contains "$(logf gh.log)" "--remove-label factory:working" "pass: alarm -> factory:working removed"
 assert_eq "$(summary | sed 's/ reason=.*//')" "pass: martinciu/ccpulse#547 outcome=needs-you rc=142" "pass: alarm -> summary rc=142"
 
-cli_reset
+cli_reset; no_pr
 : >"$SHIM/claude.out"
 run_cli
 assert_eq "$rc" "0" "pass: the run printed nothing -> exit 0"
 assert_contains "$(comments)" "quickfix-factory: run failed: no output" "pass: empty run output -> needs-you 'run failed: no output'"
 assert_not_contains "$(logf gh.log)" "pr merge" "pass: empty run output -> no merge"
-cli_reset
+cli_reset; no_pr
 printf 'this is not json\n' >"$SHIM/claude.out"
 run_cli
 assert_eq "$rc" "0" "pass: invalid JSON -> exit 0"
@@ -4631,7 +4647,7 @@ DENY_PLAIN='.is_error = true | .permission_denials = [
 ONE='.permission_denials = [{tool_name:"Bash", tool_use_id:"toolu_1", tool_input:{command:"rm x"}}]'
 F1R="run failed: rc 1 $EM 3 action(s) not run: Bash, Edit"
 
-cli_reset
+cli_reset; no_pr
 printf 1 >"$SHIM/claude.rc"
 claude_says 'gave up' "$DENY_PLAIN"
 run_cli
@@ -4656,7 +4672,7 @@ assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=$F1R" \
 cli_reset
 printf 1 >"$SHIM/claude.rc"
 claude_says $'did the work\nFACTORY: merge-ready PR #12' "$DENY_PLAIN"
-cli_pr '.headRefName = "999-other"'
+cli_pr '.headRefName = "999-other"'; no_pr
 run_cli
 assert_eq "$(rec pr)" "" "pass: failed run naming a PR that isn't its own -> record pr empty"
 assert_contains "$(flog)" "pr #12 ignored: head 999-other" "pass: failed run naming a foreign PR -> logged as ignored"
@@ -4669,19 +4685,19 @@ run_cli
 assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12 (1 permission denial(s): Bash)" \
   "pass: rc 0 + denials + merge-ready -> merged, the final reason carries the denial note"
 
-cli_reset
+cli_reset; no_pr
 claude_says "FACTORY: stopped $EM Step 1: no usable sketch" "$ONE"
 run_cli
 assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=stopped $EM Step 1: no usable sketch (1 permission denial(s): Bash)" \
   "pass: rc 0 + denials + stopped -> the stopped reason plus the denial note"
 
-cli_reset
+cli_reset; no_pr
 printf 1 >"$SHIM/claude.rc"
 : >"$SHIM/claude.out"
 run_cli
 assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=run failed: rc 1" \
   "pass: rc 1 + empty output -> exactly run failed: rc 1"
-cli_reset
+cli_reset; no_pr
 printf 1 >"$SHIM/claude.rc"
 printf 'this is not json\n' >"$SHIM/claude.out"
 run_cli
@@ -4694,14 +4710,14 @@ claude_says $'x\nFACTORY: merge-ready PR #12' '.permission_denials = null'
 run_cli
 assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=run failed: rc 1" \
   "pass: rc 1 + null permission_denials -> exactly run failed: rc 1"
-cli_reset
+cli_reset; no_pr
 claude_says 'x' '.is_error = true | '"$ONE"
 run_cli
 assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=run failed: error result $EM 1 action(s) not run: Bash" \
   "pass: rc 0 + is_error + a denial -> the failure suffix"
 assert_not_contains "$(summary)" "permission denial" "pass: rc 0 + is_error + a denial -> no rc-0 denial note as well"
 
-cli_reset
+cli_reset; no_pr
 printf 1 >"$SHIM/claude.rc"
 claude_says 'x' "$DENY_PLAIN"' | .result = null'
 run_cli
@@ -4709,14 +4725,14 @@ assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=$F1R" \
   "pass: rc 1 + denials + null result -> run failed + denials, never invalid JSON"
 assert_eq "$(rec pr)" "" "pass: rc 1 + null result -> no PR"
 
-cli_reset
+cli_reset; no_pr
 printf 1 >"$SHIM/claude.rc"
 claude_says 'x' '.permission_denials = "nope"'
 run_cli
 assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=run failed: rc 1" \
   "pass: rc 1 + permission_denials not an array -> exactly run failed: rc 1"
 
-cli_reset
+cli_reset; no_pr
 printf 1 >"$SHIM/claude.rc"
 claude_says 'x' '.permission_denials = [{tool_use_id:"t"}, "garbage"]'
 run_cli
@@ -4737,7 +4753,7 @@ run_cli
 assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" \
   "pass: rc 0 + empty permission_denials -> no denial note"
 
-cli_reset
+cli_reset; no_pr
 printf 1 >"$SHIM/claude.rc"
 claude_says 'x' '.permission_denials = [{tool_name:"Ba\nsh"},{tool_name:"Ed\tit"}]'
 run_cli
@@ -4763,7 +4779,7 @@ assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12 (3 permissio
 UNCH='.is_error = true | .permission_denials = [{tool_name:"Bash", decision_reason_type:"auto_mode_unchecked"}]'
 IR="infrastructure $EM auto mode couldn't check 1 action(s): Bash"
 
-cli_reset
+cli_reset; no_pr
 printf 1 >"$SHIM/claude.rc"
 claude_says 'gave up' "$UNCH"
 run_cli
@@ -4785,7 +4801,7 @@ assert_contains "$(summary)" "$P outcome=retry rc=1 reason=$IR; resume at " "ret
 assert_contains "$(summary)" "; resume at $hm (attempt 1 of 3)" "retry: resume at retry_at's HH:MM (attempt 1 of 3)"
 assert_contains "$out" "$P outcome=retry rc=1 reason=$IR; resume at $hm (attempt 1 of 3)" "retry: ... the summary on stdout too"
 
-cli_reset
+cli_reset; no_pr
 claude_says 'x' '.is_error = true | .api_error_status = 529'
 run_cli
 assert_eq "$(rec outcome)|$(rec infra)" "retry|infrastructure $EM API error 529" "retry: API error at rc 0 + is_error"
@@ -4794,7 +4810,7 @@ assert_eq "$(rec outcome)|$(rec infra)" "retry|infrastructure $EM API error 529"
 # reason names no tools, so the pass's denial note is appended as for any
 # outcome, and the record's infra carries it too.
 MANUAL="infrastructure $EM 3 actions denied (auto mode unavailable?) (3 permission denial(s): Bash, Edit)"
-cli_reset
+cli_reset; no_pr
 claude_says "FACTORY: stopped $EM Step 3: x" '.permission_denials = [{tool_name:"Bash"},{tool_name:"Edit"},{tool_name:"Bash"}]'
 run_cli
 assert_eq "$(summary | sed 's/; resume at .*//')" "$P outcome=retry rc=0 reason=$MANUAL" \
@@ -4802,7 +4818,7 @@ assert_eq "$(summary | sed 's/; resume at .*//')" "$P outcome=retry rc=0 reason=
 assert_eq "$(rec outcome)|$(rec infra)" "retry|$MANUAL" "retry: ... and the record's infra carries the note"
 
 # Untrusted input since the claim still wins over an infrastructure failure.
-cli_reset
+cli_reset; no_pr
 printf 1 >"$SHIM/claude.rc"
 claude_says 'gave up' "$UNCH"
 stranger_comments_during_run
@@ -4811,7 +4827,7 @@ assert_contains "$(comments)" "untrusted input since claim: comment by bob" "ret
 assert_not_contains "$(logf gh.log)" "--add-label factory:retry" "retry: ... no factory:retry"
 assert_eq "$(rec outcome)" "needs-you" "retry: ... record needs-you"
 
-cli_reset
+cli_reset; no_pr
 printf 1 >"$SHIM/claude.rc"
 claude_says 'gave up' "$UNCH"
 touch "$SHIM/add-label.factory:retry.fail"
@@ -4828,13 +4844,13 @@ assert_eq "$(logf osascript.args)" "" "retry: label failed (not the ladder's end
 # A record whose attempts isn't a plain number. A first run can't reach this
 # (the claim resets attempts), so the record is changed during the run.
 RECF="$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json"
-cli_reset
+cli_reset; no_pr
 printf 1 >"$SHIM/claude.rc"
 claude_says 'gave up' "$UNCH"
 during_run "jq -c '.attempts = \"x\"' '$RECF' >'$RECF.t' && mv '$RECF.t' '$RECF'"
 run_cli
 assert_eq "$rc|$(rec outcome)|$(rec attempts)" "0|retry|1" "retry: a non-numeric attempts on record counts as 0 -> attempt 1"
-cli_reset
+cli_reset; no_pr
 printf 1 >"$SHIM/claude.rc"
 claude_says 'gave up' "$UNCH"
 during_run "jq -c '.attempts = \"08\"' '$RECF' >'$RECF.t' && mv '$RECF.t' '$RECF'"
@@ -4844,7 +4860,7 @@ assert_contains "$(summary)" "; factory paused (attempt 9 of 3)" "retry: ... pas
 
 # The retry can't be recorded: no factory:retry (nothing would ever resume it);
 # factory:working stays for orphan recovery, the factory failed (exit 1).
-cli_reset
+cli_reset; no_pr
 printf 1 >"$SHIM/claude.rc"
 claude_says 'gave up' "$UNCH"
 during_run "printf garbage >'$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json'"
@@ -4861,7 +4877,7 @@ assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM retry not recorded; f
 
 # Ladder end on a first run: an empty QFF_RETRY_DELAYS makes the ladder 1 long
 # (the resumes that reach the default ladder's end come with the waiting step).
-cli_reset
+cli_reset; no_pr
 CLI_ENV=(QFF_RETRY_DELAYS=)
 printf 1 >"$SHIM/claude.rc"
 claude_says 'gave up' "$UNCH"
@@ -4887,7 +4903,7 @@ assert_contains "$(summary)" "$P outcome=retry rc=1 reason=$IR; factory paused (
 # Ladder end and factory:retry can't be added: the factory still pauses, but
 # the notification says the issue goes to the owner (orphan recovery hands it
 # over), never that it resumes.
-cli_reset
+cli_reset; no_pr
 CLI_ENV=(QFF_RETRY_DELAYS=)
 printf 1 >"$SHIM/claude.rc"
 claude_says 'gave up' "$UNCH"
@@ -4902,7 +4918,7 @@ assert_not_contains "$(note_text)" "resumes" "ladder end + label failed: ... no 
 assert_not_contains "$(logf gh.log)" "--remove-label factory:working" "ladder end + label failed: factory:working kept"
 assert_contains "$(summary)" "$P outcome=retry rc=1 reason=$IR; factory paused (attempt 1 of 1)" "ladder end + label failed: summary"
 # An owner's pause file created during the run is left as is.
-cli_reset
+cli_reset; no_pr
 CLI_ENV=(QFF_RETRY_DELAYS=)
 printf 1 >"$SHIM/claude.rc"
 claude_says 'gave up' "$UNCH"
@@ -4928,10 +4944,19 @@ cli_reset; CLI_ENV=(QFF_RETRY_MISSES=0); run_cli
 assert_eq "$rc" "1" "bad QFF_RETRY_MISSES: exit 1"
 assert_contains "$(flog)" "pass: bad QFF_RETRY_MISSES (0)" "bad QFF_RETRY_MISSES: logged"
 assert_not_contains "$(logf gh.log)" "--add-label factory:working" "bad QFF_RETRY_MISSES: nothing claimed"
+# The PR lock's knobs are a brake too: a pass that couldn't watch or judge its
+# run's PR claims nothing.
+cli_reset; CLI_ENV=(QFF_PR_LOCK_MAX_GAP=x); run_cli
+assert_eq "$rc" "1" "knobs: bad QFF_PR_LOCK_MAX_GAP -> exit 1"
+assert_contains "$(flog)" "pass: bad QFF_PR_LOCK_MAX_GAP (x)" "knobs: ... logged"
+assert_eq "$(logf gh.log)" "" "knobs: ... before any gh call"
+cli_reset; CLI_ENV=(QFF_PR_WATCH_TICK=0); run_cli
+assert_eq "$rc|$(logf gh.log)" "1|" "knobs: bad QFF_PR_WATCH_TICK -> exit 1, before any gh call"
+assert_contains "$(flog)" "pass: bad QFF_PR_WATCH_TICK (0)" "knobs: ... logged"
 
 # A fresh claim resets the ladder and clears stale resume files (a stopped run
 # keeps the record, so the reset fields are visible).
-cli_reset
+cli_reset; no_pr
 qff_record_write martinciu/ccpulse 547 outcome=needs-you attempts=2 retry_at=1 infra=old
 mkdir -p "$QFF_LOG_DIR/runs"
 : >"$QFF_LOG_DIR/runs/$TODAY-martinciu__ccpulse-547.r1.json"
@@ -4948,15 +4973,15 @@ assert_true "fresh claim: the run's own JSON is kept" test -s "$RUNJSON"
 # A fresh claim starts over: a count and a marker left by an earlier claim go.
 # The run ends needs-you, so its record is still there to look at (a merged
 # run deletes it, and the case would pass for the wrong reason).
-cli_reset; qff_record_write martinciu/ccpulse 547 misses=2 owed=factory:needs-you outcome=ready
+cli_reset; no_pr; qff_record_write martinciu/ccpulse 547 misses=2 owed=factory:needs-you outcome=ready
 claude_says "FACTORY: stopped $EM Step 3: x"; run_cli
 assert_eq "$(rec outcome)|$(rec misses)|$(rec owed)" "needs-you||" "fresh claim: misses and owed are cleared"
 
-cli_reset
+cli_reset; no_pr
 claude_says 'all done, no marker'
 run_cli
 assert_contains "$(comments)" "quickfix-factory: no FACTORY line" "pass: no FACTORY line -> needs-you"
-cli_reset
+cli_reset; no_pr
 claude_says ''
 run_cli
 assert_contains "$(comments)" "quickfix-factory: no FACTORY line" "pass: empty result -> needs-you"
@@ -5005,7 +5030,7 @@ assert_eq "$(logf s.log)" "" "pass: wt switch failing -> no tmux"
 # already changed on origin). The run stops at step 1 (claude_says) so the
 # merge cleanup's own pull never muddies the order. The CLI fixtures' checkout
 # has no upstream, so its pull fails unless a test sets one.
-cli_reset
+cli_reset; no_pr
 claude_says "FACTORY: stopped $EM Step 1: x"
 git -C "$CCO" branch -q --set-upstream-to=origin/main main
 CLI_OTHER="$T/cli-other"
@@ -5021,7 +5046,7 @@ assert_order "pass: a fresh claim -> the primary's pull --ff-only before wt swit
 assert_eq "$(git -C "$CCO" rev-parse HEAD)" "$CLI_ORIGIN_MAIN" "pass: ... and the primary is at origin/main (the new branch's base)"
 assert_not_contains "$(flog)" "primary pull failed" "pass: ... nothing logged when the pull works"
 
-cli_reset
+cli_reset; no_pr
 claude_says "FACTORY: stopped $EM Step 1: x"
 run_cli   # no upstream: the pull itself fails
 assert_eq "$rc" "0" "pass: the primary's pull fails -> exit 0 (never fails the pass)"
@@ -5033,7 +5058,7 @@ assert_eq "$(summary)" "pass: martinciu/ccpulse#547 outcome=needs-you rc=0 reaso
 # The intake skips an issue whose branch already exists, so the branch can only
 # appear between the intake and the worktree step: a gh hook makes it at the
 # claim. (Passes on the old CLI too: it guards "--create case only".)
-cli_reset
+cli_reset; no_pr
 claude_says "FACTORY: stopped $EM Step 1: x"
 printf '#!/opt/homebrew/bin/bash\ncase "$*" in *"--add-label factory:working"*) git -C "%s" branch -q 547 ;; esac\n' "$CCO" >"$SHIM/gh.hook"
 chmod +x "$SHIM/gh.hook"
@@ -5045,7 +5070,7 @@ assert_contains "$(logf wt.log)" "-C $CCO switch --no-cd --format=json 547" "pas
 assert_contains "$(logf claude.log)" "[/mc:factory 547]" "pass: ... and the run goes ahead"
 
 # ── needs-you label can't be added ──
-cli_reset
+cli_reset; no_pr
 claude_says "FACTORY: stopped $EM Step 2: tests red"
 touch "$SHIM/add-label.factory:needs-you.fail"
 run_cli
@@ -5055,7 +5080,7 @@ assert_not_contains "$(logf gh.log)" "--remove-label factory:working" \
 assert_eq "$(rec outcome)" "needs-you" "pass: needs-you label failing -> record outcome needs-you (no second comment later)"
 
 # ── --issue ──
-cli_reset
+cli_reset; no_pr
 issue_obj martinciu/ccpulse 547 martinciu 2026-11-01T00:00:00Z quick-fix >"$SHIM/issue-view.json"
 claude_says "FACTORY: stopped $EM Step 1: x"
 run_cli --issue martinciu/ccpulse#547
@@ -5086,6 +5111,13 @@ waiting_retry() {
 claimed_during_run() {
   printf '%s' '{"state":"OPEN","labels":[{"name":"quick-fix"},{"name":"factory:working"}]}' >"$SHIM/issue-state.claimed"
   during_run "cp '$SHIM/issue-state.claimed' '$SHIM/issue-state-547.json'"
+}
+# claimed_opens_pr_during_run → claimed_during_run, and the resume opens the
+# claim's PR #12 while it runs: until then the lookup by head shows none
+# (pr_later). One hook does both: during_run keeps only the last one.
+claimed_opens_pr_during_run() {
+  claimed_during_run; pr_later
+  during_run "cp '$SHIM/issue-state.claimed' '$SHIM/issue-state-547.json'; cp '$SHIM/pr-lookup.after' '$SHIM/pr-lookup.json'"
 }
 # live_547 <state> [label …] → the queue's live re-read of #547.
 live_547() {
@@ -5130,24 +5162,24 @@ assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" "resume: me
 
 # A resume that stops: the usual needs-you, tmux on the recorded session (the
 # JSON's session_id "x" is no UUID, so the record keeps its own).
-cli_reset; waiting_retry 1 $((WNOW - 1)); claude_says "FACTORY: stopped $EM Step 3: x"; run_cli
+cli_reset; no_pr; waiting_retry 1 $((WNOW - 1)); claude_says "FACTORY: stopped $EM Step 3: x"; run_cli
 assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=stopped $EM Step 3: x" "resume stops: needs-you as today"
 assert_contains "$(comments)" "quickfix-factory: stopped $EM Step 3: x" "resume stops: the comment"
 assert_contains "$(logf s.log)" "S_CLAUDE_CMD=claude --resume $RSID" "resume stops: tmux resumes the recorded session"
 assert_eq "$(rec session_id)" "$RSID" "resume stops: a non-UUID session_id in the JSON is ignored"
 assert_order "resume stops: factory:needs-you, then factory:working off" "--add-label factory:needs-you" "--remove-label factory:working"
-cli_reset; waiting_retry 1 $((WNOW - 1)); claude_says "FACTORY: stopped $EM Step 3: x" ".session_id = \"$NSID\""; run_cli
+cli_reset; no_pr; waiting_retry 1 $((WNOW - 1)); claude_says "FACTORY: stopped $EM Step 3: x" ".session_id = \"$NSID\""; run_cli
 assert_eq "$(rec session_id)" "$NSID" "resume: a different session id in the JSON -> recorded"
 assert_contains "$(logf s.log)" "S_CLAUDE_CMD=claude --resume $NSID" "resume: ... and the tmux session resumes that one"
 
 # The claim's day names the files, so a resume after midnight writes next to its claim's.
-cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 started=$((WNOW - 86400))
+cli_reset; no_pr; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 started=$((WNOW - 86400))
 claude_says "FACTORY: stopped $EM Step 3: x"; run_cli
 assert_true "resume: the claim's day names the file (yesterday's .r1.json)" \
   test -s "$QFF_LOG_DIR/runs/$YESTERDAY-martinciu__ccpulse-547.r1.json"
 assert_true "resume: ... and its .r1.err" test -e "$QFF_LOG_DIR/runs/$YESTERDAY-martinciu__ccpulse-547.r1.err"
 # k counts this claim's resume lines: after its latest start, exact issue only.
-cli_reset; waiting_retry 1 $((WNOW - 1)); claude_says "FACTORY: stopped $EM Step 3: x"
+cli_reset; no_pr; waiting_retry 1 $((WNOW - 1)); claude_says "FACTORY: stopped $EM Step 3: x"
 mkdir -p "$QFF_LOG_DIR"
 printf '%s\n' "$TODAY 08:00:00 start martinciu/ccpulse#547" "$TODAY 08:30:00 resume martinciu/ccpulse#547" \
   "$TODAY 08:40:00 resume martinciu/ccpulse#547" "$TODAY 09:00:00 start martinciu/ccpulse#547" \
@@ -5160,7 +5192,7 @@ assert_true "resume: ... not .r3.json" test ! -e "$QFF_LOG_DIR/runs/$TODAY-marti
 
 # The ladder: the 3rd failure pauses the factory, the issue keeps waiting; after
 # the unpause it resumes at once, and one more failure pauses again.
-cli_reset; waiting_retry 2 $((WNOW - 1)); printf 1 >"$SHIM/claude.rc"; claude_says 'x' "$UNCH"; run_cli
+cli_reset; no_pr; waiting_retry 2 $((WNOW - 1)); printf 1 >"$SHIM/claude.rc"; claude_says 'x' "$UNCH"; run_cli
 assert_eq "$rc" "0" "ladder: the 3rd failure -> exit 0"
 assert_true "ladder: 3rd failure pauses" test -e "$QFF_STATE_DIR/pause"
 assert_eq "$(rec outcome)|$(rec attempts)" "retry|3" "ladder: issue keeps waiting"
@@ -5230,9 +5262,10 @@ echo PRIVATE >"$SHIM/visibility"; run_cli
 assert_contains "$(logf claude.log)" "[--resume]" "PR review before resume, private repo: resumes"
 assert_not_contains "$(comments)" "PR review by" "PR review before resume, private repo: ... the review is not the reason"
 # No PR on record, and the resume names none: the PR thread is never read.
-cli_reset; waiting_retry 1 $((WNOW - 1)); claude_says "FACTORY: stopped $EM Step 1: x"; run_cli
+cli_reset; no_pr; waiting_retry 1 $((WNOW - 1)); claude_says "FACTORY: stopped $EM Step 1: x"; run_cli
 assert_contains "$(logf claude.log)" "[--resume]" "no PR on record: resumes"
-assert_not_contains "$(logf gh.log)" "--json visibility" "no PR on record: ... no visibility read for a PR thread"
+assert_eq "$(ghc '--json visibility')" "1" "no PR on record: ... no visibility read for a PR thread (the one read is the watcher's)"
+assert_order "no PR on record: ... which comes before the resume" "--json visibility" "claude -p --resume"
 assert_not_contains "$(logf gh.log)" "pulls/12/" "no PR on record: ... nor any PR review thread"
 assert_not_contains "$(logf gh.log)" "issues/12/comments" "no PR on record: ... nor a PR conversation"
 # factory:needs-you can't be added: factory:retry stays (an unlabelled issue
@@ -5307,10 +5340,10 @@ run_cli
 assert_contains "$(flog)" "reason=retry dropped: closed" "closed + factory:working: dropped (never left waiting)"
 
 # --issue while a retry waits.
-cli_reset; waiting_retry 1 $((WNOW + 600)); claude_says "FACTORY: stopped $EM Step 3: x"; run_cli --issue martinciu/ccpulse#547
+cli_reset; no_pr; waiting_retry 1 $((WNOW + 600)); claude_says "FACTORY: stopped $EM Step 3: x"; run_cli --issue martinciu/ccpulse#547
 assert_contains "$(logf claude.log)" "[--resume]" "--issue the waiting issue: resumes now"
 assert_not_contains "$(flog)" "cooldown" "--issue the waiting issue: no cooldown"
-cli_reset; waiting_retry 1 $((WNOW + 600)); claude_says "FACTORY: stopped $EM Step 3: x"; run_cli --issue Martinciu/CCpulse#547
+cli_reset; no_pr; waiting_retry 1 $((WNOW + 600)); claude_says "FACTORY: stopped $EM Step 3: x"; run_cli --issue Martinciu/CCpulse#547
 assert_contains "$(logf claude.log)" "[--resume]" "--issue the waiting issue, other case: resumes now (GitHub names are case-insensitive)"
 cli_reset; waiting_retry 1 $((WNOW - 1)); run_cli --issue martinciu/gruppo#9
 assert_eq "$rc" "0" "--issue another: exit 0"
@@ -5377,7 +5410,7 @@ assert_true "retry + PR: the first run's JSON is kept, the resume's beside it" t
 assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" "retry + PR: the resume ends merge-ready -> merged"
 # A resume's recorded PR never stands in for one this run can't verify.
 cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12
-claimed_during_run; cli_pr '.headRefName = "999-other"'; claude_says $'resumed\nFACTORY: merge-ready PR #12'
+claimed_during_run; cli_pr '.headRefName = "999-other"'; no_pr; claude_says $'resumed\nFACTORY: merge-ready PR #12'
 run_cli
 assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=merge-ready PR #12 ignored: head 999-other" \
   "resume: a recorded PR it can't verify now -> ignored, never the gate"
@@ -5549,7 +5582,7 @@ assert_eq "$rc|$(rec misses)" "1|1" "cooldown, the clear fails: exit 1, the coun
 assert_contains "$(flog)" "$EM martinciu/ccpulse#547 resumes then" "cooldown, the clear fails: the cooldown line is still logged"
 assert_contains "$(flog)" "$P $EM run record update failed" "cooldown, the clear fails: logged"
 # The count starts over at the re-claim too.
-cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 misses=2
+cli_reset; no_pr; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 misses=2
 claimed_during_run; claude_says "FACTORY: stopped $EM Step 3: x"; run_cli
 assert_contains "$(logf claude.log)" "[--resume]" "re-claim restart: two misses, then the re-claim works -> the resume runs"
 assert_eq "$(rec outcome)|$(rec misses)" "needs-you|" "re-claim restart: the count is cleared with the re-claim"
@@ -5674,15 +5707,15 @@ assert_eq "$(notified)|$(comments | wc -l)|$(tmuxed)" "1|$n_comments|1" "owed, r
 
 # A pass that holds factory:working marks nothing: its kept label is orphan
 # recovery's to find (a first run, and a waiting retry once it is re-claimed).
-cli_reset; claude_says $'stuck\nFACTORY: stopped — Step 3: no idea'; touch "$SHIM/add-label.factory:needs-you.fail"
+cli_reset; no_pr; claude_says $'stuck\nFACTORY: stopped — Step 3: no idea'; touch "$SHIM/add-label.factory:needs-you.fail"
 run_cli
 assert_eq "$(rec outcome)|$(rec owed)" "needs-you|" "owed: a pass that holds factory:working -> nothing marked when the label fails"
 assert_contains "$(flog)" "factory:needs-you not added; factory:working kept for the next pass" "owed: ... logged as today"
-cli_reset; claude_says $'stuck\nFACTORY: stopped — Step 3: no idea'; touch "$SHIM/remove-label.fail"
+cli_reset; no_pr; claude_says $'stuck\nFACTORY: stopped — Step 3: no idea'; touch "$SHIM/remove-label.fail"
 run_cli
 assert_eq "$(rec outcome)|$(rec owed)" "needs-you|" "owed: a pass that holds factory:working -> nothing marked when factory:working doesn't come off"
 assert_contains "$(flog)" "$P $EM removing factory:working failed" "owed: ... logged as today"
-cli_reset; waiting_retry 1 $((WNOW - 1)); claude_says "FACTORY: stopped $EM Step 3: x"; touch "$SHIM/add-label.factory:needs-you.fail"
+cli_reset; no_pr; waiting_retry 1 $((WNOW - 1)); claude_says "FACTORY: stopped $EM Step 3: x"; touch "$SHIM/add-label.factory:needs-you.fail"
 run_cli
 assert_contains "$(logf claude.log)" "[--resume]" "owed: a re-claimed retry runs"
 assert_eq "$(rec outcome)|$(rec owed)" "needs-you|" "owed: ... it holds factory:working by then -> nothing marked when the label fails"
@@ -5742,7 +5775,8 @@ assert_eq "$(rec outcome)" "needs-you" "RF4: ... the record stays needs-you"
 LOCK_READ="api repos/martinciu/ccpulse/issues/547 --jq .locked"
 
 # A retry hand-off keeps the lock, and the resume of that claim runs under it.
-cli_reset
+# The run that gave up had opened no PR; the resume opens PR #12 while it runs.
+cli_reset; no_pr
 printf 1 >"$SHIM/claude.rc"; claude_says 'gave up' "$UNCH"
 run_cli
 assert_eq "$(rec outcome)|$(rec locked)" "retry|1" "lock+retry: a retry hand-off keeps locked=1 in the record"
@@ -5750,13 +5784,14 @@ assert_eq "$(cat "$SHIM/locked-547")" "true" "lock+retry: ... and the issue stay
 assert_not_contains "$(logf gh.log)" "$LOCK_DEL" "lock+retry: ... no unlock call"
 assert_contains "$(logf gh.log)" "--remove-label factory:working" "lock+retry: ... factory:working comes off as before"
 qff_record_write martinciu/ccpulse 547 retry_at=$(($(date +%s) - 1))
-printf '%s' "$WAITING" >"$SHIM/issue-state-547.json"; claimed_during_run
+printf '%s' "$WAITING" >"$SHIM/issue-state-547.json"; claimed_opens_pr_during_run
 rm -f "$SHIM/claude.rc"; claude_says $'resumed\nFACTORY: merge-ready PR #12'
 run_cli
 assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" "lock+retry: the resume of that claim merges"
 assert_contains "$(logf claude.log)" "[--resume]" "lock+retry: ... and it was a resume, not a new run"
 assert_eq "$(cat "$SHIM/locked-547")" "false" "lock+retry: ... and only then is the issue unlocked"
-assert_eq "$(grep -c -- '-X PUT' "$SHIM/gh.log")" "1" "lock+retry: one lock call for the whole claim"
+assert_eq "$(grep -F -- '-X PUT' "$SHIM/gh.log")" "$LOCK_PUT
+$PR_PUT" "lock+retry: one lock call on the issue for the whole claim (then one on the PR the resume opened)"
 
 # Due and still locked: the lock is confirmed before the re-claim.
 cli_reset; waiting_retry 1 $((WNOW - 1)); claimed_during_run
@@ -5768,7 +5803,7 @@ assert_not_contains "$(logf gh.log)" "$LOCK_PUT" "lock+retry: a resume doesn't l
 assert_eq "$(cat "$SHIM/locked-547")" "false" "lock+retry: a resume that merges takes the lock off"
 
 # A resume that fails on infrastructure again waits again, still locked.
-cli_reset; waiting_retry 1 $((WNOW - 1))
+cli_reset; no_pr; waiting_retry 1 $((WNOW - 1))
 printf 1 >"$SHIM/claude.rc"; claude_says 'gave up again' "$UNCH"
 run_cli
 assert_eq "$(rec outcome)|$(rec attempts)|$(rec locked)" "retry|2|1" "lock+retry: a resume that fails again waits again, locked=1 kept"
@@ -8117,9 +8152,10 @@ logged() { grep -q -F -- "$1" "$QFF_LOG_DIR/factory.log" 2>/dev/null; }
 # in its PATH when that is set. wkill ends the loop and whatever it had running
 # (a sleep, a git or gh call), whatever the test's outcome, and waits until
 # none of it is left (wgone): nothing of one test's loop outlives the test or
-# writes into the next one's logs. wkill_loop kills the loop's shell alone, as
-# the pass does. watch_fg runs the loop to its end: out, rc and took (whole
-# seconds).
+# writes into the next one's logs. wkill_loop kills the loop's shell alone, so
+# what it had running lives on: the pass signals the loop's whole group
+# (watch_stop), and a call that signal comes too late for still lands like
+# this. watch_fg runs the loop to its end: out, rc and took (whole seconds).
 watch_bg() { set -m; ( PATH="${WBIN:+$WBIN:}$PATH"; qff_pr_watch "$@" ) & WP=$!; set +m; }
 wgone() { ! pgrep -g "$WP" >/dev/null 2>&1; }
 wkill_loop() { { kill "$WP"; wait "$WP"; } 2>/dev/null; }
@@ -8250,7 +8286,7 @@ chmod +x "$SHIM/gh.hook"
 watch_bg $LR 547 547 "$T/no-such-worktree" $$   # no repo to look at: the slow tier still asks
 assert_true "watch: a worktree that can't be read -> still a lookup every QFF_PR_WATCH_SLOW s (the lock call starts)" \
   wait_until 6 test -e "$SHIM/put.started"
-wkill_loop   # the loop's shell alone, as the pass kills it: its lock call lives on
+wkill_loop   # the loop's shell alone: its lock call lives on, as one does that the pass's kill came too late for
 assert_eq "$(wrec pr_locked)|$(wrec pr)|$(cat "$SHIM/locked-12" 2>/dev/null)" "12||" \
   "watch: killed while its lock call runs: the mark is recorded, the lock and the record's pr are not there yet"
 rnd   # the pass's own last round, while the killed loop's PUT is still on its way
@@ -8458,6 +8494,288 @@ assert_eq "$(hold "[$(pf .config/lazygit/config-base.yml)]")" \
 assert_eq "$(hold "[$(pf .config/lazygit/config-base.yml),$(pf bin/new "" added)]")" \
   "1|$A bootstrap.sh; theme-set to the current theme (bootstrap.sh first for a new file) (.config/lazygit/config-base.yml +1 more)" \
   "hold (dotfiles): bootstrap.sh is named first, whichever file hit first"
+
+# ─── section: the PR watcher beside the run (CLI) ──
+# The pass starts qff_pr_watch in the background right before each `claude -p`
+# call and stops it right after (watch_start / watch_stop), then runs one round
+# itself. These are CLI cases; they sit here and not in the CLI section
+# because they use what the watcher section defines (wait_until, gone, LOOKUP).
+echo
+echo "quickfix-factory: the PR watcher beside the run"
+
+# A world of its own, as every section since the CLI's has made one: the CLI
+# shims and the sesh mapping of the CLI checkouts are set again.
+new_world; write_cli_shims; set_sesh ccpulse "$CCO" gruppo "$GCO"; QFF_MERGEABLE_WAIT=0
+PR_READ="api repos/martinciu/ccpulse/issues/12 --jq .locked"
+VIS="repo view martinciu/ccpulse --json visibility --jq .visibility"
+CREF=refs/remotes/origin/547   # the run's branch, as the worktree's origin shows it once pushed
+LOOK="show-ref --verify --hash $CREF"   # the loop's look at it, as calls.log shows it
+cgit() { "$REAL_GIT_BIN" -C "$CWT" "$@"; }   # the real git: calls.log keeps the pass's calls only
+# wcli → cli_reset, without what a case of this section left: its markers, and
+# the pushed branch in the worktree.
+wcli() {
+  cli_reset
+  rm -f "${SHIM:?}/seen-locked" "${SHIM:?}/lock-kept" "${SHIM:?}"/blocked.* "${SHIM:?}/rec-at-judge.json" \
+    "${SHIM:?}/run-tty" "${SHIM:?}/kids"
+  cgit update-ref -d "$CREF" 2>/dev/null
+}
+# run_hook → what happens during the run (claude.hook), read from stdin. A hook
+# waits by polling, never by a fixed sleep that hopes: `poll <seconds> <command
+# …>` is rc 0 as soon as the command succeeds, rc 1 once that long has passed
+# (20 polls a second; under load a poll takes longer, so the bound only
+# stretches). looks_ge <n>: the loop has logged n looks at the branch's ref
+# (the git shim logs a look before git reads the ref, so two logged looks say
+# the first one, the loop's baseline, has returned). lookups_ge <n>: n PR
+# lookups have been logged. kids: how many children the pass has right now,
+# this run and, while it lives, the loop's subshell (ps, not pgrep: macOS pgrep
+# leaves its own ancestors, this run, out).
+run_hook() {
+  { cat <<LIB
+#!/opt/homebrew/bin/bash
+poll() { local i n=\$((\$1 * 20)); shift
+  for ((i = 0; i < n; i++)); do if "\$@" >/dev/null 2>&1; then return 0; fi; sleep 0.05; done
+  "\$@" >/dev/null 2>&1; }
+looks_ge() { local c; c=\$(grep -c -F -- "$LOOK" "$SHIM/calls.log" 2>/dev/null); [ "\${c:-0}" -ge "\$1" ]; }
+lookups_ge() { local c; c=\$(grep -c -F -- "pulls?head=" "$SHIM/gh.log" 2>/dev/null); [ "\${c:-0}" -ge "\$1" ]; }
+pass=\$(cat "$QFF_STATE_DIR/lock/pid" 2>/dev/null)
+kids() { [ -n "\$pass" ] && ps -A -o ppid= | grep -c "^ *\$pass\\\$"; }
+LIB
+    cat; } >"$SHIM/claude.hook"
+  chmod +x "$SHIM/claude.hook"
+}
+# snap_at_judge → a gh hook that copies the run record as judge_run finds it
+# (its first gh call is `pr view <the PR the run named>`).
+snap_at_judge() {
+  printf '#!/opt/homebrew/bin/bash\ncase " $* " in *" pr view 12 "*) [ -e "%s" ] || cp "%s" "%s" ;; esac\n' \
+    "$SHIM/rec-at-judge.json" "$RECF" "$SHIM/rec-at-judge.json" >"$SHIM/gh.hook"
+  chmod +x "$SHIM/gh.hook"
+}
+# run_cli_launchd [args…] → run_cli_bare as launchd starts the pass: in a
+# session of its own, with no controlling terminal (perl forks, the child calls
+# setsid and execs the CLI; the parent passes its exit code on).
+run_cli_launchd() {
+  out=$(cd "$CLI_CWD" && env -i HOME="$HOME" PATH="$SHIM:$ORIG_PATH" \
+    QFF_STATE_DIR="$QFF_STATE_DIR" QFF_LOG_DIR="$QFF_LOG_DIR" QFF_BIN_DIR="$SHIM/bin" QFF_MERGEABLE_WAIT=0 \
+    XDG_CONFIG_HOME="$HOME/.config" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+    GIT_TERMINAL_PROMPT=0 GIT_CEILING_DIRECTORIES="$T" ${CLI_ENV[@]+"${CLI_ENV[@]}"} \
+    perl -MPOSIX -e 'my $p = fork(); exit 126 unless defined $p;
+      if ($p) { waitpid($p, 0); exit($? & 127 ? 128 + ($? & 127) : $? >> 8) }
+      POSIX::setsid(); exec @ARGV; exit 127' "$CLI" "$@" 2>"$SHIM/cli.err")
+  rc=$?
+}
+
+# The default pass: the run returns at once, so the loop (asleep for its first
+# tick) has made no call when it is stopped, and the pass's own round finds,
+# locks and reads the PR before the run is judged. The calls in between are
+# pinned whole, so the tick is longer than any run here: under load a 2 s tick
+# could let the loop put a look at the ref among them.
+wcli; snap_at_judge; CLI_ENV=(QFF_PR_WATCH_TICK=60); run_cli
+assert_order "pass: the PR is locked after the run, before it is judged" "claude -p" "pulls?head=" "issues/12/lock -X PUT" "pr view 12"
+assert_eq "$(cat "$SHIM/locked-12")" "true" "pass: the run's PR is locked"
+assert_eq "$(between "claude -p" "gh pr view 12")" "gh $LOOKUP
+gh $PR_READ
+gh $PR_PUT
+gh $PR_READ
+gh $VIS
+gh api repos/martinciu/ccpulse/issues/12/comments --paginate
+gh api repos/martinciu/ccpulse/pulls/12/comments --paginate
+gh api repos/martinciu/ccpulse/pulls/12/reviews --paginate" \
+  "pass: ... between the run and its judging: the lookup, the lock (state, PUT, read back), one read of the PR's thread, and nothing else"
+assert_eq "$(grep -B1 '^claude -p' "$SHIM/calls.log" | head -n1)" "gh $VIS" \
+  "pass: the watcher starts right before the run (its one visibility read is the last call before claude)"
+assert_eq "$(jq -r '"\(.pr)|\(.pr_locked)|\(.pr_finding // "")"' "$SHIM/rec-at-judge.json" 2>/dev/null)" "12|12|" \
+  "pass: when the run is judged the record names the PR and carries the lock's mark, with no finding"
+assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" "pass: ... and the pass merges as before"
+assert_eq "$(cat "$SHIM/cli.err")" "" "pass: ... with nothing on stderr (the loop is stopped silently)"
+assert_true "pass: ... and the pass lock is released" test ! -e "$QFF_STATE_DIR/lock"
+
+# The watcher is at work while the run is: the run pushes its branch and opens
+# its PR (the hook, once the loop has taken its baseline), and the PR is locked
+# before the run returns. The round done, the loop ends on its own: its
+# subshell exits while the pass still runs, and must leave the pass lock alone.
+wcli; pr_later; CLI_ENV=(QFF_PR_WATCH_TICK=0.1 QFF_PR_WATCH_PUSHED=1)
+run_hook <<HOOK
+poll 30 looks_ge 2 || exit 0
+cp "$SHIM/pr-lookup.after" "$SHIM/pr-lookup.json"
+"$REAL_GIT_BIN" -C "$CWT" update-ref $CREF HEAD
+locked() { [ "\$(cat "$SHIM/locked-12" 2>/dev/null)" = true ]; }
+poll 30 locked && touch "$SHIM/seen-locked"
+# the pass is left with one child (this run) once the loop's subshell is gone
+alone() { [ "\$(kids)" = 1 ]; }
+poll 30 alone && [ -d "$QFF_STATE_DIR/lock" ] && touch "$SHIM/lock-kept"
+exit 0
+HOOK
+run_cli
+assert_true "watch, run alive: the PR is locked while the run is still going" test -e "$SHIM/seen-locked"
+assert_true "watch, run alive: ... the loop's subshell has ended by then, and the pass lock is still the pass's" test -e "$SHIM/lock-kept"
+assert_eq "$(ghc 'pulls?head=')|$(ghc "$PR_PUT")" "1|1" \
+  "watch, run alive: ... one lookup (the loop's, at its first look after the push) and one lock call: the pass's own round finds the PR recorded and calls nothing"
+assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" "watch, run alive: ... the pass merges"
+assert_eq "$(cat "$SHIM/cli.err")" "" "watch, run alive: ... nothing on stderr"
+assert_true "watch, run alive: ... and the pass lock is released at the end" test ! -e "$QFF_STATE_DIR/lock"
+
+# No PR: nothing is locked, and the pass ends as it did before the watcher.
+wcli; no_pr; claude_says "FACTORY: stopped $EM Step 1: x"; run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=stopped $EM Step 1: x" "watch, no PR: needs-you as today"
+assert_eq "$(ghc 'pulls?head=')" "1" "watch, no PR: the pass's round looked for one"
+assert_eq "$(grep -F -- '/lock' "$SHIM/gh.log")" "$LOCK_PUT
+$LOCK_DEL" "watch, no PR: the only lock calls are the issue's"
+assert_not_contains "$(logf gh.log)" "issues/12" "watch, no PR: ... no call names a PR"
+assert_eq "$(rec pr)|$(rec pr_locked)" "|" "watch, no PR: ... the record names none"
+assert_not_contains "$(comments)" "/pull/" "watch, no PR: ... and the hand-off links none"
+assert_eq "$(grep -c 'PR watch martinciu/ccpulse#547: no PR yet' "$QFF_LOG_DIR/factory.log")" "1" "watch, no PR: logged once"
+
+# A run that stops without naming its PR: the PR the watcher found, locked and
+# recorded is the pass's all the same. Its thread is checked (a stranger's
+# review on it hands the issue over) and the hand-off links it.
+wcli; claude_says "FACTORY: stopped $EM Step 3: x"; stranger_reviews_during_run; run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=untrusted input since claim: PR review by bob" \
+  "watch, PR not named: a stranger's review on the PR is caught though the run never named it"
+assert_eq "$(comments)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: untrusted input since claim: PR review by bob $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "watch, PR not named: ... and the hand-off links the PR the watcher found"
+assert_eq "$(rec pr)|$(rec pr_locked)" "12|12" "watch, PR not named: ... the record names it, with the lock's mark"
+
+# A private repo: no watcher, no lookup, no lock on the PR. During the run the
+# pass has one child, the run (with a loop there are two, as the next case
+# shows).
+wcli; echo PRIVATE >"$SHIM/visibility"; CLI_ENV=(QFF_PR_WATCH_TICK=0.1 QFF_PR_WATCH_SLOW=1)
+run_hook <<HOOK
+kids >"$SHIM/kids"
+exit 0
+HOOK
+run_cli
+assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" "watch, private repo: the pass merges"
+assert_not_contains "$(logf gh.log)" "pulls?head=" "watch, private repo: no PR lookup"
+assert_not_contains "$(logf gh.log)" "issues/12/lock" "watch, private repo: no lock call on the PR"
+assert_eq "$(cat "$SHIM/kids")|$(grep -c -F -- "$LOOK" "$SHIM/calls.log")" "1|0" \
+  "watch, private repo: ... and no loop was started (the run is the pass's only child, the ref is never looked at)"
+
+# Nothing outlives the pass. The loop is at work when the run returns (it has
+# asked GitHub: the slow tier is 1 s here); a second after the pass neither
+# log has grown (a loop left alive would look at the ref every 0.1 s).
+wcli; no_pr; claude_says "FACTORY: stopped $EM Step 1: x"; CLI_ENV=(QFF_PR_WATCH_TICK=0.1 QFF_PR_WATCH_SLOW=1)
+run_hook <<HOOK
+kids >"$SHIM/kids"
+poll 30 lookups_ge 1
+exit 0
+HOOK
+run_cli
+n_gh=$(wc -l <"$SHIM/gh.log"); n_calls=$(wc -l <"$SHIM/calls.log")
+assert_eq "$(cat "$SHIM/kids")" "2" "watch, nothing outlives the pass: (during the run the pass has two children: the run and the loop)"
+assert_true "watch, nothing outlives the pass: (the loop was at work: its lookup and the pass's own)" test "$(ghc 'pulls?head=')" -ge 2
+assert_eq "$rc|$(cat "$SHIM/cli.err")" "0|" "watch, nothing outlives the pass: the loop is stopped mid-work -> exit 0, nothing on stderr"
+sleep 1
+assert_eq "$(wc -l <"$SHIM/gh.log")|$(wc -l <"$SHIM/calls.log")" "$n_gh|$n_calls" \
+  "watch, nothing outlives the pass: a second later neither gh.log nor calls.log has grown"
+
+# Stopping the loop ends what it had running too. Its first lookup hangs
+# (block_gh), the run returns while it does: the hanging call and what it had
+# started are gone after the pass. Once as the suite runs it, once as launchd
+# starts the pass (a bare env, a session of its own, no controlling terminal).
+# block_gh <needle> → the first gh call with <needle> hangs: the gh hook writes
+# its pid and its parent's (the gh call) to blocked.pid, then waits for
+# blocked.go (a minute at most).
+block_gh() {
+  cat >"$SHIM/gh.hook" <<HOOK
+#!/opt/homebrew/bin/bash
+case "\$*" in *"$1"*) ;; *) exit 0 ;; esac
+[ -e "$SHIM/blocked.pid" ] && exit 0
+echo "\$\$ \$PPID" >"$SHIM/blocked.pid"
+i=0; while [ ! -e "$SHIM/blocked.go" ] && [ \$i -lt 1200 ]; do sleep 0.05; i=\$((i+1)); done
+HOOK
+  chmod +x "$SHIM/gh.hook"
+}
+for runner in run_cli run_cli_launchd; do
+  wcli; no_pr; claude_says "FACTORY: stopped $EM Step 1: x"; CLI_ENV=(QFF_PR_WATCH_TICK=0.1 QFF_PR_WATCH_SLOW=1)
+  block_gh "pulls?head="
+  run_hook <<HOOK
+ps -o tty= -p \$\$ | tr -d ' ' >"$SHIM/run-tty"
+poll 30 test -s "$SHIM/blocked.pid"
+exit 0
+HOOK
+  "$runner"
+  hook_pid="" gh_pid=""; read -r hook_pid gh_pid <"$SHIM/blocked.pid"
+  assert_true "watch, the loop's child ($runner): (its lookup was hanging when the run returned)" test -n "${gh_pid:-}"
+  assert_true "watch, the loop's child ($runner): the hanging call is gone after the pass" wait_until 5 gone "${gh_pid:-0}"
+  assert_true "watch, the loop's child ($runner): ... and so is what it had started" wait_until 5 gone "${hook_pid:-0}"
+  touch "$SHIM/blocked.go"   # whatever the outcome, nothing is left waiting
+  assert_eq "$rc|$(summary)|$(cat "$SHIM/cli.err")" "0|$P outcome=needs-you rc=0 reason=stopped $EM Step 1: x|" \
+    "watch, the loop's child ($runner): ... the pass ends as it would have, nothing on stderr"
+  assert_eq "$(ghc 'pulls?head=')" "2" "watch, the loop's child ($runner): ... after its own lookup (the loop's, and the pass's)"
+done
+assert_eq "$(cat "$SHIM/run-tty")" "??" "watch, the loop's child (run_cli_launchd): (that run had no controlling terminal)"
+
+# The loop is stopped in the middle of a round: it has locked the PR and is
+# reading its thread (that read hangs) when the run returns, without naming
+# its PR. The pass's own round finishes the job: the PR is locked already, so
+# no second lock call; the thread is read; the PR is recorded, and it is the
+# pass's from there on (the hand-off links it).
+wcli; pr_later; claude_says "FACTORY: stopped $EM Step 3: x"; CLI_ENV=(QFF_PR_WATCH_TICK=0.1 QFF_PR_WATCH_PUSHED=1)
+block_gh "issues/12/comments"
+run_hook <<HOOK
+poll 30 looks_ge 2 || exit 0
+cp "$SHIM/pr-lookup.after" "$SHIM/pr-lookup.json"
+"$REAL_GIT_BIN" -C "$CWT" update-ref $CREF HEAD
+poll 30 test -s "$SHIM/blocked.pid"
+exit 0
+HOOK
+run_cli
+hook_pid="" gh_pid=""; read -r hook_pid gh_pid <"$SHIM/blocked.pid"
+assert_true "watch, stopped mid-round: (the loop's read of the PR's thread was hanging when the run returned)" test -n "${gh_pid:-}"
+assert_true "watch, stopped mid-round: the hanging call is gone after the pass" wait_until 5 gone "${gh_pid:-0}"
+touch "$SHIM/blocked.go"
+assert_eq "$(ghc 'pulls?head=')|$(ghc "$PR_PUT")" "2|1" \
+  "watch, stopped mid-round: the pass's round looks the PR up again, and does not lock a PR that is locked"
+assert_order "watch, stopped mid-round: ... locked by the loop during the run, its thread read to the end by the pass before the hand-off" \
+  "claude -p" "$PR_PUT" "issues/12/comments" "pulls/12/comments" "pulls/12/reviews" "issue comment 547"
+assert_eq "$(rec pr)|$(rec pr_locked)|$(cat "$SHIM/locked-12")" "12|12|true" \
+  "watch, stopped mid-round: ... the PR is recorded, the lock and its mark stand"
+assert_eq "$(comments)" "issue comment 547 -R martinciu/ccpulse --body 🏭 quickfix-factory: stopped $EM Step 3: x $EM https://github.com/martinciu/ccpulse/pull/12" \
+  "watch, stopped mid-round: ... and the hand-off links it"
+assert_eq "$rc|$(cat "$SHIM/cli.err")" "0|" "watch, stopped mid-round: ... exit 0, nothing on stderr"
+
+# A resume: the watcher runs beside it as beside a first run. The record names
+# no PR and there is none when the resume starts; the resume opens it.
+wcli; waiting_retry 1 $((WNOW - 1)); claimed_opens_pr_during_run
+claude_says $'resumed\nFACTORY: merge-ready PR #12'; run_cli
+assert_contains "$(logf claude.log)" "[--resume]" "watch, resume: the retry is resumed"
+assert_contains "$(logf gh.log)" "$PR_PUT" "watch, resume: the PR the resume opened is locked"
+assert_order "watch, resume: ... after the resume, before it is judged" "claude -p --resume" "pulls?head=" "$PR_PUT" "pr view 12"
+assert_eq "$(grep -B1 '^claude -p' "$SHIM/calls.log" | head -n1)" "gh $VIS" "watch, resume: the watcher starts right before the resume"
+assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" "watch, resume: ... and the pass merges"
+# A resume whose record names its PR (an earlier attempt's watcher locked and
+# recorded it): no loop, and the pass's round has nothing to do.
+wcli; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12 pr_locked=12; echo true >"$SHIM/locked-12"
+claimed_during_run; CLI_ENV=(QFF_PR_WATCH_TICK=0.1 QFF_PR_WATCH_SLOW=1)
+run_hook <<HOOK
+cp "$SHIM/issue-state.claimed" "$SHIM/issue-state-547.json"
+kids >"$SHIM/kids"
+exit 0
+HOOK
+claude_says $'resumed\nFACTORY: merge-ready PR #12'; run_cli
+assert_contains "$(logf claude.log)" "[--resume]" "watch, resume with a PR on record: the retry is resumed"
+assert_eq "$(cat "$SHIM/kids")|$(grep -c -F -- "$LOOK" "$SHIM/calls.log")" "1|0" \
+  "watch, resume with a PR on record: no loop is started (the run is the pass's only child, the ref is never looked at)"
+assert_not_contains "$(logf gh.log)" "pulls?head=" "watch, resume with a PR on record: ... no lookup"
+assert_not_contains "$(logf gh.log)" "issues/12/lock" "watch, resume with a PR on record: ... and no lock call"
+
+# A bare env (as under launchd): the watcher changes nothing about the pass.
+wcli; run_cli_bare
+assert_eq "$rc|$(summary)" "0|$P outcome=merged rc=0 reason=merged PR #12" "watch, bare env: still outcome=merged"
+assert_eq "$(cat "$SHIM/locked-12")|$(cat "$SHIM/cli.err")" "true|" "watch, bare env: the PR is locked, nothing on stderr"
+
+# The watcher can't find the PR (the lookup by head fails): a log line, never
+# a failed pass, and nothing is locked blind. The run names its PR and gh
+# shows it is this run's, so the pass has it from judge_run as before the
+# watcher: the one case here where the record's pr is not a round's.
+wcli; touch "$SHIM/pr-lookup.fail"; claude_says "FACTORY: needs-you PR #12 $EM x"; run_cli
+assert_eq "$rc|$(rec outcome)" "0|needs-you" "watch, the lookup fails: the pass goes on to its hand-off"
+assert_contains "$(flog)" "PR watch martinciu/ccpulse#547: PR lookup failed" "watch, the lookup fails: ... logged"
+assert_not_contains "$(logf gh.log)" "issues/12/lock" "watch, the lookup fails: ... nothing is locked blind"
+assert_eq "$(rec pr)|$(rec pr_locked)" "12|" \
+  "watch, the lookup fails: ... the PR the run named is verified and recorded by the pass itself, with no lock mark"
+assert_order "watch, the lookup fails: ... (verified after the run, by gh's view of it)" "claude -p" "pulls?head=" "pr view 12"
+wcli; clear_fixtures
 
 # ─── sections end here — append new sections ABOVE this line ──
 

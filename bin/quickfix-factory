@@ -296,6 +296,8 @@ denied=""   # a successful run's permission denials, appended to the final reaso
 und_k=0   # how many of the run's denials auto mode couldn't check (read_run)
 held=factory:working   # the label the pass holds on the issue (factory:retry: a waiting retry not re-claimed)
 keep_held=0 summary_tail="" kept_why=""   # finish_pass / retry_handoff
+watch_pid=""   # the PR watcher's loop beside the headless run (watch_start); empty when none runs
+pr_private=0   # 1: the repo's visibility read exactly PRIVATE, so its PRs aren't locked (watch_start)
 
 # Update the run record; a failure is the factory's (exit 1), not the issue's.
 record() {
@@ -430,8 +432,8 @@ read_run() {
 # an issue that isn't locked any more can't vouch for its thread. It runs
 # after every run (judge_run) and before a resume (resume_retry); both expect
 # a locked issue, a waiting retry's included. pr is only ever a PR gh showed
-# is this claim's (judge_run's, or the record's from an earlier attempt): a PR
-# a run merely named is never read.
+# is this claim's (judge_run's, the watcher's by the claim's branch, or the
+# record's from an earlier attempt): a PR a run merely named is never read.
 untrusted_reason() {
   local out
   if ! out=$(qff_lock_reason "$repo" "$n"); then
@@ -449,13 +451,81 @@ untrusted_reason() {
   return 0
 }
 
+# The PR watcher beside a headless run: watch_start is the last thing before
+# each `claude -p` call, watch_stop the first thing after it, before the run's
+# output is read or the record is written. The run opens its pull request
+# while it works; the watcher (qff_pr_watch) finds it by the claim's branch
+# and locks its conversation within seconds, which no check after the run
+# could do.
+#
+# watch_start: reads the repo's visibility once (pr_private: only exactly
+# PRIVATE skips the PR lock; anything else, a failed read included, is
+# public). Unless the repo is private or the pass already has a PR (a resume
+# whose record names it: an earlier attempt's watcher locked it), the loop
+# starts in the background, its pid in watch_pid, with nothing of the pass's
+# on its stdin, stdout or stderr. Always rc 0.
+#
+# Job control is on for the launch only, so the loop leads a process group of
+# its own that holds whatever it starts (gh, git, sleep); `claude`, started
+# after it is off again, stays in the pass's group. That works without a
+# controlling terminal (launchd). The subshell keeps $$, the pass's pid, which
+# is what release_lock compares with the lock's: the pass's traps are reset in
+# it first, so however it ends it leaves the pass lock alone.
+watch_start() {
+  local had
+  watch_pid="" pr_private=0
+  if _qff_pr_private "$repo"; then pr_private=1; return 0; fi
+  if [[ -n $pr ]]; then return 0; fi
+  had=${-//[^m]/}
+  set -m
+  ( trap - EXIT HUP INT TERM
+    qff_pr_watch "$repo" "$n" "$branch" "$worktree" "$$" ) </dev/null >/dev/null 2>&1 &
+  watch_pid=${!:-}
+  [[ -n $had ]] || set +m
+  return 0
+}
+
+# watch_stop: ends the loop and what it had running, runs one round itself
+# (not on a private repo; its rc is ignored, a cause is in factory.log) for a
+# PR the loop hadn't reached, then, when the pass has no pr yet, takes the
+# record's: the PR a round found, locked and recorded is this claim's, whether
+# or not the run names it. Always rc 0, nothing printed: it can't fail the
+# pass.
+#
+# The loop's whole process group gets SIGTERM (nothing in it traps or ignores
+# it, and bash reports no job it ends that way), then the loop is reaped. Only
+# while bash still lists the loop as a running job: a loop that ended on its
+# own (its round done, the pass's pid gone, QFF_TIMEOUT) is reaped by then,
+# and its pid may be another process's. A gh call killed mid-flight may still
+# land on GitHub: the round below reads the lock back, and locking twice is
+# harmless. Should the pass itself die first, nothing stops the loop: it ends
+# on its own within a tick of noticing the pass's pid is gone.
+watch_stop() {
+  local running
+  if [[ -n $watch_pid ]]; then
+    running=$(jobs -pr 2>/dev/null) || running=""
+    if [[ $'\n'"$running"$'\n' == *$'\n'"$watch_pid"$'\n'* ]]; then
+      { kill -- -"$watch_pid" || kill "$watch_pid" || true; } 2>/dev/null
+    fi
+    wait "$watch_pid" 2>/dev/null || true
+    watch_pid=""
+  fi
+  if ((!pr_private)); then qff_pr_watch_round "$repo" "$n" "$branch" || true; fi
+  if [[ -z $pr ]]; then
+    pr=$(qff_record_get "$repo" "$n" pr) || pr=""
+    if [[ ! $pr =~ ^[1-9][0-9]*$ ]]; then pr=""; fi
+  fi
+  return 0
+}
+
 # Judge a finished headless run, a first run or a resume, from its JSON
 # <json_file> and its exit code (the pass global crc; anything but a number
 # becomes -1): read_run, the PR check, the trust checks, the infrastructure
 # check, then the merge-ready branch (gate, hold, merge). Reads the pass globals
-# repo n crc checkout branch worktree started bead no_merge, and pr (empty on
-# a first run; a resume brings the record's, for the PR-thread trust check
-# and the hand-off's link, never the gate).
+# repo n crc checkout branch worktree started bead no_merge, and pr (empty
+# unless the watcher found, locked and recorded the claim's PR, beside this
+# run or an earlier attempt's: for the PR-thread trust check and the
+# hand-off's link, never the gate).
 # Sets outcome (merged / ready / needs-you / retry), reason, pr (once gh shows
 # the run's PR is this run's; recorded) and, through read_run, timed_out
 # denied und_k. Its own state (verdict, result, cand, note, ours, hold)
@@ -608,9 +678,11 @@ work_issue() {
   fi
   record session_id="$sid"
   crc=0
+  watch_start
   (cd "$worktree" &&
     perl -e 'alarm shift; exec @ARGV' "$QFF_TIMEOUT" claude -p "/mc:factory $n" --session-id "$sid" --permission-mode auto --output-format json </dev/null) \
     >"$runbase.json" 2>"$runbase.err" || crc=$?
+  watch_stop
   judge_run "$runbase.json"
 }
 
@@ -980,9 +1052,11 @@ resume_retry() {
   if [[ ! $k =~ ^[1-9][0-9]{0,5}$ ]]; then k=1; fi
   rbase="$runbase.r$k"
   crc=0
+  watch_start
   (cd "$worktree" &&
     perl -e 'alarm shift; exec @ARGV' "$QFF_TIMEOUT" claude -p --resume "$sid" "/mc:factory $n resume" \
       --permission-mode auto --output-format json </dev/null) >"$rbase.json" 2>"$rbase.err" || crc=$?
+  watch_stop
   new=$(jq -r -s 'if length == 1 and (.[0] | type) == "object" then .[0].session_id | strings else empty end' \
     "$rbase.json" 2>/dev/null) || new=""
   if [[ $new != "$sid" ]] && _qff_uuid_ok "$new"; then
@@ -1067,6 +1141,7 @@ if [[ ! $QFF_DAILY_CAP =~ ^(0|[1-9][0-9]*)?$ || ! $QFF_TIMEOUT =~ ^[1-9][0-9]*$ 
   exit 1
 fi
 if ! out=$(qff_retry_knobs_reason); then qff_log "pass: $out"; exit 1; fi
+if ! out=$(qff_pr_knobs_reason); then qff_log "pass: $out"; exit 1; fi
 rc=0
 cap_reached || rc=$?
 case $rc in
