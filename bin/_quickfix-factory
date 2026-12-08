@@ -138,10 +138,10 @@
 #                                  there is no readable record)
 #                                  (fields: checkout project branch worktree
 #                                  session_id pr started outcome bead locked
-#                                  pr_locked pr_finding,
-#                                  plus attempts retry_at infra misses for outcome
-#                                  retry, and owed: the label a hand-over still
-#                                  owes, empty or factory:needs-you)
+#                                  pr_locked pr_finding, plus attempts
+#                                  retry_at infra misses for outcome retry,
+#                                  and owed: the label a hand-over still owes,
+#                                  empty or factory:needs-you)
 #   qff_retry_pending              the run record waiting on outcome retry with the
 #                                  smallest retry_at, as <repo>\t<n>\t<retry_at>\t
 #                                  <attempts>; the others are logged; nothing when
@@ -263,8 +263,10 @@
 : "${QFF_INFRA_DENIALS:=3}"      # denials on a clean run that mean auto mode is off
 : "${QFF_RETRY_MISSES:=3}"       # passes a waiting retry may miss before it is given up
 : "${QFF_PR_LOCK_MAX_GAP:=10}"   # seconds a PR may be open before it is locked; later is a refusal
-: "${QFF_PR_WATCH_TICK:=2}"      # seconds (may be fractional) between two looks of the PR watcher at the branch's remote-tracking ref
-: "${QFF_PR_WATCH_PUSHED:=5}"    # seconds between its PR lookups while that ref exists (right after a push it saw: one at every look)
+: "${QFF_PR_WATCH_TICK:=2}"      # seconds (may be fractional) between two looks of the PR watcher
+                                 # at the branch's remote-tracking ref
+: "${QFF_PR_WATCH_PUSHED:=5}"    # seconds between its PR lookups while that ref exists
+                                 # (right after a push it saw: one at every look)
 : "${QFF_PR_WATCH_SLOW:=30}"     # seconds between its PR lookups while there is no such ref
 
 # Append "<date> <time> <msg>" to $QFF_LOG_DIR/factory.log. A diagnostic must
@@ -1573,10 +1575,9 @@ qff_pr_find() {
 # Ended here, the loop leaves at most the one command that was running, when
 # the signal came too late for it: a gh call that still lands, an `mv` that
 # still replaces the record, or a temp file beside the record that nothing
-# reads. What only reads (the record, the lookup, the
-# thread) may stay in $(…): left behind, it finishes reading and changes
-# nothing. Whatever a kill leaves, the next round takes up from the record and
-# from GitHub's state.
+# reads. What only reads (the record, the lookup, the thread) may stay in $(…):
+# left behind, it finishes reading and changes nothing. Whatever a kill leaves,
+# the next round takes up from the record and from GitHub's state.
 _qff_pr_round() {
   local repo="${1-}" n="${2-}" branch="${3-}" pr marked finding had
   watch_why=""

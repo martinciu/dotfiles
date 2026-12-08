@@ -29,19 +29,18 @@
 #            locked again: an issue unlocked during the wait goes to the
 #            owner), the PR an earlier attempt recorded or the lookup found
 #            included (untrusted, or not locked in time and ever since →
-#            factory:needs-you), the
-#            re-claim (the labels checked first, as for a fresh claim:
-#            unavailable → a miss; factory:working on, factory:retry off, a
-#            runs.log `resume` line, never a cap slot; factory:working can't
-#            be added → a miss; the `resume` line can't be written →
-#            factory:needs-you, exit 1) and claude -p --resume <session>
-#            "/mc:factory <n> resume" in the claim's worktree, under the
-#            alarm, with the PR watcher of step 7 beside it when the claim
+#            factory:needs-you), the re-claim (the labels checked first, as for
+#            a fresh claim: unavailable → a miss; factory:working on,
+#            factory:retry off, a runs.log `resume` line, never a cap slot;
+#            factory:working can't be added → a miss; the `resume` line can't be
+#            written → factory:needs-you, exit 1) and claude -p --resume
+#            <session> "/mc:factory <n> resume" in the claim's worktree, under
+#            the alarm, with the PR watcher of step 7 beside it when the claim
 #            has no PR yet, judged and handed off as in steps 8-10. A miss is
-#            counted in the run record and ends the pass, exit 1, the retry still
-#            waiting; QFF_RETRY_MISSES misses in a row (default 3) end the
-#            wait instead: factory:needs-you ("retry given up: …"), exit 1.
-#            The count starts over when a pass reaches the cooldown line or
+#            counted in the run record and ends the pass, exit 1, the retry
+#            still waiting; QFF_RETRY_MISSES misses in a row (default 3) end the
+#            wait instead: factory:needs-you ("retry given up: …"), exit 1. The
+#            count starts over when a pass reaches the cooldown line or
 #            re-claims the issue (a quota skip leaves it as it is). Every way
 #            through ends the pass but a drop;
 #         4. the oldest eligible issue (or the one --issue names: the search
@@ -85,38 +84,38 @@
 #            unavailable) and its comments and reviews as they are now:
 #            input from anyone untrusted since the claim, or a PR whose lock
 #            can't vouch for its thread → factory:needs-you, whatever the
-#            run said; then an
-#            infrastructure failure (an API error, actions auto mode couldn't
-#            check, a Manual-mode start) → factory:retry, no comment, no tmux:
-#            the issue waits out a cooldown (QFF_RETRY_DELAYS) for step 3,
-#            and stays locked while it waits, its PR too (a retry hand-off
-#            never unlocks); the failure that ends the ladder pauses the factory
-#            (unless a pause file is there already) and notifies once;
+#            run said; then an infrastructure failure (an API error, actions
+#            auto mode couldn't check, a Manual-mode start) → factory:retry, no
+#            comment, no tmux: the issue waits out a cooldown
+#            (QFF_RETRY_DELAYS) for step 3, and stays locked while it waits,
+#            its PR too (a retry hand-off never unlocks); the failure that ends
+#            the ladder pauses the factory (unless a pause file is there
+#            already) and notifies once;
 #         9. merge-ready → the merge gate (it asks step 8's questions again,
 #            the watcher's finding and the PR's lock included), then the
-#            hold: a PR that passes the
-#            gate but touches a path on .quickfix-factory-hold (the repo's
-#            own list, read from the PR's base branch) needs a step after the
-#            merge that only the owner runs → factory:ready, the reason naming
-#            the step (a list that can't be read → factory:needs-you); then
-#            (unless paused meanwhile) the merge → factory:merged (a failure
-#            to add it is logged, never undoes or blocks the merge and its
-#            cleanup); merge-ready in a no-merge repo (or with --no-merge, or
-#            paused) → factory:ready; anything else → factory:needs-you. Both
-#            hand-offs leave one issue comment (the reason and the PR link),
-#            open a tmux session resuming the run and notify;
+#            hold: a PR that passes the gate but touches a path on
+#            .quickfix-factory-hold (the repo's own list, read from the PR's
+#            base branch) needs a step after the merge that only the owner
+#            runs → factory:ready, the reason naming the step (a list that
+#            can't be read → factory:needs-you); then (unless paused meanwhile)
+#            the merge → factory:merged (a failure to add it is logged, never
+#            undoes or blocks the merge and its cleanup); merge-ready in a
+#            no-merge repo (or with --no-merge, or paused) → factory:ready;
+#            anything else → factory:needs-you. Both hand-offs leave one issue
+#            comment (the reason and the PR link), open a tmux session resuming
+#            the run and notify;
 #        10. the factory's locks come off first, the issue's and the PR's (only
 #            the PR the record's pr_locked names: one the factory found
 #            locked is never unlocked), when the claim ends for good
 #            (merged, handed to the owner, a waiting retry dropped in step 3),
 #            never at a retry hand-off (both stay locked while a retry
 #            waits); both are tried even when one fails, and a failed unlock
-#            of either keeps factory:working for the next pass
-#            (a waiting retry handed over before its re-claim holds
-#            factory:retry, which comes off all the same, and a dropped one
-#            has no label touched: at both the failure is only logged, and
-#            the record keeps locked=1 or pr_locked for the janitor); after a
-#            merge it is only logged and notified; then factory:working comes off (so a
+#            of either keeps factory:working for the next pass (a waiting
+#            retry handed over before its re-claim holds factory:retry, which
+#            comes off all the same, and a dropped one has no label touched:
+#            at both the failure is only logged, and the record keeps
+#            locked=1 or pr_locked for the janitor); after a merge it is only
+#            logged and notified; then factory:working comes off (so a
 #            claimed issue ends with exactly one of factory:needs-you /
 #            factory:ready / factory:merged / factory:retry), and one summary
 #            line goes to factory.log. A waiting retry handed over before its
@@ -161,8 +160,9 @@
 # 1 the factory itself failed (a bad QFF_* knob, a failed orphan search or
 # queue search, a quota check that can't read ccpulse, a run record that
 # can't be written, a waiting retry's issue that can't be re-read or
-# re-claimed, or whose PR can't be looked up (each such pass is a miss; the QFF_RETRY_MISSES-th in a row hands
-# the issue to the owner and still exits 1), ...);
+# re-claimed, or whose PR can't be looked up (each such pass is a miss;
+# the QFF_RETRY_MISSES-th in a row hands the issue to the owner and still
+# exits 1), ...);
 # 2 usage. `install` exits 1 while a pass holds the lock. `status` and `report`
 # exit 0 ok, 1 when a source they need can't be read (one line on stderr, nothing
 # on stdout), 2 usage.

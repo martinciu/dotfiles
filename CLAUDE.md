@@ -217,8 +217,9 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   and delete it between two checks (#486). The run's PR is locked too, by a watcher
   beside the run, within seconds of its creation, and unlocked where the issue is; a PR
   locked more than `QFF_PR_LOCK_MAX_GAP` (10 s) after it was opened, or unlocked since,
-  never merges (built on GitHub's docs, untested for reviews: #492, #506). Every repo merges only through
-  the gate; `QFF_NO_MERGE="<repo> …"` keeps a repo out (empty by default). A PR that
+  never merges (built on GitHub's docs, untested for reviews: #492, #506).
+  Every repo merges only through the gate; `QFF_NO_MERGE="<repo> …"` keeps
+  a repo out (empty by default). A PR that
   passes the gate but touches a path in the repo's `.quickfix-factory-hold` (read from
   the base branch; `any` / `new` / `live`, first match wins) isn't merged: it ends
   `factory:ready`, and the issue comment names the step to run after the merge
