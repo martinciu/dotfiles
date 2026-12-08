@@ -100,9 +100,12 @@
 #       verdict the next pass would reach (ccpulse failing shows as
 #       unavailable, never as a failed status), the issues waiting for the
 #       owner (factory:needs-you / factory:ready, with the tmux session when it
-#       exists), the retry waiting after an infrastructure failure (from the run
-#       records; the pause file's first line says why it paused), the whole queue with each candidate's skip reason, and the last
-#       pass's outcome. A readable summary, or one JSON object with --json.
+#       exists; also a hand-over whose factory:needs-you label is still owed,
+#       found in the run records and shown as "(label not on yet)" until the
+#       janitor finishes it), the retry waiting after an infrastructure
+#       failure (from the run records; the pause file's first line says why it
+#       paused), the whole queue with each candidate's skip reason, and the
+#       last pass's outcome. A readable summary, or one JSON object with --json.
 #       Read-only: no lock, nothing logged or written under the state and log
 #       dirs, and `gh` is only asked to read. It runs on any host and also while
 #       paused, capped or locked (no Studio guard, no brakes).

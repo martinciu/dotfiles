@@ -3272,6 +3272,7 @@ for a in '' '[]' '"x"' '{"state":"OPEN"}' '{"state":"OPEN","labels":"factory:ret
 done
 jan_owed "$L_RETRY"; echo 1 >"$SHIM/issue-state.rc"; qff_janitor
 assert_eq "$(ghc "issue edit")|$(jowed)" "0|factory:needs-you" "janitor owed: gh answers and fails -> the answer isn't trusted (no edit, still owed)"
+assert_contains "$(flog)" "$JOW hand-over labels unreadable, retried next pass" "janitor owed: ... logged"
 
 # The add fails: factory:retry stays (the issue must not look unclaimed).
 jan_owed "$L_RETRY"; touch "$SHIM/add-label.factory:needs-you.fail"; qff_janitor
@@ -5416,6 +5417,17 @@ assert_eq "$(rec outcome)" "needs-you" "owed: the record stays needs-you"
 n_views=$(ghn "issue view 547"); run_cli
 assert_eq "$rc|$(ghn "issue view 547")|$(ghn "issue edit")" "0|$n_views|3" "owed: once finished, a later pass makes no call for the issue's labels"
 
+# A clean hand-over owes nothing: the record carries no marker, so the janitor
+# of a later pass never reads the issue's labels for it.
+cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 worktree="$T/gone"
+run_cli
+assert_eq "$rc|$(rec outcome)|$(rec owed)" "0|needs-you|" "owed, clean: a waiting-step hand-over whose labels all land -> nothing owed"
+LABELS_READ="issue view 547 -R martinciu/ccpulse --json state,labels"
+n_views=$(ghn "$LABELS_READ")
+assert_true "owed, clean: the pass read the issue's labels (the count below isn't vacuous)" test "$n_views" -ge 1
+set_search; run_cli
+assert_eq "$rc|$(ghn "$LABELS_READ")" "0|$n_views" "owed, clean: the next pass reads no labels for it"
+
 # The label lands, but factory:retry doesn't come off.
 cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 worktree="$T/gone"
 touch "$SHIM/remove-label.fail"; run_cli
@@ -5936,6 +5948,122 @@ assert_true "status: no lock taken or replaced" test "$(cat "$QFF_STATE_DIR/lock
 before=$(snap); direct=$(qff_status_json); drc=$?; after=$(snap)
 assert_eq "$drc:$(jq -c 'keys' <<<"$direct")" '0:["agent","last_pass","now","paused","paused_reason","queue","quota","retry","running","today","waiting"]' "status lib: qff_status_json prints the same object"
 assert_eq "$after" "$before" "status lib: ... and, without QFF_NO_LOG, still writes no log line (the queue walk logs its skips)"
+
+# A hand-over that still owes its label (#490): a waiting retry went to the
+# owner, but factory:needs-you isn't on its issue yet, so no label search finds
+# it. Its run record says owed=factory:needs-you, and status lists it from the
+# record alone: no gh call, nothing written. The records made here are deleted
+# at the end of the block (later cases count the waiting rows).
+gh_lines() { wc -l <"$SHIM/gh.log" | tr -d ' '; }   # gh calls so far
+RUNS="$QFF_STATE_DIR/runs"
+n0=$(gh_lines); run_cli status --json; n1=$(gh_lines); STATUS_GH=$((n1 - n0))   # what a status run asks gh for, no owed record yet
+assert_eq "$(sj '.waiting[0]')" \
+  '{"repo":"martinciu/gruppo","issue":548,"title":"handed over","url":"https://github.com/martinciu/gruppo/issues/548","label":"factory:needs-you","tmux_session":"gruppo/548","label_owed":false}' \
+  "status: a row a label search returned is {repo, issue, title, url, label, tmux_session, label_owed}"
+assert_eq "$(sj '[.waiting[].label_owed]')" "[false,false]" "status: ... label_owed false on every searched row"
+qff_record_write martinciu/ccpulse 601 project=ccpulse branch=601 outcome=needs-you owed=factory:needs-you
+before=$(snap); n0=$(gh_lines); run_cli status --json; n1=$(gh_lines); after=$(snap)
+assert_eq "$rc" "0" "status: an owed hand-over in the records -> exit 0"
+assert_eq "$(sj '.waiting[] | select(.issue == 601)')" \
+  '{"repo":"martinciu/ccpulse","issue":601,"title":null,"url":"https://github.com/martinciu/ccpulse/issues/601","label":"factory:needs-you","tmux_session":null,"label_owed":true}' \
+  "status: an owed hand-over is listed from its record"
+assert_eq "$(sj '[.waiting[].issue]')" "[548,9,601]" "status: ... after the searched rows"
+assert_eq "$(sj '[.waiting[] | select(.issue == 548) | .label_owed]')" "[false]" "status: a row the search found says label_owed false"
+assert_eq "$((n1 - n0))" "$STATUS_GH" "status: an owed row costs no gh call"
+assert_not_contains "$(logf gh.log)" "issue view 601" "status: no gh call for an owed row"
+assert_eq "$after" "$before" "status: an owed record is read, never written (logs and state dir byte-identical)"
+assert_eq "$(grep -cE '^(issue edit|issue comment|issue close|label create|pr merge)' "$SHIM/gh.log")" "0" "status: ... no gh write call"
+before=$(snap); direct=$(qff_status_json); drc=$?; after=$(snap)
+assert_eq "$drc:$(jq -c '[.waiting[].issue]' <<<"$direct")" "0:[548,9,601]" "status lib: qff_status_json lists the owed row too"
+assert_eq "$after" "$before" "status lib: ... and writes no log line for it"
+run_cli status
+assert_contains "$out" "Waiting for you (3):" "status text: the owed row counts under Waiting for you"
+assert_contains "$out" "factory:needs-you  martinciu/ccpulse#601  (label not on yet)" "status text: an owed row says the label isn't on yet"
+assert_not_contains "$(grep -F '#601' <<<"$out")" "null" "status text: no literal null on that line"
+assert_eq "$(grep -F '#601' <<<"$out")" "  factory:needs-you  martinciu/ccpulse#601  (label not on yet)" "status text: ... the whole line, no tmux chip without a session"
+
+# tmux_session is worked out as for a searched row.
+printf 'gruppo/548\nccpulse/601\n' >"$SHIM/tmux-sessions"; run_cli status --json
+assert_eq "$(sj '.waiting[] | select(.issue == 601) | .tmux_session')" '"ccpulse/601"' "status: an owed row's session is <project>/<branch> of its record when tmux has it"
+run_cli status
+assert_eq "$(grep -F '#601' <<<"$out")" "  factory:needs-you  martinciu/ccpulse#601  (label not on yet)  [tmux ccpulse/601]" "status text: ... and the line ends [tmux <name>]"
+echo denied >"$SHIM/tmux-server"; run_cli status --json
+assert_eq "$rc:$(sj '.waiting[] | select(.issue == 601) | .tmux_session')" "0:null" "status: a tmux error -> an owed row's tmux_session null, not a failure"
+rm -f "${SHIM:?}/tmux-server"; echo "gruppo/548" >"$SHIM/tmux-sessions"
+
+# The record of an issue the search found: listed once, as the search's row.
+qff_record_write martinciu/gruppo 548 owed=factory:needs-you; run_cli status --json
+assert_eq "$(sj '[.waiting[] | select(.issue == 548) | .label_owed]')" "[false]" "status: owed on an issue the search found -> that issue once, label_owed false"
+assert_eq "$(sj '[.waiting[].issue]')" "[548,9,601]" "status: ... and no other row"
+qff_record_write martinciu/gruppo 548 owed=
+# Same number, other repo: another issue.
+qff_record_write martinciu/ccpulse 548 project=ccpulse branch=548 outcome=needs-you owed=factory:needs-you; run_cli status --json
+assert_eq "$(sj '[.waiting[] | select(.issue == 548) | [.repo, .label_owed]]')" '[["martinciu/gruppo",false],["martinciu/ccpulse",true]]' \
+  "status: the same issue number in another repo is its own row"
+qff_record_delete martinciu/ccpulse 548
+
+# Not listed: owed at another outcome, a needs-you record that owes nothing or never said.
+for oc in retry running ready merged; do
+  qff_record_write martinciu/ccpulse 602 outcome="$oc" attempts=1 retry_at=$((RAT + 600)) owed=factory:needs-you; run_cli status --json
+  assert_eq "$rc:$(sj '[.waiting[].issue]')" "0:[548,9,601]" "status: owed on a record at outcome '$oc' -> not listed"
+done
+qff_record_write martinciu/ccpulse 602 outcome=needs-you owed=; run_cli status --json
+assert_eq "$rc:$(sj '[.waiting[].issue]')" "0:[548,9,601]" "status: a needs-you record that owes nothing -> not listed"
+qff_record_delete martinciu/ccpulse 602; qff_record_write martinciu/ccpulse 602 project=ccpulse branch=602 outcome=needs-you; run_cli status --json
+assert_eq "$rc:$(sj '[.waiting[].issue]')" "0:[548,9,601]" "status: a needs-you record without an owed field -> not listed"
+qff_record_delete martinciu/ccpulse 602
+
+# Odd records: skipped in silence (an unreadable file, not an object, a bad repo
+# or number) or listed without a session (a project or branch with a colon, or
+# empty). Status never fails over one.
+i=0
+for odd in \
+  '{"repo":"martinciu/ccpulse","n":"611","outcome":"needs-you","owed":"factory:needs-you"' \
+  '"factory:needs-you"' \
+  '{"repo":"martinciu/..","n":"612","outcome":"needs-you","owed":"factory:needs-you"}' \
+  '{"repo":"a b/c","n":"612","outcome":"needs-you","owed":"factory:needs-you"}' \
+  '{"repo":"martinciu/ccpulse","n":"6x","outcome":"needs-you","owed":"factory:needs-you"}' \
+  '{"repo":"martinciu/ccpulse","n":"","outcome":"needs-you","owed":"factory:needs-you"}' \
+  '{"repo":"martinciu/ccpulse","outcome":"needs-you","owed":"factory:needs-you"}' \
+  '{"repo":["martinciu/ccpulse"],"n":{},"outcome":"needs-you","owed":"factory:needs-you"}' \
+  '{"repo":"martinciu/ccpulse","n":"99999999999999999999","outcome":"needs-you","owed":"factory:needs-you"}'; do
+  i=$((i + 1)); printf '%s' "$odd" >"$RUNS/odd-$i.json"
+done
+printf '%s' '{"repo":"martinciu/ccpulse","n":"615","outcome":"needs-you","owed":"factory:needs-you"}' >"$RUNS/odd-unreadable.json"
+chmod 000 "$RUNS/odd-unreadable.json"
+printf '%s' '{"repo":"martinciu/ccpulse","n":"0609","outcome":"needs-you","owed":"factory:needs-you"}' >"$RUNS/odd-leading-zero.json"
+qff_record_write martinciu/ccpulse 613 project=a:b branch=c:d outcome=needs-you owed=factory:needs-you
+qff_record_write martinciu/ccpulse 614 project= branch= outcome=needs-you owed=factory:needs-you
+run_cli status --json
+assert_eq "$rc" "0" "status: odd run records beside owed ones -> exit 0"
+assert_eq "$(sj '[.waiting[] | select(.label_owed) | .issue] | sort')" "[601,609,613,614]" "status: ... only the good rows are listed (a leading zero reads as decimal)"
+assert_eq "$(sj '[.waiting[] | has("label_owed")] | all')" "true" "status: ... label_owed on every row"
+assert_eq "$(sj '[.waiting[] | select(.issue == 613 or .issue == 614) | .tmux_session]')" "[null,null]" "status: a project or branch with a colon, or an empty one -> tmux_session null"
+assert_eq "$(sj '.waiting[] | select(.issue == 609) | .url')" '"https://github.com/martinciu/ccpulse/issues/609"' "status: a number with a leading zero gives a plain issue url"
+run_cli status
+assert_eq "$rc" "0" "status text: odd run records -> exit 0"
+assert_contains "$out" "Waiting for you (6):" "status text: ... the same good rows"
+assert_not_contains "$(sed -n '/^Waiting for you/,/^Queue/p' <<<"$out")" "null" "status text: ... and no literal null among them"
+run_cli_bare status --json
+assert_eq "$rc:$(sj '.waiting[] | select(.issue == 601) | .label_owed')" "0:true" "status: an owed row in a bare env (no locale variable) -> exit 0, the row is there"
+chmod 644 "$RUNS/odd-unreadable.json"
+rm -f "$RUNS"/odd-*.json; qff_record_delete martinciu/ccpulse 613; qff_record_delete martinciu/ccpulse 614
+
+# A failing search still fails status, owed records or not.
+touch "$SHIM/needs-you.fail"; run_cli status --json
+assert_eq "$rc:$out" "1:" "status: the needs-you search failing with an owed record -> exit 1, nothing on stdout"
+assert_contains "$(cat "$SHIM/cli.err")" "waiting" "status: ... naming waiting"
+rm -f "${SHIM:?}/needs-you.fail"
+
+# No owed record and no search hit: waiting is [], not null and not missing.
+qff_record_delete martinciu/ccpulse 601
+echo '[]' >"$SHIM/needs-you.json"; echo '[]' >"$SHIM/ready.json"; run_cli status --json
+assert_eq "$rc:$(sj '.waiting')" "0:[]" "status: nothing waiting -> waiting is []"
+run_cli status
+assert_contains "$out" "Waiting for you (0):" "status text: nothing waiting -> a zero count"
+assert_contains "$out" "  nothing" "status text: ... and 'nothing'"
+jq -nc '[{repository:{nameWithOwner:"martinciu/gruppo"}, number:548, title:"handed over", url:"https://github.com/martinciu/gruppo/issues/548"}]' >"$SHIM/needs-you.json"
+jq -nc '[{repository:{nameWithOwner:"martinciu/gruppo"}, number:9, title:"ready to merge", url:"https://github.com/martinciu/gruppo/pull/9"}]' >"$SHIM/ready.json"
 
 # Agent
 touch "$SHIM/launchctl.loaded"; echo 3 >"$SHIM/launchctl.lastexit"

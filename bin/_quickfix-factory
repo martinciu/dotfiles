@@ -1956,12 +1956,27 @@ _qff_running_json() {
 
 # The issues waiting for the owner, a JSON array: the open ones labelled
 # factory:needs-you, then factory:ready, each {repo, issue, title, url, label,
-# tmux_session}. tmux_session is "<project>/<branch>" of the issue's run record
-# when that tmux session exists, else null (also when tmux errs). rc 1 when a
+# tmux_session, label_owed}. tmux_session is "<project>/<branch>" of the issue's
+# run record when that tmux session exists, else null (also when tmux errs).
+# label_owed is false on these rows: a label search returned them. rc 1 when a
 # search fails or answers something that is not a list.
+# After those come the hand-overs whose label is still owed (#490): one row per
+# run record whose outcome is needs-you and whose owed is factory:needs-you (a
+# waiting retry went to the owner, but factory:needs-you isn't on its issue yet,
+# so no search finds it; the janitor of a later pass finishes it), unless a
+# searched row already has that repo and issue:
+#   {repo, issue, title: null, url, label: "factory:needs-you", tmux_session,
+#    label_owed: true}
+# The record has no title, and the url is built from its repo and number;
+# tmux_session is worked out as for a searched row. These rows come from the
+# run records alone: no gh call, nothing logged or written. A record that
+# can't be used is skipped in silence and never fails the answer: an
+# unreadable file, one that isn't a JSON object, a repo that isn't a plain
+# slug, an issue number that isn't 1 to 15 digits (read as decimal: a leading
+# zero is no octal). A project or branch with no such session gives null.
 _qff_waiting_json() {
-  local label raw entries line repo n project branch name row live
-  local -a rows=()
+  local label raw entries line repo n project branch name row live f seen=$'\n'
+  local -a rows=() v
   for label in factory:needs-you factory:ready; do
     raw=$(gh search issues --owner "$QFF_OWNER" --label "$label" --state open \
       --json repository,number,title,url --limit 100 2>/dev/null </dev/null) || return 1
@@ -1985,10 +2000,42 @@ _qff_waiting_json() {
           name="$project/$branch"
         fi
       fi
-      row=$(jq -c --arg s "$name" '. + {tmux_session: (if $s == "" then null else $s end)}' <<<"$line") \
+      row=$(jq -c --arg s "$name" \
+        '. + {tmux_session: (if $s == "" then null else $s end), label_owed: false}' <<<"$line") \
         || return 1
       rows+=("$row")
+      seen+="$repo#$n"$'\n'
     done <<<"$entries"
+  done
+  # The owed hand-overs, from the run records (the pattern of qff_retry_pending:
+  # one jq per file, a sentinel line, every failure a skip).
+  for f in "$QFF_STATE_DIR"/runs/*.json; do
+    if [[ ! -f $f ]]; then continue; fi
+    raw=$(jq -r 'if type != "object" then error("not an object") else
+        if (.outcome | tostring) == "needs-you" and (.owed | tostring) == "factory:needs-you" then
+          [.repo, .n, .project, .branch]
+          | map(if . == null then "" else tostring end | gsub("[[:cntrl:]]"; " "))
+          | (.[], ".")
+        else empty end end' "$f" 2>/dev/null </dev/null) || continue
+    if [[ -z $raw ]]; then continue; fi
+    mapfile -t v <<<"$raw"
+    if ((${#v[@]} != 5)) || [[ ${v[4]} != . ]]; then continue; fi
+    repo=${v[0]} n=${v[1]} project=${v[2]} branch=${v[3]}
+    if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]{1,15}$ ]]; then continue; fi
+    n=$((10#$n))
+    if [[ $seen == *$'\n'"$repo#$n"$'\n'* ]]; then continue; fi
+    name=""
+    if [[ -n $project && -n $branch ]]; then
+      if live=$(_qff_tmux_session "$project/$branch") && [[ $live == present ]]; then
+        name="$project/$branch"
+      fi
+    fi
+    row=$(jq -nc --arg repo "$repo" --arg n "$n" --arg s "$name" \
+      '{repo: $repo, issue: ($n | tonumber), title: null,
+        url: "https://github.com/\($repo)/issues/\($n)", label: "factory:needs-you",
+        tmux_session: (if $s == "" then null else $s end), label_owed: true}') || continue
+    rows+=("$row")
+    seen+="$repo#$n"$'\n'
   done
   if ((${#rows[@]} == 0)); then echo '[]'; return 0; fi
   printf '%s\n' "${rows[@]}" | jq -sc '.'
@@ -2034,6 +2081,11 @@ _qff_last_pass_json() (
 # refresh its own cache). rc 1, one line on stderr naming the source and nothing
 # on stdout, when a source can't be read: runs.log, factory.log, a waiting
 # search, the queue.
+# waiting is _qff_waiting_json's list: the issues a label search returned
+# (factory:needs-you, then factory:ready), then the hand-overs whose
+# factory:needs-you label is still owed, from the run records (#490), each
+# {repo, issue, title, url, label, tmux_session, label_owed}; label_owed is true
+# only on those, and their title is null.
 # paused_reason is the pause file's first line (control characters become
 # spaces), null without a file or with an empty first line (an owner's touch).
 # retry is null, or the earliest waiting `retry` record (qff_retry_pending), from
@@ -2114,7 +2166,8 @@ qff_status_json() {
 # reasons are other people's text: control characters become spaces, so nothing
 # in them can drive the terminal. It also reads QFF_DAILY_CAP: cap is null in
 # the JSON both for no cap (empty) and for an invalid value, and the Today line
-# tells them apart.
+# tells them apart. A waiting row whose label is still owed has no title: that
+# line says "(label not on yet)" in its place.
 qff_status_text() {
   jq -r --arg cap_knob "$QFF_DAILY_CAP" '
     . as $top |
@@ -2152,7 +2205,7 @@ qff_status_text() {
     "",
     "Waiting for you (\(.waiting | length)):",
     (if (.waiting | length) == 0 then "  nothing" else
-       .waiting[] | "  \(.label | clean)  \(issue)  \(.title | clean)"
+       .waiting[] | "  \(.label | clean)  \(issue)  \(if .label_owed == true then "(label not on yet)" else (.title | clean) end)"
                     + (if .tmux_session == null then "" else "  [tmux \(.tmux_session | clean)]" end) end),
     "",
     "Queue (\(.queue | length))\(if .retry == null then "" else " — on hold while a retry waits" end):",
