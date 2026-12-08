@@ -154,14 +154,17 @@
 #   qff_recover_orphans            factory:working issues of a dead pass →
 #                                  needs-you (already factory:merged: only
 #                                  factory:working comes off); the factory's own
-#                                  lock comes off before factory:working does
-#                                  (a recorded retry keeps it); rc 2 when the
+#                                  locks (the issue's, and the PR's the record
+#                                  marks) come off before factory:working does
+#                                  (a recorded retry keeps both); rc 2 when the
 #                                  search failed
 #   qff_merge_gate <owner/repo> <n> <pr> <worktree> <branch> <started> <result_text>
 #                                  rc 0 + the verified head oid on stdout (pass
 #                                  it to qff_merge); else rc 1 + the first failure
 #                                  (the issue itself is re-read first: still open,
-#                                  a claimed quick-fix, not handed off)
+#                                  a claimed quick-fix, not handed off; before
+#                                  the PR's thread, what the watcher found on it
+#                                  and qff_pr_lock_reason)
 #   qff_hold_reason <owner/repo> <pr>
 #                                  rc 0 silent: nothing holds the PR; rc 1 +
 #                                  reason: a changed path is on the base
@@ -176,8 +179,9 @@
 #                                  else ran)
 #   qff_janitor                    clean up after issues the owner took over
 #                                  once their PR is merged; first retries a lock
-#                                  a record still says is the factory's (a dead
-#                                  pass's closed issue, a failed unlock), then
+#                                  a record still says is the factory's, the
+#                                  issue's (locked=1) or a PR's (pr_locked): a dead
+#                                  pass's closed issue, a failed unlock; then
 #                                  finishes the labels of a hand-over a record
 #                                  says still owes one (owed); always rc 0
 #   qff_status_json                the factory's state right now as one JSON object
@@ -214,7 +218,9 @@
 #   • qff_comment_reason, qff_edit_reason, qff_pr_comment_reason,
 #     qff_pr_lock_reason, qff_skip_reason, qff_lock_reason, qff_issue_lock and
 #     qff_pr_lock share one contract: rc 0 and silent when clean, else rc 1 and
-#     the reason on stdout.
+#     the reason on stdout; so do the knob checks (qff_retry_knobs_reason,
+#     qff_pr_knobs_reason, qff_quota_knobs_reason) and the watcher's finding
+#     (_qff_pr_finding_reason, which the CLI's trust checks ask too).
 #     qff_merge_gate is the same on failure, but on success prints the head
 #     oid it verified. Call them as `if ! out=$(qff_…); then …` — never
 #     `if out=$(…)`.
@@ -1523,10 +1529,11 @@ qff_pr_find() {
 
 # One round of the watcher for the claim <owner/repo>#<n> on <branch>, for
 # qff_pr_watch_round and qff_pr_watch (both have checked <owner/repo> and <n>).
-# rc 0: done, the claim's PR is locked, read and in the record. rc 1: not yet,
-# with the cause in the caller's variable watch_why (bash's dynamic scope).
-# Nothing is printed or logged here, so the loop can log a cause once instead
-# of at every round.
+# rc 0: done, the record names the claim's PR: this round locked it (or found
+# it locked), read it and recorded it, or `pr` was there already (step 1, which
+# proves no lock). rc 1: not yet, with the cause in the caller's variable
+# watch_why (bash's dynamic scope). Nothing is printed or logged here, so the
+# loop can log a cause once instead of at every round.
 #
 # The steps, each of them safe to repeat:
 #   1. The record already has `pr` → done, nothing is called (step 6 says
@@ -1549,19 +1556,24 @@ qff_pr_find() {
 #   6. pr=<found>, written last: a round that was cut short leaves no `pr`,
 #      so the next one takes it up again. The reverse does not hold: `pr` in
 #      the record is no proof that a round locked that PR. The pass writes it
-#      too (judge_run, once gh shows the PR the run named is this run's), and
-#      a resume reads it back. A round then does nothing (step 1), and the
-#      lock check (qff_pr_lock_reason) refuses that PR afterwards: a PR
-#      nobody locked in time is refused, which is the intended outcome.
+#      too (judge_run, once gh shows the PR the run named is this run's; the
+#      lookup before a resume), and a resume reads it back. A round then does
+#      nothing (step 1), and the lock check (qff_pr_lock_reason, asked by the
+#      pass's trust checks and by the merge gate; public repos only) refuses
+#      that PR afterwards: a PR nobody locked in time is refused, which is
+#      the intended outcome.
 #
 # Everything that writes (the unlock, the lock, the record) runs in this shell,
-# never inside $(…): the loop is killed the moment the run returns, and a kill
-# takes only the loop's own shell. A command substitution would live on and
-# finish its steps alone, against a record the pass writes again by then
-# (which is why the reason qff_pr_lock prints is not captured). Killed here,
-# the loop leaves at most the one command that was running: a gh call that
-# still lands, an `mv` that still replaces the record, or a temp file beside
-# the record that nothing reads. What only reads (the record, the lookup, the
+# never inside $(…): the loop is ended the moment the run returns. The pass
+# signals the loop's whole process group (the CLI's watch_stop), and falls
+# back to the loop's own shell when the group can't be signalled. In that
+# case, and for any caller that kills only the shell, a command substitution
+# would live on and finish its steps alone, against a record the pass writes
+# again by then (which is why the reason qff_pr_lock prints is not captured).
+# Ended here, the loop leaves at most the one command that was running, when
+# the signal came too late for it: a gh call that still lands, an `mv` that
+# still replaces the record, or a temp file beside the record that nothing
+# reads. What only reads (the record, the lookup, the
 # thread) may stay in $(…): left behind, it finishes reading and changes
 # nothing. Whatever a kill leaves, the next round takes up from the record and
 # from GitHub's state.

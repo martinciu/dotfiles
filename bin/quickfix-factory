@@ -6,7 +6,8 @@
 #       One pass (launchd starts one every 10 min), on the Studio only:
 #         1. brakes: the pause file, the daily cap when QFF_DAILY_CAP sets one
 #            (none by default; a bad QFF_DAILY_CAP, QFF_TIMEOUT,
-#            QFF_RETRY_DELAYS, QFF_INFRA_DENIALS or QFF_RETRY_MISSES: exit 1),
+#            QFF_RETRY_DELAYS, QFF_INFRA_DENIALS, QFF_RETRY_MISSES,
+#            QFF_PR_LOCK_MAX_GAP or QFF_PR_WATCH_*: exit 1),
 #            the pass lock; then every tool the pass needs must be on PATH
 #            (ccpulse is not one);
 #         2. orphan recovery, then the janitor (the pass ends here, exit 1,
@@ -16,23 +17,28 @@
 #            --issue naming another issue is refused (exit 0), naming it
 #            makes it due now; the issue is re-read (unreadable: a miss);
 #            closed or factory:retry removed → the retry is dropped (record
-#            needs-you, the issue unlocked, a summary line), then the next
-#            waiting retry, or step 4 once none waits; still
+#            needs-you, the issue and its PR unlocked, a summary line), then
+#            the next waiting retry, or step 4 once none waits; still
 #            factory:working → left to orphan recovery (exit 0); a record it
 #            can't resume from or a worktree that is gone → factory:needs-you;
 #            before its time → one cooldown line, exit 0; then the quota check
-#            (step 5) and the trust checks of step 8 (the issue confirmed
-#            still locked first, never locked again: an issue unlocked during
-#            the wait goes to the owner), the PR an earlier attempt recorded
-#            included (untrusted → factory:needs-you), the
+#            (step 5); a record that names no PR gets one lookup of the
+#            claim's PR by its branch (public repos; it can't be told: a
+#            miss; a PR found is recorded, never locked now); then the trust
+#            checks of step 8 (the issue confirmed still locked first, never
+#            locked again: an issue unlocked during the wait goes to the
+#            owner), the PR an earlier attempt recorded or the lookup found
+#            included (untrusted, or not locked in time and ever since →
+#            factory:needs-you), the
 #            re-claim (the labels checked first, as for a fresh claim:
 #            unavailable → a miss; factory:working on, factory:retry off, a
 #            runs.log `resume` line, never a cap slot; factory:working can't
 #            be added → a miss; the `resume` line can't be written →
 #            factory:needs-you, exit 1) and claude -p --resume <session>
 #            "/mc:factory <n> resume" in the claim's worktree, under the
-#            alarm, judged and handed off as in steps 8-10. A miss is counted
-#            in the run record and ends the pass, exit 1, the retry still
+#            alarm, with the PR watcher of step 7 beside it when the claim
+#            has no PR yet, judged and handed off as in steps 8-10. A miss is
+#            counted in the run record and ends the pass, exit 1, the retry still
 #            waiting; QFF_RETRY_MISSES misses in a row (default 3) end the
 #            wait instead: factory:needs-you ("retry given up: …"), exit 1.
 #            The count starts over when a pass reaches the cooldown line or
@@ -48,25 +54,47 @@
 #            "pass: <reason> — skipping <repo>#<n>" line);
 #         6. claim it (factory:working) and open its run record, the retry
 #            ladder starting over (when it can't be written: factory:needs-you,
-#            no run, exit 1), then the issue's conversation is locked and its
+#            no run, exit 1; a PR lock an earlier claim's record still names
+#            comes off first, a failure logged and notified, never fatal),
+#            then the issue's conversation is locked and its
 #            comments and edit history are checked once more with the lock on
 #            (a failed lock, or untrusted input: factory:needs-you, no run),
 #            then bead + branch (issue_prepare), the primary checkout
 #            fast-forwarded (a new branch only; a failed pull is logged, never
 #            fatal) and the worktree;
-#         7. claude -p "/mc:factory <n>" in the worktree, under an alarm;
+#         7. claude -p "/mc:factory <n>" in the worktree, under an alarm, and
+#            beside it (public repos) the PR watcher: a background loop that
+#            finds the PR the run opens by the claim's branch (every
+#            QFF_PR_WATCH_TICK s right after a push shows on the branch,
+#            every QFF_PR_WATCH_PUSHED s while it has a remote ref, every
+#            QFF_PR_WATCH_SLOW s before that), locks its conversation, reads
+#            its thread once under the lock and records all three in the run
+#            record (pr_locked before the lock is set, what it read that
+#            can't be trusted as pr_finding, pr last). The loop is stopped
+#            the moment the run returns, with whatever it had running, and
+#            the pass does one more round itself; it can't fail the pass;
 #         8. the issue is confirmed still locked (issue unlocked / lock
 #            unavailable → factory:needs-you), then its comments and edit
-#            history, and (public repos) the comments and reviews on the run's
-#            verified PR, are checked again: input from anyone untrusted since
-#            the claim → factory:needs-you, whatever the run said; then an
+#            history are checked again, then what the watcher read on the
+#            claim's PR under its lock (pr_finding: seen once stays seen,
+#            also when the comment is gone again), and, for the claim's PR
+#            (the run's verified one, or the one the watcher recorded; public
+#            repos), its lock by GitHub's own history (locked now, within
+#            QFF_PR_LOCK_MAX_GAP s of the PR's creation, never unlocked: PR
+#            unlocked / PR locked late (<N> s) / PR lock lifted / PR lock
+#            unavailable) and its comments and reviews as they are now:
+#            input from anyone untrusted since the claim, or a PR whose lock
+#            can't vouch for its thread → factory:needs-you, whatever the
+#            run said; then an
 #            infrastructure failure (an API error, actions auto mode couldn't
 #            check, a Manual-mode start) → factory:retry, no comment, no tmux:
 #            the issue waits out a cooldown (QFF_RETRY_DELAYS) for step 3,
-#            and stays locked while it waits (a retry hand-off never
-#            unlocks); the failure that ends the ladder pauses the factory
+#            and stays locked while it waits, its PR too (a retry hand-off
+#            never unlocks); the failure that ends the ladder pauses the factory
 #            (unless a pause file is there already) and notifies once;
-#         9. merge-ready → the merge gate, then the hold: a PR that passes the
+#         9. merge-ready → the merge gate (it asks step 8's questions again,
+#            the watcher's finding and the PR's lock included), then the
+#            hold: a PR that passes the
 #            gate but touches a path on .quickfix-factory-hold (the repo's
 #            own list, read from the PR's base branch) needs a step after the
 #            merge that only the owner runs → factory:ready, the reason naming
@@ -77,15 +105,18 @@
 #            paused) → factory:ready; anything else → factory:needs-you. Both
 #            hand-offs leave one issue comment (the reason and the PR link),
 #            open a tmux session resuming the run and notify;
-#        10. the factory's lock comes off first, when the claim ends for good
+#        10. the factory's locks come off first, the issue's and the PR's (only
+#            the PR the record's pr_locked names: one the factory found
+#            locked is never unlocked), when the claim ends for good
 #            (merged, handed to the owner, a waiting retry dropped in step 3),
-#            never at a retry hand-off (the issue stays locked while a retry
-#            waits): a failed unlock keeps factory:working for the next pass
+#            never at a retry hand-off (both stay locked while a retry
+#            waits); both are tried even when one fails, and a failed unlock
+#            of either keeps factory:working for the next pass
 #            (a waiting retry handed over before its re-claim holds
 #            factory:retry, which comes off all the same, and a dropped one
 #            has no label touched: at both the failure is only logged, and
-#            the record keeps locked=1 for the janitor); after a merge it is
-#            only logged and notified; then factory:working comes off (so a
+#            the record keeps locked=1 or pr_locked for the janitor); after a
+#            merge it is only logged and notified; then factory:working comes off (so a
 #            claimed issue ends with exactly one of factory:needs-you /
 #            factory:ready / factory:merged / factory:retry), and one summary
 #            line goes to factory.log. A waiting retry handed over before its
@@ -130,7 +161,7 @@
 # 1 the factory itself failed (a bad QFF_* knob, a failed orphan search or
 # queue search, a quota check that can't read ccpulse, a run record that
 # can't be written, a waiting retry's issue that can't be re-read or
-# re-claimed (each such pass is a miss; the QFF_RETRY_MISSES-th in a row hands
+# re-claimed, or whose PR can't be looked up (each such pass is a miss; the QFF_RETRY_MISSES-th in a row hands
 # the issue to the owner and still exits 1), ...);
 # 2 usage. `install` exits 1 while a pass holds the lock. `status` and `report`
 # exit 0 ok, 1 when a source they need can't be read (one line on stderr, nothing
