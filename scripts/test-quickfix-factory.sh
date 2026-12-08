@@ -6026,7 +6026,9 @@ for odd in \
   '{"repo":"martinciu/ccpulse","n":"","outcome":"needs-you","owed":"factory:needs-you"}' \
   '{"repo":"martinciu/ccpulse","outcome":"needs-you","owed":"factory:needs-you"}' \
   '{"repo":["martinciu/ccpulse"],"n":{},"outcome":"needs-you","owed":"factory:needs-you"}' \
-  '{"repo":"martinciu/ccpulse","n":"99999999999999999999","outcome":"needs-you","owed":"factory:needs-you"}'; do
+  '{"repo":"martinciu/ccpulse","n":"99999999999999999999","outcome":"needs-you","owed":"factory:needs-you"}' \
+  '{"repo":"martinciu/ccpulse","n":"0","outcome":"needs-you","owed":"factory:needs-you"}' \
+  '{"repo":"martinciu/ccpulse","n":"00","outcome":"needs-you","owed":"factory:needs-you"}'; do
   i=$((i + 1)); printf '%s' "$odd" >"$RUNS/odd-$i.json"
 done
 printf '%s' '{"repo":"martinciu/ccpulse","n":"615","outcome":"needs-you","owed":"factory:needs-you"}' >"$RUNS/odd-unreadable.json"

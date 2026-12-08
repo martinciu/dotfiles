@@ -1954,6 +1954,20 @@ _qff_running_json() {
       elapsed_minutes: ((($now - $started) / 60) | floor), session_id, branch, worktree}' <<<"$best"
 }
 
+# The tmux session of an issue's run record, for a waiting row: prints
+# "<project>/<branch>" when both are non-empty and that session exists, else
+# nothing (also when tmux errs: an error is no session, never a failed status).
+# Always rc 0.
+_qff_session_name() {
+  local project="${1-}" branch="${2-}" live
+  if [[ -n $project && -n $branch ]]; then
+    if live=$(_qff_tmux_session "$project/$branch") && [[ $live == present ]]; then
+      printf '%s' "$project/$branch"
+    fi
+  fi
+  return 0
+}
+
 # The issues waiting for the owner, a JSON array: the open ones labelled
 # factory:needs-you, then factory:ready, each {repo, issue, title, url, label,
 # tmux_session, label_owed}. tmux_session is "<project>/<branch>" of the issue's
@@ -1972,10 +1986,10 @@ _qff_running_json() {
 # run records alone: no gh call, nothing logged or written. A record that
 # can't be used is skipped in silence and never fails the answer: an
 # unreadable file, one that isn't a JSON object, a repo that isn't a plain
-# slug, an issue number that isn't 1 to 15 digits (read as decimal: a leading
-# zero is no octal). A project or branch with no such session gives null.
+# slug, an issue number that isn't 1 to 15 digits or is 0 (read as decimal: a
+# leading zero is no octal). A project or branch with no such session gives null.
 _qff_waiting_json() {
-  local label raw entries line repo n project branch name row live f seen=$'\n'
+  local label raw entries line repo n project branch name row f seen=$'\n'
   local -a rows=() v
   for label in factory:needs-you factory:ready; do
     raw=$(gh search issues --owner "$QFF_OWNER" --label "$label" --state open \
@@ -1994,12 +2008,7 @@ _qff_waiting_json() {
       n=$(jq -r '.issue | tostring' <<<"$line") || return 1
       project=$(qff_record_get "$repo" "$n" project) || project=""
       branch=$(qff_record_get "$repo" "$n" branch) || branch=""
-      name=""
-      if [[ -n $project && -n $branch ]]; then
-        if live=$(_qff_tmux_session "$project/$branch") && [[ $live == present ]]; then
-          name="$project/$branch"
-        fi
-      fi
+      name=$(_qff_session_name "$project" "$branch")
       row=$(jq -c --arg s "$name" \
         '. + {tmux_session: (if $s == "" then null else $s end), label_owed: false}' <<<"$line") \
         || return 1
@@ -2023,13 +2032,9 @@ _qff_waiting_json() {
     repo=${v[0]} n=${v[1]} project=${v[2]} branch=${v[3]}
     if ! _qff_repo_ok "$repo" || [[ ! $n =~ ^[0-9]{1,15}$ ]]; then continue; fi
     n=$((10#$n))
+    if ((n == 0)); then continue; fi
     if [[ $seen == *$'\n'"$repo#$n"$'\n'* ]]; then continue; fi
-    name=""
-    if [[ -n $project && -n $branch ]]; then
-      if live=$(_qff_tmux_session "$project/$branch") && [[ $live == present ]]; then
-        name="$project/$branch"
-      fi
-    fi
+    name=$(_qff_session_name "$project" "$branch")
     row=$(jq -nc --arg repo "$repo" --arg n "$n" --arg s "$name" \
       '{repo: $repo, issue: ($n | tonumber), title: null,
         url: "https://github.com/\($repo)/issues/\($n)", label: "factory:needs-you",
