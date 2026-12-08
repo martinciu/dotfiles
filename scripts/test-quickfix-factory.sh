@@ -153,6 +153,11 @@ fi
 #                          repo-name.rc it answers, then exits with that rc)
 #        api repos/<repo>/actions/workflows --jq .total_count
 #                       → $SHIM/workflows-count, else 0 (workflows.fail)
+#        api "repos/<repo>/pulls?head=<owner>:<branch>&state=open&per_page=100"
+#                       (the PR lookup by head: exactly this query and no other
+#                       argument, anything else exits 99)
+#                       → $SHIM/pr-lookup.json as is, else [] (pr-lookup.fail);
+#                          set_pr_lookup writes a one-entry answer
 #        api repos/<repo>/pulls/<pr>/files --paginate (required)
 #                       → $SHIM/pr-files.json as is (several arrays = pages),
 #                          else one modified cmd/main.go; always a "hint:" line
@@ -318,6 +323,10 @@ case "$1 $2" in
                    esac
                    [ -e "$d/workflows.fail" ] && die "HTTP 404: Not Found"
                    if [ -f "$d/workflows-count" ]; then cat "$d/workflows-count"; else echo 0; fi ;;
+  "api repos/"*"/pulls?head="*"&state=open&per_page=100")
+                   [ "$#" -eq 2 ] || { echo "gh shim: unsupported args: $*" >&2; exit 99; }
+                   [ -e "$d/pr-lookup.fail" ] && die "HTTP 502"
+                   if [ -f "$d/pr-lookup.json" ]; then cat "$d/pr-lookup.json"; else echo '[]'; fi ;;
   "api repos/"*/pulls/*/files)
                    case $A in
                      *" --paginate "*) ;;
@@ -686,6 +695,16 @@ set_comments() {
 set_pr_thread() {
   local kind="$1" pr="$2"; shift 2
   jq -nc '$ARGS.positional | map({user:{login:.}, body:"x", state:"COMMENTED"})' --args "$@" >"$SHIM/$kind-$pr.json"
+}
+
+# set_pr_lookup <pr> [jq-filter] → what the PR lookup by head answers
+# (pr-lookup.json): one entry, the CLI world's PR as the REST list shows it
+# (open, head 547 of martinciu/ccpulse, by the owner, created now, unlocked).
+# The filter is applied to that entry and says what differs.
+set_pr_lookup() {
+  jq -nc --argjson n "$1" --arg c "$(date -u +%FT%TZ)" \
+    '[{number:$n, state:"open", locked:false, created_at:$c, user:{login:"martinciu"},
+       head:{ref:"547", repo:{full_name:"martinciu/ccpulse"}}} | '"${2:-.}"']' >"$SHIM/pr-lookup.json"
 }
 
 # pr_hist <pr> <created-ago-s> [<LockedEvent|UnlockedEvent> <ago-s>]… → the PR's
@@ -1750,7 +1769,8 @@ clear_fixtures() {
     "${SHIM:?}"/review-comments*.json "${SHIM:?}"/reviews*.json "${SHIM:?}/visibility" \
     "${SHIM:?}/ccpulse.json" "${SHIM:?}/ccpulse.out" "${SHIM:?}/ccpulse.sleep" "${SHIM:?}/ccpulse.fork" \
     "${SHIM:?}"/locked-* "${SHIM:?}"/*.noop "${SHIM:?}/rec-at-put.json" \
-    "${SHIM:?}"/pr-lock-*.json "${SHIM:?}"/pr-created-* "${SHIM:?}"/lock-events-*
+    "${SHIM:?}"/pr-lock-*.json "${SHIM:?}"/pr-created-* "${SHIM:?}"/lock-events-* \
+    "${SHIM:?}/pr-lookup.json"
 }
 # claimed_issue → the world's default live issue: open, a claimed quick-fix
 # (what the gate re-reads); per-issue issue-state-<n>.json still wins.
@@ -3276,6 +3296,30 @@ case $mode in
     qff_merge martinciu/ccpulse 547 12 "$co" 547-fix ccpulse-547 "$oid"; echo "merge-plain=ok"
     qff_janitor; echo "janitor-plain=ok"
     ;;
+  pr)
+    # The PR lock and the watcher, every call against a failing fixture.
+    if ! r=$(qff_pr_lock_reason martinciu/ccpulse 12); then echo "lock-reason-if=$r"; fi
+    r=$(qff_pr_lock_reason martinciu/ccpulse 12) || echo "lock-reason-or=$r"
+    if ! r=$(qff_pr_lock martinciu/ccpulse 547 12); then echo "pr-lock-if=$r"; fi
+    r=$(qff_pr_lock martinciu/ccpulse 547 12) || echo "pr-lock-or=$r"
+    qff_pr_unlock martinciu/ccpulse 547 || echo "pr-unlock-or=rc$?"
+    if ! qff_pr_unlock martinciu/ccpulse 547; then echo "pr-unlock-if=rc1"; fi
+    p=$(qff_pr_find martinciu/ccpulse 547) || echo "find-or=rc$?:[$p]"
+    if ! p=$(qff_pr_find martinciu/ccpulse 547); then echo "find-if=[$p]"; fi
+    qff_pr_watch_round martinciu/ccpulse 547 547 || echo "round-or=rc$?"
+    if ! qff_pr_watch_round martinciu/ccpulse 547 547; then echo "round-if=rc1"; fi
+    QFF_PR_WATCH_TICK=0.1 QFF_PR_WATCH_PUSHED=1 QFF_TIMEOUT=3
+    qff_pr_watch martinciu/ccpulse 547 547 "$gw" "$$"; echo "watch-plain=rc$?"
+    ;;
+  pr-ok)
+    # The same calls on their way through: the loop finds, locks, reads and records.
+    QFF_PR_WATCH_TICK=0.1 QFF_PR_WATCH_PUSHED=1 QFF_TIMEOUT=10
+    qff_pr_watch martinciu/ccpulse 547 547 "$gw" "$$"; echo "watch-plain=rc$?"
+    qff_pr_watch_round martinciu/ccpulse 547 547; echo "round-plain=ok"
+    p=$(qff_pr_find martinciu/ccpulse 547); echo "find=$p"
+    if ! r=$(qff_pr_lock_reason martinciu/ccpulse 12); then echo "lock-reason=$r"; else echo "lock-reason=clean"; fi
+    qff_pr_unlock martinciu/ccpulse 547; echo "pr-unlock-plain=ok"
+    ;;
 esac
 echo end
 CHILD
@@ -3326,6 +3370,31 @@ assert_contains "$out" "merge-plain=ok" "strict: merge survives failing cleanup 
 assert_contains "$out" "janitor-plain=ok" "strict: janitor survives failing steps in a plain call"
 assert_contains "$(logf wt.log)" "remove --yes --foreground --force-delete 547-fix" "strict: ... having reached wt remove"
 assert_contains "$out" "end" "strict: cleanup — the script survives"
+clear_fixtures
+
+# the PR lock and the watcher: lock check, lock, unlock, lookup, round and loop
+strict_pr_world() {   # a running claim without a PR, its branch pushed, PR 12 not locked
+  clear_fixtures; reset_logs
+  rm -rf "${QFF_STATE_DIR:?}"
+  qff_record_write martinciu/ccpulse 547 outcome=running branch=547
+  "$REAL_GIT_BIN" -C "$SW" update-ref refs/remotes/origin/547 HEAD
+  echo false >"$SHIM/locked-12"   # this world's default says locked (the issue's)
+}
+strict_pr_world
+touch "$SHIM/pr-lock.fail" "$SHIM/lock.fail" "$SHIM/unlock.fail" "$SHIM/pr-lookup.fail"
+out=$(run_strict_ops pr)
+assert_eq "$out" $'lock-reason-if=PR lock unavailable\nlock-reason-or=PR lock unavailable\npr-lock-if=PR lock failed\npr-lock-or=PR lock failed\npr-unlock-or=rc1\npr-unlock-if=rc1\nfind-or=rc1:[]\nfind-if=[]\nround-or=rc1\nround-if=rc1\nwatch-plain=rc0\nend' \
+  "strict: the PR lock check, lock, unlock, lookup and round against failing fixtures, under 'if ! r=\$(…)', '\$(…) || …' and a bare call guarded by ||; the loop in a plain call: each failure is read, the loop returns 0 at QFF_TIMEOUT, the script reaches its last line"
+assert_true "strict: ... the loop having run a failing round of its own" test "$(grep -c -- 'pulls?head=' "$SHIM/gh.log")" -ge 5
+strict_pr_world
+set_pr_lookup 12; touch "$SHIM/reviews.fail"
+out=$(run_strict_ops pr-ok)
+assert_eq "$out" $'watch-plain=rc0\nround-plain=ok\nfind=12\nlock-reason=clean\npr-unlock-plain=ok\nend' \
+  "strict: the loop, a round, the lookup, the lock check and the unlock on their way through, in plain calls"
+assert_eq "$(qff_record_get martinciu/ccpulse 547 pr)|$(qff_record_get martinciu/ccpulse 547 pr_finding)|$(cat "$SHIM/locked-12")" \
+  "12|PR comments unavailable|false" "strict: ... the PR was found, locked, read (a finding) and recorded, then unlocked"
+"$REAL_GIT_BIN" -C "$SW" update-ref -d refs/remotes/origin/547
+rm -rf "${QFF_STATE_DIR:?}"
 clear_fixtures
 
 # ─── section: the CLI (bin/quickfix-factory) ──
@@ -7082,6 +7151,405 @@ pworld; echo true >"$SHIM/locked-12"; qff_record_write $LR 547 pr_locked=12; tou
 out=$(PATH="$SHIM:$ORIG_PATH" "$BASH" "$T/pr-lock-strict.sh" "$LIB" 2>&1)
 assert_eq "$out" $'lock=clean\nunlock=rc1' "pr unlock: rc 1 when the PR still reads locked, and the script survives it"
 pworld
+
+# ─── section: the PR watcher ────────────────
+echo
+echo "qff_pr_find / qff_pr_watch_round / qff_pr_watch"
+
+new_world
+LR=martinciu/ccpulse
+WREC="$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json"
+wrec() { qff_record_get $LR 547 "$1" 2>/dev/null; }   # the run record's field
+# wworld → no fixture, no log, no state (a runs dir a test made read-only included)
+wworld() {
+  clear_fixtures; reset_logs
+  rm -f "${SHIM:?}"/put.* "${SHIM:?}/rec-at-read.json"
+  chmod -R u+w "$QFF_STATE_DIR" 2>/dev/null
+  rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
+}
+# lookup_add <jq-filter> → a second entry in the lookup: the first one, reshaped
+lookup_add() {
+  jq -c ". + [.[0] | $1]" "$SHIM/pr-lookup.json" >"$SHIM/pr-lookup.tmp" && mv "$SHIM/pr-lookup.tmp" "$SHIM/pr-lookup.json"
+}
+
+# qff_pr_find
+fnd() { out=$(qff_pr_find "$@" 2>&1); rc=$?; }
+LOOKUP="api repos/martinciu/ccpulse/pulls?head=martinciu:547&state=open&per_page=100"
+wworld; fnd $LR 547
+assert_eq "$rc:$out" "0:" "pr find: no PR yet"
+set_pr_lookup 12; reset_logs; fnd $LR 547
+assert_eq "$rc:$out" "0:12" "pr find: the claim's open PR"
+assert_contains "$(logf gh.log)" "$LOOKUP" "pr find: one lookup by head"
+assert_eq "$(logf gh.log)" "$LOOKUP" "pr find: ... and no other call"
+lookup_add '.number = 13'; fnd $LR 547
+assert_eq "$rc:$out" "1:" "pr find: two PRs with this head -> can't tell"
+wworld; set_pr_lookup 12; lookup_add '.number = 13 | .head.ref = "548"'; fnd $LR 547
+assert_eq "$rc:$out" "0:12" "pr find: of two answers only the one with the claim's head counts"
+wworld; set_pr_lookup 12; touch "$SHIM/pr-lookup.fail"; fnd $LR 547
+assert_eq "$rc:$out" "1:" "pr find: a failed lookup is not 'no PR'"
+while IFS='|' read -r filter what <&3; do
+  wworld; set_pr_lookup 12 "$filter"; fnd $LR 547
+  assert_eq "$rc:$out" "0:" "pr find: $what -> not the claim's PR, and not an error"
+done 3<<'CASES'
+.head.ref = "548"|another head (548)
+.head.ref = "547-fix"|a head that only starts like the branch (547-fix)
+.head.repo.full_name = "mallory/ccpulse"|a fork's head (mallory/ccpulse)
+.head.repo = null|a head repo that is gone (head.repo null)
+.head.repo.full_name = null|a head repo without a name
+.head = null|no head at all
+.user.login = "mallory"|another author (mallory)
+.user = null|an author that is gone (user null)
+.user.login = null|an author without a login
+.state = "closed"|a closed PR
+.state = null|a PR without a state
+CASES
+wworld; printf '[null]' >"$SHIM/pr-lookup.json"; fnd $LR 547
+assert_eq "$rc:$out" "0:" "pr find: a null entry is no PR, and not an error"
+for ans in '{}' '' 'null' '"x"' '[1]' '[] []' 'garbage'; do
+  wworld; printf '%s' "$ans" >"$SHIM/pr-lookup.json"; fnd $LR 547
+  assert_eq "$rc:$out" "1:" "pr find: an answer that is not one array of PRs ('$ans') -> rc 1"
+done
+for num in '"12"' null 0 -3 1.5 '{}'; do
+  wworld; set_pr_lookup 12 ".number = $num"; fnd $LR 547
+  assert_eq "$rc:$out" "1:" "pr find: a match whose number is $num -> rc 1"
+done
+wworld; set_pr_lookup 12; fnd Martinciu/CCPulse 547
+assert_eq "$rc:$out" "0:12" "pr find: the head repo is compared without regard to case (Martinciu/CCPulse)"
+assert_contains "$(logf gh.log)" "api repos/Martinciu/CCPulse/pulls?head=Martinciu:547&state=open&per_page=100" \
+  "pr find: ... and the lookup carries the slug as given"
+wworld; set_pr_lookup 12 '.head.ref = "547-fix/x"'; fnd $LR 547-fix/x
+assert_eq "$rc:$out" "0:12" "pr find: a branch with a slash (547-fix/x)"
+assert_contains "$(logf gh.log)" "pulls?head=martinciu:547-fix/x&state=open&per_page=100" "pr find: ... goes into the lookup as it is"
+wworld; set_pr_lookup 12; QFF_OWNER=someone fnd $LR 547
+assert_eq "$rc:$out" "0:" "pr find: the author must be QFF_OWNER"
+assert_eq "$(logf gh.log)" "$LOOKUP" "pr find: ... while head= names the repo's owner, not QFF_OWNER"
+while IFS='|' read -r what args <&3; do
+  wworld; set_pr_lookup 12
+  out=$(eval "qff_pr_find $args" 2>&1); rc=$?
+  assert_eq "$rc:$out:$(logf gh.log)" "1::" "pr find: $what -> rc 1, no gh call"
+done 3<<'CASES'
+a repo that is no slug|x 547
+no branch|martinciu/ccpulse ''
+no branch argument|martinciu/ccpulse
+a repo with dots for a name|../x/y 547
+a branch with an ampersand|martinciu/ccpulse 'a&b'
+a branch with a space|martinciu/ccpulse 'a b'
+a branch with two dots|martinciu/ccpulse 547..x
+a branch with a question mark|martinciu/ccpulse '547?x'
+a branch with a hash|martinciu/ccpulse '547#x'
+a branch with a percent sign|martinciu/ccpulse '547%2Fx'
+a branch with a colon|martinciu/ccpulse 'a:b'
+a branch with a newline|martinciu/ccpulse $'547\n548'
+CASES
+
+# qff_pr_watch_round
+rnd() { out=$(qff_pr_watch_round $LR 547 "${1-547}" 2>&1); rc=$?; }
+rworld() { wworld; qff_record_write $LR 547 outcome=running branch=547; }   # a claim's record, no PR yet
+puts() { local c; c=$(grep -c -- ' -X PUT' "$SHIM/gh.log" 2>/dev/null); echo "${c:-0}"; }
+wlog() { cut -d' ' -f3- "$QFF_LOG_DIR/factory.log" 2>/dev/null; }   # the factory log without its timestamps
+
+rworld; rnd
+assert_eq "$rc|$(wrec pr)|$(wrec pr_locked)" "1||" "round: no PR -> not yet, nothing recorded"
+assert_eq "$(wlog)" "PR watch martinciu/ccpulse#547: no PR yet" "round: ... the cause is logged"
+assert_eq "$out" "" "round: ... and nothing is printed"
+rworld; set_pr_lookup 12; rnd
+assert_eq "$rc|$(cat "$SHIM/locked-12")|$(wrec pr)|$(wrec pr_locked)|$(wrec pr_finding)" "0|true|12|12|" "round: the PR is locked, read and recorded"
+assert_order "round: lookup, then lock, then the thread" "pulls?head=" "issues/12/lock -X PUT" "pulls/12/reviews"
+assert_eq "$out|$(flog)" "|" "round: ... silently, with nothing to log"
+assert_eq "$(wrec outcome)|$(wrec branch)" "running|547" "round: ... and the record's other fields are kept"
+rworld; set_pr_lookup 12
+printf '#!/opt/homebrew/bin/bash\ncase " $* " in *"/pulls/12/reviews "*) cp "%s" "%s" ;; esac\n' \
+  "$WREC" "$SHIM/rec-at-read.json" >"$SHIM/gh.hook"; chmod +x "$SHIM/gh.hook"
+rnd
+assert_eq "$(jq -r '"\(.pr_locked)|\(.pr // "")"' "$SHIM/rec-at-read.json" 2>/dev/null)" "12|" \
+  "round: the record's pr is written last (while the thread is read it says pr_locked only)"
+rworld; set_pr_lookup 12; set_pr_thread reviews 12 bob; rnd
+assert_eq "$rc|$(wrec pr_finding)" "0|PR review by bob" "round: an untrusted author seen under the lock is recorded"
+assert_eq "$(wrec pr)|$(wrec pr_locked)|$(cat "$SHIM/locked-12")" "12|12|true" "round: ... and the PR is locked and recorded all the same"
+rworld; set_pr_lookup 12; touch "$SHIM/reviews.fail"; rnd
+assert_eq "$rc|$(wrec pr_finding)" "0|PR comments unavailable" "round: an unreadable thread is a finding"
+rworld; set_pr_lookup 12; echo true >"$SHIM/locked-12"; rnd
+assert_eq "$rc|$(wrec pr)|$(wrec pr_locked)" "0|12|" "round: a PR found locked is read and recorded, not marked"
+assert_eq "$(puts)" "0" "round: ... no lock call"
+assert_contains "$(logf gh.log)" "pulls/12/reviews" "round: ... its thread is read all the same"
+rworld; set_pr_lookup 12; touch "$SHIM/lock.fail"; rnd
+assert_eq "$rc|$(wrec pr)" "1|" "round: a failed lock is not done"
+assert_eq "$(wrec pr_locked)|$(wrec pr_finding)" "12|" "round: ... the mark stays for the unlock"
+assert_not_contains "$(logf gh.log)" "/comments" "round: ... and the thread is not read without the lock"
+assert_eq "$out|$(wlog)" "|PR watch martinciu/ccpulse#547: PR #12 not locked" "round: ... logged, nothing printed"
+rm -f "$SHIM/lock.fail"; rnd
+assert_eq "$rc|$(wrec pr)|$(cat "$SHIM/locked-12")" "0|12|true" "round: ... and the next round finishes it"
+reset_logs; rnd
+assert_eq "$rc|$(logf gh.log)" "0|" "round: a recorded PR -> nothing to do, gh is not called"
+rworld; set_pr_lookup 12; touch "$SHIM/locked.fail"; rnd
+assert_eq "$rc|$(wrec pr)|$(wrec pr_locked)|$(puts)" "1|||0" "round: a lock state that can't be read -> not yet, nothing locked blind"
+rworld; set_pr_lookup 12; touch "$SHIM/pr-lookup.fail"; rnd
+assert_eq "$rc|$(wrec pr)|$(wrec pr_locked)" "1||" "round: a failed lookup -> not yet"
+assert_eq "$out|$(wlog)" "|PR watch martinciu/ccpulse#547: PR lookup failed" "round: ... logged as a failure, not as 'no PR'"
+assert_not_contains "$(logf gh.log)" "/issues/" "round: ... and nothing is locked"
+rworld; set_pr_lookup 12; lookup_add '.number = 13'; rnd
+assert_eq "$rc|$(wrec pr)|$(wrec pr_locked)" "1||" "round: two open PRs with the claim's head -> not yet"
+assert_not_contains "$(logf gh.log)" "/issues/" "round: ... neither is locked"
+
+# what a loop killed mid-round leaves behind (the pass kills it when the run returns)
+rworld; set_pr_lookup 12; qff_record_write $LR 547 pr_locked=12; echo true >"$SHIM/locked-12"; rnd
+assert_eq "$rc|$(puts)|$(wrec pr_locked)|$(wrec pr)" "0|0|12|12" \
+  "round: a half-done round (marked and locked, pr not recorded) is finished: no second PUT, the mark stays"
+assert_not_contains "$(logf gh.log)" "-X DELETE" "round: ... and a mark that names the PR found unlocks nothing"
+rworld; set_pr_lookup 12; qff_record_write $LR 547 pr_locked=12; rnd
+assert_eq "$rc|$(puts)|$(cat "$SHIM/locked-12")|$(wrec pr_locked)|$(wrec pr)" "0|1|true|12|12" \
+  "round: marked, but the lock call never landed -> locked now"
+rworld; set_pr_lookup 12; qff_record_write $LR 547 pr_locked=12 pr_finding="PR review by bob"; echo true >"$SHIM/locked-12"; rnd
+assert_eq "$rc|$(wrec pr_finding)|$(wrec pr)" "0|PR review by bob|12" \
+  "round: a finding recorded before the kill is kept though the thread reads clean now"
+rworld; set_pr_lookup 12; qff_record_write $LR 547 pr_finding="PR review by bob"; touch "$SHIM/comments.fail"; rnd
+assert_eq "$rc|$(wrec pr_finding)|$(wrec pr)" "0|PR review by bob|12" "round: ... nor is it replaced by a later, vaguer one"
+
+# a mark is never moved off a PR the factory locked
+rworld; set_pr_lookup 12; qff_record_write $LR 547 pr_locked=11; echo true >"$SHIM/locked-11"; rnd
+assert_eq "$rc|$(cat "$SHIM/locked-11")|$(cat "$SHIM/locked-12")|$(wrec pr_locked)|$(wrec pr)" "0|false|true|12|12" \
+  "round: the mark names another PR (11) -> that one is unlocked, then 12 is locked and marked"
+assert_order "round: ... in that order" "pulls?head=" "issues/11/lock -X DELETE" "issues/12/lock -X PUT"
+for f in unlock.fail unlock.noop; do
+  rworld; set_pr_lookup 12; qff_record_write $LR 547 pr_locked=11; echo true >"$SHIM/locked-11"; touch "$SHIM/$f"; rnd
+  assert_eq "$rc|$(wrec pr_locked)|$(wrec pr)|$(cat "$SHIM/locked-11")" "1|11||true" \
+    "round: 11 can't be unlocked ($f) -> not yet, the mark still names 11"
+  assert_not_contains "$(logf gh.log)" "issues/12" "round: ... and 12 is not touched: no PUT, not even a read ($f)"
+  assert_eq "$out|$(wlog)" "|PR watch martinciu/ccpulse#547: PR #11 not unlocked, PR #12 left unlocked" "round: ... logged ($f)"
+done
+rworld; set_pr_lookup 12; jq -c '.pr_locked = "1x"' "$WREC" >"$WREC.tmp" && mv "$WREC.tmp" "$WREC"; rnd
+assert_eq "$rc|$(wrec pr_locked)|$(wrec pr)" "0|12|12" "round: a mark that is not a number is no mark"
+assert_not_contains "$(logf gh.log)" "-X DELETE" "round: ... nothing is unlocked for it"
+
+# the record itself
+wworld; set_pr_lookup 12; rnd
+assert_eq "$rc|$(logf gh.log)|$(ls -A "$QFF_STATE_DIR/runs" 2>/dev/null)" "1||" \
+  "round: no run record -> not yet: gh is not called and no record is made"
+assert_eq "$out|$(wlog)" "|PR watch martinciu/ccpulse#547: no readable run record" "round: ... logged"
+wworld; set_pr_lookup 12; mkdir -p "$QFF_STATE_DIR/runs"; printf garbage >"$WREC"; rnd
+assert_eq "$rc|$(logf gh.log)" "1|" "round: an unreadable run record -> not yet, gh is not called"
+assert_eq "$out|$(wlog)" "|PR watch martinciu/ccpulse#547: no readable run record" "round: ... logged, once"
+# the record can't be written from the moment the thread is read
+ro_hook() {
+  printf '#!/opt/homebrew/bin/bash\ncase " $* " in *"/pulls/12/reviews "*) chmod a-w "%s" ;; esac\n' \
+    "$QFF_STATE_DIR/runs" >"$SHIM/gh.hook"; chmod +x "$SHIM/gh.hook"
+}
+rworld; set_pr_lookup 12; set_pr_thread reviews 12 bob; ro_hook; rnd
+assert_eq "$rc|$(wrec pr)|$(wrec pr_finding)" "1||" "round: a finding that can't be recorded -> not done, and pr is not written over it"
+assert_eq "$out|$(wlog)" "|PR watch martinciu/ccpulse#547: PR #12 finding not recorded" "round: ... logged"
+chmod u+w "$QFF_STATE_DIR/runs"; rm -f "$SHIM/gh.hook"; rnd
+assert_eq "$rc|$(wrec pr)|$(wrec pr_finding)|$(puts)" "0|12|PR review by bob|1" \
+  "round: ... the next round records both, without a second PUT"
+rworld; set_pr_lookup 12; ro_hook; rnd
+assert_eq "$rc|$(wrec pr)|$(wrec pr_locked)" "1||12" "round: a pr that can't be recorded -> not done"
+assert_eq "$out|$(wlog)" "|PR watch martinciu/ccpulse#547: PR #12 not recorded" "round: ... logged"
+chmod u+w "$QFF_STATE_DIR/runs"; rm -f "$SHIM/gh.hook"; rnd
+assert_eq "$rc|$(wrec pr)|$(puts)" "0|12|1" "round: ... the next round records it, without a second PUT"
+while IFS='|' read -r what args <&3; do
+  rworld; set_pr_lookup 12
+  out=$(eval "qff_pr_watch_round $args" 2>&1); rc=$?
+  assert_eq "$rc:$out:$(logf gh.log)" "1::" "round: $what -> rc 1, silent, no gh call"
+done 3<<'CASES'
+a repo that is no slug|x 547 547
+an issue that is no number|martinciu/ccpulse 5x 547
+no branch|martinciu/ccpulse 547 ''
+a branch with an ampersand|martinciu/ccpulse 547 'a&b'
+a repo with dots for a name|../x/y 547 547
+no arguments|
+CASES
+
+# qff_pr_watch
+WT=$(mk_repo "$T/watch" martinciu/ccpulse)
+"$REAL_GIT_BIN" -C "$WT" -c user.name=t -c user.email=t@t commit -q --allow-empty -m second
+REF=refs/remotes/origin/547
+READ="git -C $WT show-ref --verify --hash $REF"   # the loop's look at the branch, as calls.log shows it
+# The fixtures use the real git, so calls.log holds the library's git calls only.
+wgit() { "$REAL_GIT_BIN" -C "$WT" "$@"; }
+# wfresh → a claim's record, no ref for the branch, a 0.1 s tick under the
+# default intervals, and a 20 s timeout as a backstop: a loop that should have
+# ended fails its test instead of running for two hours.
+wfresh() {
+  rworld
+  wgit update-ref -d "$REF" 2>/dev/null
+  wgit update-ref -d "$REF-fix/x" 2>/dev/null
+  QFF_PR_WATCH_TICK=0.1 QFF_PR_WATCH_PUSHED=5 QFF_PR_WATCH_SLOW=30 QFF_TIMEOUT=20
+}
+# wait_until <seconds> <command …> → rc 0 as soon as the command succeeds, rc 1
+# once <seconds> of polling (20 a second) are over. Under load a poll takes
+# longer, so the bound only ever stretches.
+wait_until() {
+  local i n=$(($1 * 20)); shift
+  for ((i = 0; i < n; i++)); do
+    if "$@" >/dev/null 2>&1; then return 0; fi
+    sleep 0.05
+  done
+  "$@" >/dev/null 2>&1
+}
+gone() { ! kill -0 "$1" 2>/dev/null; }
+locked12() { [ "$(cat "$SHIM/locked-12" 2>/dev/null)" = true ]; }
+looked() { grep -q -F -- "show-ref --verify --hash" "$SHIM/calls.log" 2>/dev/null; }   # the loop took its first look
+lookups() { local c; c=$(grep -c -- 'pulls?head=' "$SHIM/gh.log" 2>/dev/null); echo "${c:-0}"; }
+lookups_ge() { [ "$(lookups)" -ge "$1" ]; }
+logged() { grep -q -F -- "$1" "$QFF_LOG_DIR/factory.log" 2>/dev/null; }
+# watch_bg <args …> → the loop in the background, its pid in WP; wkill stops and
+# reaps it, whatever the test's outcome. watch_fg runs it to its end: out, rc
+# and took (whole seconds).
+watch_bg() { qff_pr_watch "$@" & WP=$!; }
+wkill() { { kill "$WP"; wait "$WP"; } 2>/dev/null; }
+watch_fg() { local t0=$SECONDS; out=$(qff_pr_watch "$@" 2>&1); rc=$?; took=$((SECONDS - t0)); }
+
+wfresh; set_pr_lookup 12; QFF_PR_WATCH_SLOW=1
+sleep 0 & DEAD=$!; wait "$DEAD"   # reaped: a zombie would still answer kill -0
+watch_fg $LR 547 547 "$WT" "$DEAD"
+assert_eq "$rc:$out|$((took <= 2))" "0:|1" "watch: a pass that has exited -> returns within 2 s, rc 0, nothing printed"
+assert_eq "$(logf gh.log)" "" "watch: ... gh is not called"
+wfresh; set_pr_lookup 12; QFF_PR_WATCH_SLOW=600
+sleep 30 & PASSPID=$!
+watch_bg $LR 547 547 "$WT" "$PASSPID"
+assert_true "watch: beside a live pass the loop keeps looking" wait_until 5 looked
+{ kill "$PASSPID"; wait "$PASSPID"; } 2>/dev/null
+assert_true "watch: the pass dies mid-run -> the loop ends on its own within 2 s" wait_until 2 gone "$WP"
+wkill
+assert_eq "$(logf gh.log)" "" "watch: ... without a call to GitHub"
+
+wfresh; set_pr_lookup 12; QFF_PR_WATCH_TICK=0.6
+watch_bg $LR 547 547 "$WT" $$
+sleep 0.2
+assert_eq "$(logf calls.log)" "" "watch: each iteration sleeps first: nothing is read or asked before the first tick"
+assert_true "watch: ... the first look at the ref comes after it" wait_until 4 looked
+wkill
+
+wfresh; set_pr_lookup 12; QFF_PR_WATCH_SLOW=1
+watch_fg $LR 547 547 "$WT" $$
+assert_eq "$rc:$out|$(cat "$SHIM/locked-12" 2>/dev/null)|$(wrec pr)|$(wrec pr_locked)" "0:|true|12|12" \
+  "watch: not pushed (no ref) -> a lookup every QFF_PR_WATCH_SLOW s finds, locks and records the PR"
+assert_eq "$((took <= 4))|$(flog)" "1|" "watch: ... within 4 s, and nothing is logged"
+assert_eq "$(grep '^git ' "$SHIM/calls.log" | sort -u)" "$READ" "watch: one local read of the remote-tracking ref per look, nothing else from git"
+
+wfresh; set_pr_lookup 12; QFF_PR_WATCH_SLOW=600
+watch_bg $LR 547 547 "$WT" $$
+wait_until 5 looked; sleep 1
+assert_eq "$(logf gh.log)" "" "watch: just pushed: with no ref, after 1 s GitHub has not been asked"
+wgit update-ref "$REF" HEAD
+assert_true "watch: ... the ref appears -> the PR is locked within 3 s" wait_until 3 locked12
+assert_true "watch: ... and the loop ends once the round is done" wait_until 3 gone "$WP"
+wkill
+assert_eq "$(wrec pr)|$(wrec pr_locked)" "12|12" "watch: ... the PR is recorded and marked"
+
+wfresh; set_pr_lookup 12; wgit update-ref "$REF" HEAD; QFF_PR_WATCH_PUSHED=1 QFF_PR_WATCH_SLOW=600
+watch_fg $LR 547 547 "$WT" $$
+assert_eq "$rc:$out|$((took <= 4))|$(cat "$SHIM/locked-12" 2>/dev/null)" "0:|1|true" \
+  "watch: pushed (the ref there from the start) -> a lookup every QFF_PR_WATCH_PUSHED s: returns within 4 s, locked"
+
+wfresh; set_pr_lookup 12; wgit update-ref "$REF" HEAD~1; QFF_PR_WATCH_PUSHED=600 QFF_PR_WATCH_SLOW=600
+watch_bg $LR 547 547 "$WT" $$
+wait_until 5 looked; sleep 1
+assert_eq "$(logf gh.log)" "" "watch: pushed is not just pushed: a ref from before the watch -> after 1 s GitHub has not been asked"
+wgit update-ref "$REF" HEAD
+assert_true "watch: ... the ref moves to another commit -> the PR is locked within 3 s" wait_until 3 locked12
+assert_true "watch: ... and the loop ends" wait_until 3 gone "$WP"
+wkill
+
+# The just-pushed tier ends: its 120 s (_QFF_PR_WATCH_FRESH) are 1 s here.
+wfresh; QFF_PR_WATCH_PUSHED=600 QFF_PR_WATCH_SLOW=600; _QFF_PR_WATCH_FRESH=1
+watch_bg $LR 547 547 "$WT" $$
+wait_until 5 looked
+wgit update-ref "$REF" HEAD
+assert_true "watch: just pushed and no PR yet -> GitHub is asked at every tick (PUSHED and SLOW are 600 s here)" wait_until 3 lookups_ge 2
+settled=0
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  n=$(lookups); sleep 0.5
+  if [ "$n" = "$(lookups)" ]; then settled=1; break; fi
+done
+wkill; _QFF_PR_WATCH_FRESH=120
+assert_eq "$settled" "1" "watch: ... once the push is older than that, back to every QFF_PR_WATCH_PUSHED s: the lookups stop"
+
+wfresh; qff_record_write $LR 547 branch=547-fix/x; set_pr_lookup 12 '.head.ref = "547-fix/x"'; QFF_PR_WATCH_SLOW=600
+watch_bg $LR 547 547-fix/x "$WT" $$
+wait_until 5 looked
+wgit update-ref "$REF-fix/x" HEAD
+assert_true "watch: a branch with a slash (547-fix/x): its ref appears -> the PR is locked within 3 s" wait_until 3 locked12
+wait_until 3 gone "$WP"; wkill
+assert_contains "$(logf calls.log)" "$READ-fix/x" "watch: ... the ref is read under the branch's own path"
+assert_contains "$(logf gh.log)" "pulls?head=martinciu:547-fix/x&state=open&per_page=100" "watch: ... and the lookup names it as it is"
+
+wfresh; QFF_TIMEOUT=1
+watch_fg $LR 547 547 "$WT" $$
+assert_eq "$rc:$out|$((took <= 4))" "0:|1" "watch: QFF_TIMEOUT=1 and no PR -> returns within 4 s"
+
+# A resume of a run that had pushed: the ref is there when the watch starts and
+# there is no PR yet. GitHub is asked every QFF_PR_WATCH_PUSHED s for as long as
+# that lasts: not at every tick, not only every QFF_PR_WATCH_SLOW s.
+wfresh; wgit update-ref "$REF" HEAD; QFF_PR_WATCH_PUSHED=1 QFF_PR_WATCH_SLOW=600
+t0=$SECONDS
+watch_bg $LR 547 547 "$WT" $$
+assert_true "watch: a resume with the branch pushed and no PR -> a lookup every QFF_PR_WATCH_PUSHED s (3 within 8 s)" wait_until 8 lookups_ge 3
+n=$(lookups); took=$((SECONDS - t0))
+assert_eq "$((n <= took + 2))" "1" "watch: ... and not at every tick (a tick is 0.1 s)"
+assert_eq "$(grep -c 'no PR yet' "$QFF_LOG_DIR/factory.log" 2>/dev/null)" "1" "watch: ... a cause that repeats is logged once, not at every round"
+touch "$SHIM/pr-lookup.fail"
+assert_true "watch: a failing lookup is logged, and the loop goes on" wait_until 4 logged "PR watch martinciu/ccpulse#547: PR lookup failed"
+set_pr_lookup 12; rm -f "$SHIM/pr-lookup.fail"   # in this order: no round may see an empty lookup in between
+assert_true "watch: ... the PR is locked once the lookup answers again" wait_until 4 locked12
+assert_true "watch: ... and the loop ends" wait_until 3 gone "$WP"
+wkill
+assert_eq "$(wlog)" "PR watch martinciu/ccpulse#547: no PR yet
+PR watch martinciu/ccpulse#547: PR lookup failed" "watch: ... each cause logged once, in the order it came up"
+
+# The loop is killed while its lock call is still running (the pass kills it
+# the moment the run returns): the first PUT waits for put.go before it lands.
+wfresh; set_pr_lookup 12; date -u +%FT%TZ >"$SHIM/pr-created-12"; QFF_PR_WATCH_SLOW=1
+cat >"$SHIM/gh.hook" <<HOOK
+#!/opt/homebrew/bin/bash
+case " \$* " in *" -X PUT "*) ;; *) exit 0 ;; esac
+[ -e "$SHIM/put.started" ] && exit 0
+touch "$SHIM/put.started"
+i=0; while [ ! -e "$SHIM/put.go" ] && [ \$i -lt 200 ]; do sleep 0.05; i=\$((i+1)); done
+HOOK
+chmod +x "$SHIM/gh.hook"
+watch_bg $LR 547 547 "$T/no-such-worktree" $$   # no repo to look at: the slow tier still asks
+assert_true "watch: a worktree that can't be read -> still a lookup every QFF_PR_WATCH_SLOW s (the lock call starts)" \
+  wait_until 6 test -e "$SHIM/put.started"
+wkill
+assert_eq "$(wrec pr_locked)|$(wrec pr)|$(cat "$SHIM/locked-12" 2>/dev/null)" "12||" \
+  "watch: killed while its lock call runs: the mark is recorded, the lock and the record's pr are not there yet"
+rnd   # the pass's own last round, while the killed loop's PUT is still on its way
+assert_eq "$rc:$out|$(wrec pr)|$(wrec pr_locked)|$(cat "$SHIM/locked-12" 2>/dev/null)" "0:|12|12|true" \
+  "watch: ... the next round locks, reads and records the PR all the same"
+touch "$SHIM/put.go"
+two_locks() { [ "$(grep -c LockedEvent "$SHIM/lock-events-12" 2>/dev/null)" = 2 ]; }
+assert_true "watch: ... the killed loop's PUT lands too: two lock events from one lock" wait_until 5 two_locks
+# (a wide bound: this is about the two events, not about how fast the suite ran)
+out=$(QFF_PR_LOCK_MAX_GAP=600 qff_pr_lock_reason $LR 12); rc=$?
+assert_eq "$rc:$out" "0:" "watch: ... and the lock check stays clean (the first lock event counts)"
+assert_eq "$(wrec pr)|$(wrec pr_locked)|$(cat "$SHIM/locked-12")" "12|12|true" "watch: ... the record and the lock are as the round left them"
+
+# always rc 0, nothing printed, never a hot loop
+while IFS='|' read -r what args <&3; do
+  wfresh; set_pr_lookup 12; wgit update-ref "$REF" HEAD
+  t0=$SECONDS; out=$(eval "qff_pr_watch $args" 2>&1); rc=$?
+  assert_eq "$rc:$out|$((SECONDS - t0 <= 1))|$(logf calls.log)" "0:|1|" "watch: $what -> returns at once, rc 0, silent, nothing called"
+  assert_eq "$(wlog)" "PR watch: bad arguments" "watch: ... logged ($what)"
+done 3<<CASES
+a repo that is no slug|x 547 547 '$WT' $$
+an issue that is no number|$LR 5x 547 '$WT' $$
+no branch|$LR 547 '' '$WT' $$
+a branch with an ampersand|$LR 547 'a&b' '$WT' $$
+no worktree|$LR 547 547 '' $$
+no pass pid|$LR 547 547 '$WT' ''
+a pass pid that is no number|$LR 547 547 '$WT' abc
+a negative pass pid|$LR 547 547 '$WT' -1
+a pass pid of 0|$LR 547 547 '$WT' 0
+no arguments|
+CASES
+for knob in QFF_PR_WATCH_TICK=0 QFF_PR_WATCH_TICK=x QFF_PR_WATCH_PUSHED=0 QFF_PR_WATCH_SLOW=x QFF_TIMEOUT=x QFF_TIMEOUT=0; do
+  wfresh; set_pr_lookup 12; wgit update-ref "$REF" HEAD
+  t0=$SECONDS; out=$(eval "$knob"' qff_pr_watch $LR 547 547 "$WT" $$' 2>&1); rc=$?
+  assert_eq "$rc:$out|$((SECONDS - t0 <= 1))|$(logf calls.log)" "0:|1|" "watch: $knob -> returns at once (no hot loop), rc 0, silent, nothing called"
+  assert_eq "$(wlog)" "PR watch martinciu/ccpulse#547: bad ${knob%%=*} (${knob#*=})" "watch: ... logged ($knob)"
+done
+wfresh; wworld
+QFF_PR_WATCH_TICK=2 QFF_PR_WATCH_PUSHED=5 QFF_PR_WATCH_SLOW=30 QFF_TIMEOUT=7200   # the defaults again
 
 # ─── sections end here — append new sections ABOVE this line ──
 

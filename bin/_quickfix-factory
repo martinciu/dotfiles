@@ -82,6 +82,31 @@
 #                                  unlock the PR the record's pr_locked names, and
 #                                  only that one; rc 0 silent, rc 1 when it could
 #                                  not be unlocked (record keeps pr_locked)
+#   qff_pr_find <owner/repo> <branch>
+#                                  the number of the claim's PR: the one open PR
+#                                  whose head is <branch> of <owner/repo> itself,
+#                                  by QFF_OWNER; nothing when there is none; rc 1
+#                                  (nothing printed) when that can't be told: a
+#                                  failed lookup, an odd answer, two such PRs
+#   qff_pr_watch_round <owner/repo> <n> <branch>
+#                                  one round of the PR watcher: find the claim's
+#                                  PR, lock it (qff_pr_lock), read its thread once
+#                                  under the lock (a failing answer goes to the
+#                                  record's pr_finding), then record it (pr);
+#                                  rc 0 done (the record already has pr: nothing
+#                                  is called), rc 1 not yet, the cause logged;
+#                                  prints nothing
+#   qff_pr_watch <owner/repo> <n> <branch> <worktree> <pass-pid>
+#                                  the watcher's loop, run in the background
+#                                  beside a headless run: a round at every
+#                                  QFF_PR_WATCH_TICK for 120 s after a push shows
+#                                  on the branch's remote-tracking ref in
+#                                  <worktree>, every QFF_PR_WATCH_PUSHED s while
+#                                  that ref exists otherwise, every
+#                                  QFF_PR_WATCH_SLOW s without one; ends when a
+#                                  round is done, <pass-pid> is gone or
+#                                  QFF_TIMEOUT s have passed; always rc 0, prints
+#                                  nothing, may be killed at any moment
 #   qff_skip_reason <owner/repo> <n> <checkout> <issue_json>
 #                                  rc 0, silent: eligible; else rc 1 + reason
 #   qff_queue_walk [--all] [--issue <owner/repo>#<n>]
@@ -221,9 +246,9 @@
 : "${QFF_RETRY_DELAYS=1800 7200}"   # no colon: set-but-empty stays empty (no retries)
 : "${QFF_INFRA_DENIALS:=3}"      # denials on a clean run that mean auto mode is off
 : "${QFF_PR_LOCK_MAX_GAP:=10}"   # seconds a PR may be open before it is locked; later is a refusal
-: "${QFF_PR_WATCH_TICK:=2}"      # seconds (may be fractional) between two looks of the PR watcher
-: "${QFF_PR_WATCH_PUSHED:=5}"    # seconds between PR lookups while the branch is pushed
-: "${QFF_PR_WATCH_SLOW:=30}"     # seconds between PR lookups while no push was seen
+: "${QFF_PR_WATCH_TICK:=2}"      # seconds (may be fractional) between two looks of the PR watcher at the branch's remote-tracking ref
+: "${QFF_PR_WATCH_PUSHED:=5}"    # seconds between its PR lookups while that ref exists (right after a push it saw: one at every look)
+: "${QFF_PR_WATCH_SLOW:=30}"     # seconds between its PR lookups while there is no such ref
 
 # Append "<date> <time> <msg>" to $QFF_LOG_DIR/factory.log. A diagnostic must
 # never break the caller: an unwritable log dir is silently ignored. With
@@ -1418,6 +1443,242 @@ qff_pr_unlock() {
     qff_log "PR unlock $repo#$n: record update failed"
   fi
   return 0
+}
+
+# ─── the PR watcher ──────────────────────────────
+# A headless run opens its pull request at a moment the pass can't know. The
+# pass therefore runs qff_pr_watch in the background beside the run: it finds
+# the claim's PR, locks it and reads its thread once under the lock. Whether
+# the lock came in time is not decided here: qff_pr_lock_reason reads that from
+# GitHub's history afterwards.
+
+# rc 0 when <branch> can go into the lookup's URL and into a ref path as it is:
+# only the characters _qff_issue_branch_ok allows in a branch (letters, digits,
+# . _ / -) and no "..". Nothing in it can end the query's value or add a
+# parameter to it (& ? # % + : and whitespace are all out).
+_qff_pr_branch_ok() {
+  local b="${1-}" re='^[A-Za-z0-9._/-]+$'
+  if [[ ! $b =~ $re || $b == *..* ]]; then return 1; fi
+  return 0
+}
+
+# qff_pr_find <owner/repo> <branch> → the number of the claim's pull request:
+# the one open PR whose head is exactly <branch> in <owner/repo> itself (not a
+# fork) and whose author is QFF_OWNER. One call, the REST list filtered by head
+# (the slug's owner part as given, and the branch), 100 entries at most. Every
+# entry is then judged here, never taken on the filter's word: state "open",
+# head.ref == <branch>, head.repo.full_name == <owner/repo> (without regard to
+# case, as GitHub reads a slug) and user.login == QFF_OWNER. A null head, head
+# repo (a deleted fork) or user (a ghost) is no match, and no error.
+#   rc 0 + the number   exactly one match
+#   rc 0, nothing       no match: no PR yet
+#   rc 1, nothing       bad arguments (no call), a failed call, an answer that
+#                       isn't one array, an entry that is neither an object nor
+#                       null, a match whose number isn't a plain positive
+#                       integer, or more than one match (the same head against
+#                       two bases: which one is the claim's can't be told)
+# Fails closed: "can't tell" is never "no PR".
+qff_pr_find() {
+  local repo="${1-}" branch="${2-}" raw pr
+  if ! _qff_repo_ok "$repo" || ! _qff_pr_branch_ok "$branch"; then return 1; fi
+  raw=$(gh api "repos/$repo/pulls?head=${repo%%/*}:$branch&state=open&per_page=100" 2>/dev/null </dev/null) \
+    || return 1
+  # -s: the answer must be exactly one JSON value (an empty answer is none).
+  # An empty string stands for "no match": -e accepts it, and fails on no
+  # output at all.
+  pr=$(printf '%s' "$raw" | jq -r -e -s --arg repo "$repo" --arg branch "$branch" --arg owner "$QFF_OWNER" '
+    if length != 1 or (.[0] | type) != "array" then error("not one array") else .[0] end
+    | [ .[]
+        | select(.state == "open" and .head.ref == $branch and .user.login == $owner
+            and (.head.repo.full_name | type == "string" and ascii_downcase == ($repo | ascii_downcase)))
+        | .number | if type == "number" then . else error("no number") end ]
+    | if length > 1 then error("more than one") elif length == 1 then .[0] else "" end' 2>/dev/null) \
+    || return 1
+  if [[ -z $pr ]]; then return 0; fi
+  if [[ ! $pr =~ ^[1-9][0-9]{0,8}$ ]]; then return 1; fi
+  printf '%s\n' "$pr"
+  return 0
+}
+
+# One round of the watcher for the claim <owner/repo>#<n> on <branch>, for
+# qff_pr_watch_round and qff_pr_watch (both have checked <owner/repo> and <n>).
+# rc 0: done, the claim's PR is locked, read and in the record. rc 1: not yet,
+# with the cause in the caller's variable watch_why (bash's dynamic scope).
+# Nothing is printed or logged here, so the loop can log a cause once instead
+# of at every round.
+#
+# The steps, each of them safe to repeat:
+#   1. The record already has `pr` → done, nothing is called. No readable
+#      record → not yet: the watcher never makes one, a lock needs a claim to
+#      belong to.
+#   2. qff_pr_find. A failed lookup and "no PR yet" are both "not yet".
+#   3. A mark is never moved off a PR the factory locked: when the record's
+#      pr_locked names another number than the PR found (the claim's PR was
+#      replaced between two rounds), that one is unlocked first
+#      (qff_pr_unlock). When it can't be, this is "not yet" and the PR found
+#      stays as it is: qff_pr_lock would overwrite the mark, and a lock
+#      nobody remembers is never unlocked.
+#   4. qff_pr_lock: the mark, then the lock. A PR found locked is left alone
+#      and not marked; a mark that already names it stays (a round cut short
+#      after its lock call).
+#   5. qff_pr_comment_reason, once under the lock. A failing answer becomes
+#      the record's pr_finding, unless there is one already: a finding is
+#      never cleared for this claim, and never replaced by a later one. A
+#      finding that can't be written is "not yet", so step 6 can't hide it.
+#   6. pr=<found>, written last: a record that has `pr` is a round that
+#      finished.
+#
+# Everything that writes (the unlock, the lock, the record) runs in this shell,
+# never inside $(…): the loop is killed the moment the run returns, and a kill
+# takes only the loop's own shell. A command substitution would live on and
+# finish its steps alone, against a record the pass writes again by then
+# (which is why the reason qff_pr_lock prints is not captured). Killed here,
+# the loop leaves at most the one command that was running: a gh call that
+# still lands, an `mv` that still replaces the record, or a temp file beside
+# the record that nothing reads. What only reads (the record, the lookup, the
+# thread) may stay in $(…): left behind, it finishes reading and changes
+# nothing. Whatever a kill leaves, the next round takes up from the record and
+# from GitHub's state.
+_qff_pr_round() {
+  local repo="${1-}" n="${2-}" branch="${3-}" pr marked finding had
+  watch_why=""
+  # QFF_NO_LOG: an unreadable record is this function's cause to report, once.
+  if ! pr=$(QFF_NO_LOG=1 qff_record_get "$repo" "$n" pr); then
+    watch_why="no readable run record"; return 1
+  fi
+  if [[ -n $pr ]]; then return 0; fi
+  if ! pr=$(qff_pr_find "$repo" "$branch"); then watch_why="PR lookup failed"; return 1; fi
+  if [[ -z $pr ]]; then watch_why="no PR yet"; return 1; fi
+  marked=$(QFF_NO_LOG=1 qff_record_get "$repo" "$n" pr_locked) || marked=""
+  if [[ $marked =~ ^[0-9]+$ && $marked != "$pr" ]]; then
+    if ! qff_pr_unlock "$repo" "$n" >/dev/null 2>&1; then
+      watch_why="PR #$marked not unlocked, PR #$pr left unlocked"; return 1
+    fi
+  fi
+  if ! qff_pr_lock "$repo" "$n" "$pr" >/dev/null 2>&1; then
+    watch_why="PR #$pr not locked"; return 1
+  fi
+  if ! finding=$(qff_pr_comment_reason "$repo" "$pr"); then
+    had=$(QFF_NO_LOG=1 qff_record_get "$repo" "$n" pr_finding) || had=""
+    if [[ -z $had ]] \
+      && ! qff_record_write "$repo" "$n" pr_finding="${finding:-PR comments unavailable}" 2>/dev/null; then
+      watch_why="PR #$pr finding not recorded"; return 1
+    fi
+  fi
+  if ! qff_record_write "$repo" "$n" pr="$pr" 2>/dev/null; then
+    watch_why="PR #$pr not recorded"; return 1
+  fi
+  return 0
+}
+
+# qff_pr_watch_round <owner/repo> <n> <branch> → one round of the watcher (the
+# steps: _qff_pr_round), for the pass itself: once the run has returned and
+# the loop is stopped, a last round finds a PR the loop hadn't seen yet. rc 0:
+# done (the record names the claim's PR; when it already did, nothing is
+# called). rc 1: not yet, the cause logged as "PR watch <owner/repo>#<n>:
+# <cause>" ("no PR yet" is one of them). Prints nothing. Whether the repo is
+# private is the caller's to know: this locks whatever PR the lookup finds.
+qff_pr_watch_round() {
+  local watch_why=""
+  if ! _qff_record_path "${1-}" "${2-}" >/dev/null; then
+    qff_log "PR watch: bad arguments"; return 1
+  fi
+  if _qff_pr_round "$1" "$2" "${3-}"; then return 0; fi
+  qff_log "PR watch $1#$2: $watch_why"
+  return 1
+}
+
+# How long a push counts as "just pushed" for qff_pr_watch, in seconds. Not a
+# knob: measured on 20 PRs of this repo (2026-12-02 to 12-07), the PR was
+# opened 1 to 41 s after the branch's last push.
+_QFF_PR_WATCH_FRESH=120
+
+# qff_pr_watch <owner/repo> <n> <branch> <worktree> <pass-pid> → the watcher's
+# loop: rounds (_qff_pr_round) until one is done. Meant for the background,
+# beside a headless run, its output thrown away. Always rc 0 and nothing
+# printed: it can't fail or hold up the pass, whatever happens inside is a
+# line in the factory log (a cause is logged when it changes, not at every
+# round). It may be killed at any moment and started again: all it knows is in
+# the run record and on GitHub.
+#
+# Each iteration sleeps QFF_PR_WATCH_TICK first (so a run that returns at once
+# sees no call at all), then:
+#   • ends when <pass-pid> no longer answers `kill -0` (the pass died), or
+#     QFF_TIMEOUT seconds have passed since the loop began (a run lasts no
+#     longer);
+#   • looks at refs/remotes/origin/<branch> in <worktree>: one local git call,
+#     no network. A PR can't exist before its branch is pushed, and the run's
+#     own push moves this ref;
+#   • runs a round when the time since the last one (at first: since the loop
+#     began) has reached the interval of the tier it is in, and ends when that
+#     round is done.
+# The tiers:
+#   just pushed  a round at every tick: the ref appeared or changed during
+#                this watch, within the last 120 s (_QFF_PR_WATCH_FRESH).
+#   pushed       every QFF_PR_WATCH_PUSHED s: the ref exists otherwise, a ref
+#                that was there at the loop's first look included (a resume of
+#                a run that had pushed). 5 s keeps a PR opened then inside
+#                QFF_PR_LOCK_MAX_GAP's 10 s.
+#   not pushed   every QFF_PR_WATCH_SLOW s: no ref, or a worktree git can't
+#                read. A safety net for a push the local ref didn't record.
+# The first look, one tick in, is what "was there before" means: a ref pushed
+# within that first tick counts as pushed, not as just pushed.
+#
+# The clock is whole seconds (the tick goes to `sleep` as it is; no fractional
+# arithmetic, which would depend on the locale, #477), so an interval may come
+# up to a second early or late. Bad arguments, a bad QFF_PR_* knob or
+# QFF_TIMEOUT, or a `sleep` that fails end the loop at once with a log line:
+# never a loop that spins.
+qff_pr_watch() {
+  # || true: errexit is off inside, whatever the caller set.
+  _qff_pr_watch_loop "$@" >/dev/null 2>&1 </dev/null || true
+  return 0
+}
+
+# The body of qff_pr_watch (which see), free to print and to return anything.
+_qff_pr_watch_loop() {
+  local repo="${1-}" n="${2-}" branch="${3-}" wt="${4-}" pass="${5-}"
+  local fresh="${_QFF_PR_WATCH_FRESH-}" knobs watch_why="" logged="" start now last ref seen="" moved="" first=1 every
+  if ! _qff_record_path "$repo" "$n" >/dev/null || ! _qff_pr_branch_ok "$branch" \
+    || [[ -z $wt || ! $pass =~ ^[1-9][0-9]{0,9}$ ]]; then
+    qff_log "PR watch: bad arguments"; return 0
+  fi
+  # Every number used below is checked first: no arithmetic on a stray string.
+  if [[ ! $fresh =~ ^[1-9][0-9]{0,5}$ ]]; then fresh=120; fi
+  if ! knobs=$(qff_pr_knobs_reason); then qff_log "PR watch $repo#$n: $knobs"; return 0; fi
+  if [[ ! ${QFF_TIMEOUT-} =~ ^[1-9][0-9]{0,17}$ ]]; then
+    knobs=${QFF_TIMEOUT-}
+    qff_log "PR watch $repo#$n: bad QFF_TIMEOUT (${knobs//[$'\n\r']/ })"; return 0
+  fi
+  printf -v start '%(%s)T' -1
+  last=$start
+  while :; do
+    if ! sleep "$QFF_PR_WATCH_TICK"; then qff_log "PR watch $repo#$n: sleep failed"; return 0; fi
+    if ! kill -0 "$pass" 2>/dev/null; then return 0; fi
+    printf -v now '%(%s)T' -1
+    if ((now - start >= QFF_TIMEOUT)); then return 0; fi
+    ref=$(git -C "$wt" show-ref --verify --hash "refs/remotes/origin/$branch" 2>/dev/null) || ref=""
+    if ((first)); then
+      first=0
+    elif [[ -n $ref && $ref != "$seen" ]]; then
+      moved=$now
+    fi
+    seen=$ref
+    if [[ -z $ref ]]; then
+      every=$QFF_PR_WATCH_SLOW
+    elif [[ -n $moved ]] && ((now - moved <= fresh)); then
+      every=0
+    else
+      every=$QFF_PR_WATCH_PUSHED
+    fi
+    if ((now - last < every)); then continue; fi
+    last=$now
+    if _qff_pr_round "$repo" "$n" "$branch"; then return 0; fi
+    if [[ $watch_why != "$logged" ]]; then
+      qff_log "PR watch $repo#$n: $watch_why"
+      logged=$watch_why
+    fi
+  done
 }
 
 # ─── notifying the owner ─────────────────────────
