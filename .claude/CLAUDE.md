@@ -222,8 +222,9 @@ too: it resumes once I remove the pause file (`paused_reason` says why it
 paused). Never start a pass, `install`, or touch its labels to answer.
 The factory runs only on the Studio: on another Mac only `waiting` and
 `quota` (account-wide, through that Mac's ccpulse) are real (logs, lock,
-agent, the pause, `retry` and the queue's eligibility are that Mac's), so
-say so instead of answering from the rest.
+agent, the pause, `retry`, the `label_owed` rows of `waiting` and the
+queue's eligibility are that Mac's), so say so instead of answering from
+the rest.
 
 ## Web search tool routing
 
