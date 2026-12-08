@@ -4980,12 +4980,16 @@ assert_eq "$rc|$(rec outcome)|$(rec attempts)" "0|retry|9" "retry: attempts 08 o
 assert_contains "$(summary)" "; factory paused (attempt 9 of 3)" "retry: ... past the ladder's end -> paused"
 
 # The retry can't be recorded: no factory:retry (nothing would ever resume it);
-# factory:working stays for orphan recovery, the factory failed (exit 1).
+# factory:working stays for orphan recovery, the factory failed (exit 1). The
+# record is still readable (an unreadable one is "run record unreadable" at the
+# trust check, before any retry is thought of): its directory stops taking
+# writes during the run.
 cli_reset; no_pr
 printf 1 >"$SHIM/claude.rc"
 claude_says 'gave up' "$UNCH"
-during_run "printf garbage >'$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json'"
+during_run "chmod 555 '$QFF_STATE_DIR/runs'"
 run_cli
+chmod 755 "$QFF_STATE_DIR/runs"
 assert_eq "$rc" "1" "retry: the record can't be written -> exit 1"
 assert_not_contains "$(logf gh.log)" "--add-label factory:retry" "retry: record failed -> no factory:retry"
 assert_not_contains "$(logf gh.log)" "--remove-label factory:working" "retry: record failed -> factory:working kept"
@@ -5262,7 +5266,7 @@ assert_eq "$(rec outcome)" "retry" "cooldown: still waiting"
 assert_eq "$out" "" "cooldown: no summary"
 
 # Due: the quota, the trust checks, the re-claim, then the resume itself.
-cli_reset; waiting_retry 1 $((WNOW - 1)); claimed_during_run
+cli_reset; waiting_retry 1 $((WNOW - 1)); claimed_opens_pr_during_run
 claude_says $'resumed\nFACTORY: merge-ready PR #12'
 run_cli
 assert_eq "$rc" "0" "resume: exit 0"
@@ -5388,7 +5392,7 @@ assert_not_contains "$(comments)" "PR review by" "PR review before resume, priva
 # No PR on record, and the resume names none: the PR thread is never read.
 cli_reset; no_pr; waiting_retry 1 $((WNOW - 1)); claude_says "FACTORY: stopped $EM Step 1: x"; run_cli
 assert_contains "$(logf claude.log)" "[--resume]" "no PR on record: resumes"
-assert_eq "$(ghc '--json visibility')" "1" "no PR on record: ... no visibility read for a PR thread (the one read is the watcher's)"
+assert_eq "$(ghc '--json visibility')" "2" "no PR on record: ... no visibility read for a PR thread (the two reads are the lookup's and the watcher's)"
 assert_order "no PR on record: ... which comes before the resume" "--json visibility" "claude -p --resume"
 assert_not_contains "$(logf gh.log)" "pulls/12/" "no PR on record: ... nor any PR review thread"
 assert_not_contains "$(logf gh.log)" "issues/12/comments" "no PR on record: ... nor a PR conversation"
@@ -5485,19 +5489,19 @@ assert_eq "$(rec outcome)" "retry" "quota over the line: still waiting"
 assert_not_contains "$(logf gh.log)" "issue edit" "quota over the line: not re-claimed"
 cli_reset; waiting_retry 1 $((WNOW - 1)); touch "$SHIM/ccpulse.fail"; run_cli
 assert_eq "$rc|$(rec outcome)" "1|retry" "quota unavailable: a due retry -> exit 1, still waiting"
-cli_reset; waiting_retry 1 $((WNOW - 1)); touch "$SHIM/add-label.factory:working.fail"; run_cli
+cli_reset; no_pr; waiting_retry 1 $((WNOW - 1)); touch "$SHIM/add-label.factory:working.fail"; run_cli
 assert_eq "$rc|$(rec outcome)" "1|retry" "re-claim fails: exit 1, still waiting"
 assert_eq "$(logf claude.log)" "" "re-claim fails: no run"
 assert_not_contains "$(logf gh.log)" "--remove-label factory:retry" "re-claim fails: factory:retry stays"
 assert_true "re-claim fails: no resume line" test ! -s "$QFF_LOG_DIR/runs.log"
 assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM re-claim failed" "re-claim fails: logged"
 # The labels are checked first, as for a fresh claim.
-cli_reset; waiting_retry 1 $((WNOW - 1)); claimed_during_run; run_cli
+cli_reset; waiting_retry 1 $((WNOW - 1)); claimed_opens_pr_during_run; run_cli
 assert_eq "$rc" "0" "re-claim: missing labels -> the resume still runs"
 assert_contains "$(logf gh.log)" "label create factory:working" "re-claim: a missing factory:working is created"
 assert_order "re-claim: label create, then factory:working on, then the resume" \
   "gh label create factory:working" "--add-label factory:working" "claude -p --resume"
-cli_reset; waiting_retry 1 $((WNOW - 1)); touch "$SHIM/label-list.fail"; run_cli
+cli_reset; no_pr; waiting_retry 1 $((WNOW - 1)); touch "$SHIM/label-list.fail"; run_cli
 assert_eq "$rc|$(rec outcome)" "1|retry" "re-claim: labels unavailable -> exit 1, still waiting"
 assert_contains "$(flog)" "pass: martinciu/ccpulse#547 $EM labels unavailable, the retry keeps waiting" "re-claim: labels unavailable -> logged"
 assert_eq "$(logf claude.log)" "" "re-claim: labels unavailable -> no run"
@@ -5514,7 +5518,7 @@ assert_eq "$(logf claude.log)" "" "cap over a due retry: no run"
 cli_reset; waiting_retry 1 $((WNOW + 600)); run_cli
 assert_order "cooldown: the orphan search comes before the waiting retry is read" \
   "gh search issues --owner martinciu --label factory:working" "gh issue view 547"
-cli_reset; waiting_retry 1 $((WNOW - 1)); chmod 555 "$QFF_STATE_DIR/runs"; run_cli; chmod 755 "$QFF_STATE_DIR/runs"
+cli_reset; no_pr; waiting_retry 1 $((WNOW - 1)); chmod 555 "$QFF_STATE_DIR/runs"; run_cli; chmod 755 "$QFF_STATE_DIR/runs"
 assert_eq "$rc" "1" "record unwritable at the re-claim: exit 1"
 assert_eq "$(logf claude.log)" "" "record unwritable at the re-claim: no run"
 assert_contains "$(comments)" "quickfix-factory: run record unavailable" "record unwritable at the re-claim: needs-you"
@@ -5563,7 +5567,7 @@ assert_contains "$(comments)" "quickfix-factory: retry record unreadable" "RF2: 
 assert_eq "$(logf claude.log)" "" "RF2: empty retry_at -> never taken as due"
 cli_reset; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 worktree=; run_cli
 assert_contains "$(comments)" "quickfix-factory: retry record unreadable" "RF2: no worktree on record -> needs-you"
-cli_reset; waiting_retry 1 $((WNOW - 1)); CLI_ENV=(QFF_TIMEOUT=1); echo 5 >"$SHIM/claude.sleep"; run_cli
+cli_reset; waiting_retry 1 $((WNOW - 1)); claimed_opens_pr_during_run; CLI_ENV=(QFF_TIMEOUT=1); echo 5 >"$SHIM/claude.sleep"; run_cli
 assert_eq "$rc|$(rec outcome)" "142|needs-you" "RF3: resume times out -> needs-you, exit 142"
 assert_eq "$(summary)" "$P outcome=needs-you rc=142 reason=run timed out" "RF3: summary"
 assert_not_contains "$(logf gh.log)" "--add-label factory:retry" "RF3: a timeout is no infrastructure failure"
@@ -5633,7 +5637,7 @@ assert_eq "$(cat "$SHIM/locked-547")|$(rec locked)" "false|" "bound, labels: the
 assert_eq "$(logf claude.log)" "" "bound, labels: no run"
 
 # factory:working can't be added, three passes in a row.
-cli_reset; waiting_retry 1 $((WNOW - 1)); touch "$SHIM/add-label.factory:working.fail"
+cli_reset; no_pr; waiting_retry 1 $((WNOW - 1)); touch "$SHIM/add-label.factory:working.fail"
 run_cli
 assert_eq "$rc|$(rec outcome)|$(rec misses)" "1|retry|1" "bound, re-claim: first miss"
 assert_contains "$(flog)" "$P $EM re-claim failed, the retry keeps waiting (miss 1 of 3)" "bound, re-claim: logged with its count"
@@ -5647,7 +5651,7 @@ assert_true "bound, re-claim: no resume line" test ! -s "$QFF_LOG_DIR/runs.log"
 assert_eq "$(logf claude.log)" "" "bound, re-claim: no run"
 
 # Misses of different kinds count together; the last one names the reason.
-cli_reset; waiting_retry 1 $((WNOW - 1)); touch "$SHIM/issue-state.fail"; run_cli
+cli_reset; no_pr; waiting_retry 1 $((WNOW - 1)); touch "$SHIM/issue-state.fail"; run_cli
 assert_eq "$rc|$(rec misses)" "1|1" "mixed: the issue unavailable -> miss 1"
 rm -f "$SHIM/issue-state.fail"; touch "$SHIM/label-list.fail"; run_cli
 assert_eq "$rc|$(rec outcome)|$(rec misses)" "1|retry|2" "mixed: then the labels unavailable -> miss 2"
@@ -5919,7 +5923,7 @@ assert_eq "$(grep -F -- '-X PUT' "$SHIM/gh.log")" "$LOCK_PUT
 $PR_PUT" "lock+retry: one lock call on the issue for the whole claim (then one on the PR the resume opened)"
 
 # Due and still locked: the lock is confirmed before the re-claim.
-cli_reset; waiting_retry 1 $((WNOW - 1)); claimed_during_run
+cli_reset; waiting_retry 1 $((WNOW - 1)); claimed_opens_pr_during_run
 claude_says $'resumed\nFACTORY: merge-ready PR #12'
 run_cli
 assert_order "lock+retry: the lock is confirmed before the re-claim and the resume" \
@@ -5991,7 +5995,7 @@ assert_eq "$(rec outcome)|$(rec locked)" "needs-you|1" "lock+retry: ... the drop
 # The resume's runs.log line can't be written (a directory sits where the
 # file goes): the issue is locked and claimed again by then, so the pass
 # hands it over instead of ending there.
-cli_reset; waiting_retry 1 $((WNOW - 1)); claimed_during_run
+cli_reset; no_pr; waiting_retry 1 $((WNOW - 1)); claimed_during_run
 claude_says $'resumed\nFACTORY: merge-ready PR #12'
 mkdir -p "$QFF_LOG_DIR/runs.log"
 run_cli
@@ -8867,7 +8871,9 @@ wcli; waiting_retry 1 $((WNOW - 1)); claimed_opens_pr_during_run
 claude_says $'resumed\nFACTORY: merge-ready PR #12'; run_cli
 assert_contains "$(logf claude.log)" "[--resume]" "watch, resume: the retry is resumed"
 assert_contains "$(logf gh.log)" "$PR_PUT" "watch, resume: the PR the resume opened is locked"
-assert_order "watch, resume: ... after the resume, before it is judged" "claude -p --resume" "pulls?head=" "$PR_PUT" "pr view 12"
+assert_order "watch, resume: the lookup before the resume (it finds none) comes first" "pulls?head=" "claude -p --resume"
+assert_order "watch, resume: ... the PR is locked after the resume, before it is judged" "claude -p --resume" "$PR_PUT" "pr view 12"
+assert_contains "$(between "claude -p --resume" "$PR_PUT")" "pulls?head=" "watch, resume: ... and the pass's round looks it up again after the resume, before it locks"
 assert_eq "$(grep -B1 '^claude -p' "$SHIM/calls.log" | head -n1)" "gh $VIS" "watch, resume: the watcher starts right before the resume"
 assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" "watch, resume: ... and the pass merges"
 # A resume whose record names its PR (an earlier attempt's watcher locked and
@@ -9555,6 +9561,92 @@ tcli; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=1
 pr_locked_in_time 12; run_cli
 assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=$U: PR review by bob" "before a resume, a finding on record: handed to the owner"
 assert_eq "$(logf claude.log)" "" "before a resume, a finding on record: ... no resume"
+
+# ── the lookup before a resume ──
+# A waiting retry whose record has no PR: its run may have opened one before it
+# died of an infrastructure failure, and the watcher had not recorded it. One
+# lookup of the claim's PR by its branch comes before the trust checks. It only
+# finds: it never locks, so a PR the factory didn't lock in time is handed to
+# the owner like a recorded one, and one that was locked in time goes on.
+lookups() { ghc 'pulls?head='; }   # PR lookups by head so far
+# The PR is found, and nobody locked it in time.
+tcli; waiting_retry 1 $((WNOW - 1)); run_cli
+assert_eq "$rc|$(summary)" "0|$P outcome=needs-you rc=- reason=$U: PR unlocked" "lookup before a resume, a PR found that was never locked: handed to the owner"
+assert_eq "$(rec pr)" "12" "lookup before a resume, a PR found that was never locked: ... it is recorded"
+assert_eq "$(logf claude.log)" "" "lookup before a resume, a PR found that was never locked: ... no resume"
+assert_not_contains "$(logf gh.log)" "$PR_PUT" "lookup before a resume, a PR found that was never locked: ... and it is not locked now"
+assert_contains "$(logf gh.log)" "--remove-label factory:retry" "lookup before a resume, a PR found that was never locked: ... factory:retry comes off"
+assert_eq "$(lookups)" "1" "lookup before a resume, a PR found that was never locked: ... one lookup"
+assert_contains "$(comments)" "/pull/12" "lookup before a resume, a PR found that was never locked: ... the hand-off links it"
+# The PR is found, and it was locked in time (the watcher locked it, the write of `pr` failed).
+tcli; waiting_retry 1 $((WNOW - 1)); pr_locked_in_time 12; claimed_during_run; run_cli
+assert_order "lookup before a resume, a PR found locked in time: the lookup, then the lock's history, then the resume" \
+  "pulls?head=" "$PR_HIST_Q" "claude -p --resume"
+assert_not_contains "$(logf gh.log)" "$PR_PUT" "lookup before a resume, a PR found locked in time: ... it is not locked again"
+assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" "lookup before a resume, a PR found locked in time: ... the resume merges"
+# A recorded PR is never looked up.
+tcli; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr=12; pr_locked_in_time 12; claimed_during_run; run_cli
+assert_contains "$(logf claude.log)" "[--resume]" "lookup before a resume, a PR on record: resumes"
+assert_eq "$(lookups)" "0" "lookup before a resume, a PR on record: ... no lookup at all"
+# No PR: the retry goes on, the lookup before the run.
+tcli; waiting_retry 1 $((WNOW - 1)); claimed_opens_pr_during_run; printf 1 >"$SHIM/claude.rc"
+claude_says $'gave up\nFACTORY: needs-you PR #12 '"$EM"' x' "$UNCH"; run_cli
+assert_order "lookup before a resume, no PR: the lookup comes before the resume" "pulls?head=" "claude -p --resume"
+assert_eq "$(rec outcome)|$(rec attempts)" "retry|2" "lookup before a resume, no PR: the resume runs (and waits again: an infrastructure failure)"
+assert_contains "$(logf gh.log)" "$PR_PUT" "lookup before a resume, no PR: the PR the resume opened is locked beside it"
+assert_eq "$(rec pr)|$(rec pr_locked)|$(cat "$SHIM/locked-12")" "12|12|true" "lookup before a resume, no PR: ... recorded, marked, and locked while the retry waits"
+# The repo is private: no PR is locked there, so none is looked up.
+tcli; waiting_retry 1 $((WNOW - 1)); echo PRIVATE >"$SHIM/visibility"; claimed_opens_pr_during_run; run_cli
+assert_contains "$(logf claude.log)" "[--resume]" "lookup before a resume, a private repo: resumes"
+assert_eq "$(lookups)" "0" "lookup before a resume, a private repo: ... no lookup before the resume, none after"
+# A failed lookup is a miss, like the three of a waiting retry (#505): it counts, and the retry keeps waiting.
+tcli; waiting_retry 1 $((WNOW - 1)); touch "$SHIM/pr-lookup.fail"; run_cli
+assert_eq "$rc|$(rec outcome)|$(rec misses)" "1|retry|1" "lookup fails: first miss -> exit 1, still waiting, misses 1"
+assert_contains "$(flog)" "$P $EM PR lookup failed, the retry keeps waiting (miss 1 of 3)" "lookup fails: ... logged with its count"
+assert_not_contains "$(logf gh.log)" "--remove-label factory:retry" "lookup fails: ... factory:retry stays on"
+assert_not_contains "$(logf gh.log)" "--add-label factory:working" "lookup fails: ... nothing is claimed"
+assert_eq "$(logf claude.log)" "" "lookup fails: ... no run"
+assert_eq "$(notified)" "0" "lookup fails: ... nobody is told below the bound"
+run_cli
+assert_eq "$rc|$(rec outcome)|$(rec misses)" "1|retry|2" "lookup fails: second miss -> misses 2"
+assert_contains "$(flog)" "$P $EM PR lookup failed, the retry keeps waiting (miss 2 of 3)" "lookup fails: ... logged with its count"
+run_cli
+assert_eq "$rc|$(rec outcome)" "1|needs-you" "lookup fails: third miss -> handed over, exit 1"
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=retry given up: PR lookup failed (3 passes)" "lookup fails: ... the reason names the lookup"
+assert_eq "$(notified)" "1" "lookup fails: ... one notification"
+assert_order "lookup fails: ... told first, then factory:retry off" "--add-label factory:needs-you" "--remove-label factory:retry"
+assert_eq "$(cat "$SHIM/locked-547")|$(rec locked)" "false|" "lookup fails: ... the issue is given back unlocked"
+assert_eq "$(logf claude.log)" "" "lookup fails: ... never a run"
+tcli; CLI_ENV=(QFF_RETRY_MISSES=1); waiting_retry 1 $((WNOW - 1)); touch "$SHIM/pr-lookup.fail"; run_cli
+assert_eq "$rc|$(rec outcome)" "1|needs-you" "lookup fails, QFF_RETRY_MISSES=1: the first miss gives the wait up"
+assert_contains "$(summary)" "reason=retry given up: PR lookup failed (1 passes)" "lookup fails, QFF_RETRY_MISSES=1: ... the reason"
+assert_eq "$(notified)" "1" "lookup fails, QFF_RETRY_MISSES=1: ... one notification"
+# The count starts over once the retry is re-claimed.
+tcli; waiting_retry 1 $((WNOW - 1)); touch "$SHIM/pr-lookup.fail"; run_cli
+rm -f "$SHIM/pr-lookup.fail"; no_pr; claude_says "FACTORY: stopped $EM Step 3: x"; run_cli
+assert_eq "$(rec misses)" "" "lookup fails, then answers: the re-claim clears the count"
+# A lookup that answers wrongly is a failed one (more than one PR with this head).
+tcli; waiting_retry 1 $((WNOW - 1))
+jq -c '. + .' "$SHIM/pr-lookup.json" >"$SHIM/pr-lookup.two" && mv "$SHIM/pr-lookup.two" "$SHIM/pr-lookup.json"; run_cli
+assert_eq "$rc|$(rec outcome)|$(rec misses)" "1|retry|1" "lookup finds two PRs: a miss, as a failed lookup"
+assert_eq "$(logf claude.log)" "" "lookup finds two PRs: ... no run"
+
+# A finding on record needs no PR on record to count (a round writes the finding,
+# then the PR: the second write may fail). A fresh claim clears it, so it is
+# written after the claim, from the run itself.
+FIND_HOOK="jq -c '.pr_finding = \"PR review by bob\"' '$RECF' >'$RECF.t' && mv '$RECF.t' '$RECF'"
+tcli; no_pr; claude_says "FACTORY: stopped $EM Step 1: x"; during_run "$FIND_HOOK"; run_cli
+assert_eq "$(rec pr)|$(rec pr_finding)" "|PR review by bob" "finding without a PR: (the record has the finding and no PR)"
+assert_eq "$(summary)" "$P outcome=needs-you rc=0 reason=$U: PR review by bob" \
+  "finding without a PR: the reason is the finding, not what the run said"
+tcli; no_pr; printf 1 >"$SHIM/claude.rc"; claude_says 'gave up' "$API_ERR"; during_run "$FIND_HOOK"; run_cli
+assert_eq "$(rec outcome)|$(rec pr_finding)" "needs-you|PR review by bob" "finding without a PR, an infrastructure failure: the owner takes over"
+assert_not_contains "$(logf gh.log)" "--add-label factory:retry" "finding without a PR, an infrastructure failure: ... never a retry"
+assert_eq "$(summary)" "$P outcome=needs-you rc=1 reason=$U: PR review by bob" "finding without a PR, an infrastructure failure: ... the reason is the finding"
+# The same before a resume: the record of a waiting retry keeps it.
+tcli; no_pr; waiting_retry 1 $((WNOW - 1)); qff_record_write martinciu/ccpulse 547 pr_finding="PR review by bob"; run_cli
+assert_eq "$(summary)" "$P outcome=needs-you rc=- reason=$U: PR review by bob" "finding without a PR, before a resume: handed to the owner"
+assert_eq "$(logf claude.log)" "" "finding without a PR, before a resume: ... no resume"
 
 tcli; clear_fixtures
 
