@@ -527,16 +527,31 @@ untrusted_reason() {
 # controlling terminal (launchd). The subshell keeps $$, the pass's pid, which
 # is what release_lock compares with the lock's: the pass's traps are reset in
 # it first, so however it ends it leaves the pass lock alone.
+#
+# The pass's stderr is closed for the fork. With job control on, bash's forked
+# child sets its process group too, and reports a failure on the stderr it
+# inherited, before the launch's own redirections apply ("child setpgid (N to
+# N): Operation not permitted": the parent sets the same group, and under load
+# the child now and then loses; measured, 9 launches in 3200). The loop leads
+# its group either way, and `jobs` lists it as before. stderr is kept on a
+# descriptor of its own (err) and put back right after the fork; the subshell
+# closes its copy first. A `{ …; } 2>/dev/null` around the launch would close
+# stderr too, but bash keeps the copy it saves open in the subshell, which
+# would then hold the pass's stderr for as long as the loop lives. Should the
+# save fail, the loop starts as it is, with stderr open at the fork.
 watch_start() {
-  local had
+  local had err=""
   watch_pid="" pr_private=0
   if _qff_pr_private "$repo"; then pr_private=1; return 0; fi
   if [[ -n $pr ]]; then return 0; fi
   had=${-//[^m]/}
   set -m
-  ( trap - EXIT HUP INT TERM
+  exec {err}>&2 2>/dev/null || err=""
+  ( [[ -z $err ]] || exec {err}>&-
+    trap - EXIT HUP INT TERM
     qff_pr_watch "$repo" "$n" "$branch" "$worktree" "$$" ) </dev/null >/dev/null 2>&1 &
   watch_pid=${!:-}
+  [[ -z $err ]] || exec 2>&"$err" {err}>&- || true
   [[ -n $had ]] || set +m
   return 0
 }

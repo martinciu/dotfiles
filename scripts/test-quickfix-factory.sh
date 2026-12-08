@@ -8285,7 +8285,11 @@ logged() { grep -q -F -- "$1" "$QFF_LOG_DIR/factory.log" 2>/dev/null; }
 # what it had running lives on: the pass signals the loop's whole group
 # (watch_stop), and a call that signal comes too late for still lands like
 # this. watch_fg runs the loop to its end: out, rc and took (whole seconds).
-watch_bg() { set -m; ( PATH="${WBIN:+$WBIN:}$PATH"; qff_pr_watch "$@" ) & WP=$!; set +m; }
+# The fork sits in a group whose stderr is closed: under job control bash's
+# forked child may report "child setpgid … Operation not permitted" there (the
+# CLI's watch_start closes it too; the loop's own output is thrown away by
+# qff_pr_watch either way).
+watch_bg() { set -m; { ( PATH="${WBIN:+$WBIN:}$PATH"; qff_pr_watch "$@" ) & } 2>/dev/null; WP=$!; set +m; }
 wgone() { ! pgrep -g "$WP" >/dev/null 2>&1; }
 wkill_loop() { { kill "$WP"; wait "$WP"; } 2>/dev/null; }
 wkill() {
@@ -8718,6 +8722,20 @@ assert_eq "$(jq -r '"\(.pr)|\(.pr_locked)|\(.pr_finding // "")"' "$SHIM/rec-at-j
 assert_eq "$(summary)" "$P outcome=merged rc=0 reason=merged PR #12" "pass: ... and the pass merges as before"
 assert_eq "$(cat "$SHIM/cli.err")" "" "pass: ... with nothing on stderr (the loop is stopped silently)"
 assert_true "pass: ... and the pass lock is released" test ! -e "$QFF_STATE_DIR/lock"
+
+# What an empty stderr above can't show: with job control on, bash's forked
+# child sets its process group too, and reports a failure on the stderr it
+# inherited, before the launch's own redirections apply ("child setpgid (N to
+# N): Operation not permitted": the parent sets the same group, and under load
+# the child now and then loses; measured, 9 launches in 3200, none when they
+# run one after another). No single launch can force that, so the launch's
+# shape is pinned, as the statements of watch_start in their order: the pass's
+# stderr saved and closed, the fork (the subshell closing its copy of the saved
+# stderr first, so the loop holds nothing of the pass's), stderr put back.
+launch=$(awk '/^watch_start\(\) \{/,/^}/' "$CLI" \
+  | grep -oE 'exec \{err\}>&2 2>/dev/null|exec \{err\}>&-|2>&1 &$|exec 2>&"\$err" \{err\}>&-' | tr '\n' '|')
+assert_eq "$launch" 'exec {err}>&2 2>/dev/null|exec {err}>&-|2>&1 &|exec 2>&"$err" {err}>&-|' \
+  "watch_start: the pass's stderr is closed for the fork and put back after it (what bash's child reports at the fork goes nowhere)"
 
 # The watcher is at work while the run is: the run pushes its branch and opens
 # its PR (the hook, once the loop has taken its baseline), and the PR is locked
