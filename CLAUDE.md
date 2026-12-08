@@ -231,7 +231,9 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   factory cools down, then resumes the session with `/mc:factory <n> resume`
   (`QFF_RETRY_DELAYS`, default `1800 7200`; `QFF_INFRA_DENIALS`, default 3); the
   ladder's end pauses the factory and notifies once; needs gruppo's factory.md
-  resume mode. After a
+  resume mode; a waiting retry that can't be re-read or re-claimed for
+  `QFF_RETRY_MISSES` passes in a row (default 3) goes to the owner, and a
+  hand-over label that failed is retried by the janitor. After a
   merge to `main`, the owner runs bootstrap, then `quickfix-factory install`
   (refuses off the Studio, or before bootstrap linked `~/.local/bin/quickfix-factory`).
   Read-only `quickfix-factory status [--json]` (now: lock, quota, queue, waiting, retry) and
