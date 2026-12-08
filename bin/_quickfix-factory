@@ -1508,9 +1508,9 @@ qff_pr_find() {
 # of at every round.
 #
 # The steps, each of them safe to repeat:
-#   1. The record already has `pr` → done, nothing is called. No readable
-#      record → not yet: the watcher never makes one, a lock needs a claim to
-#      belong to.
+#   1. The record already has `pr` → done, nothing is called (step 6 says
+#      what that does and does not prove). No readable record → not yet: the
+#      watcher never makes one, a lock needs a claim to belong to.
 #   2. qff_pr_find. A failed lookup and "no PR yet" are both "not yet".
 #   3. A mark is never moved off a PR the factory locked: when the record's
 #      pr_locked names another number than the PR found (the claim's PR was
@@ -1525,8 +1525,13 @@ qff_pr_find() {
 #      the record's pr_finding, unless there is one already: a finding is
 #      never cleared for this claim, and never replaced by a later one. A
 #      finding that can't be written is "not yet", so step 6 can't hide it.
-#   6. pr=<found>, written last: a record that has `pr` is a round that
-#      finished.
+#   6. pr=<found>, written last: a round that was cut short leaves no `pr`,
+#      so the next one takes it up again. The reverse does not hold: `pr` in
+#      the record is no proof that a round locked that PR. The pass writes it
+#      too (judge_run, once gh shows the PR the run named is this run's), and
+#      a resume reads it back. A round then does nothing (step 1), and the
+#      lock check (qff_pr_lock_reason) refuses that PR afterwards: a PR
+#      nobody locked in time is refused, which is the intended outcome.
 #
 # Everything that writes (the unlock, the lock, the record) runs in this shell,
 # never inside $(…): the loop is killed the moment the run returns, and a kill
@@ -1574,8 +1579,8 @@ _qff_pr_round() {
 # qff_pr_watch_round <owner/repo> <n> <branch> → one round of the watcher (the
 # steps: _qff_pr_round), for the pass itself: once the run has returned and
 # the loop is stopped, a last round finds a PR the loop hadn't seen yet. rc 0:
-# done (the record names the claim's PR; when it already did, nothing is
-# called). rc 1: not yet, the cause logged as "PR watch <owner/repo>#<n>:
+# done (the record names a PR; when it already did, whoever wrote it, nothing
+# is called). rc 1: not yet, the cause logged as "PR watch <owner/repo>#<n>:
 # <cause>" ("no PR yet" is one of them). Prints nothing. Whether the repo is
 # private is the caller's to know: this locks whatever PR the lookup finds.
 qff_pr_watch_round() {
@@ -1617,8 +1622,13 @@ _QFF_PR_WATCH_FRESH=120
 #                this watch, within the last 120 s (_QFF_PR_WATCH_FRESH).
 #   pushed       every QFF_PR_WATCH_PUSHED s: the ref exists otherwise, a ref
 #                that was there at the loop's first look included (a resume of
-#                a run that had pushed). 5 s keeps a PR opened then inside
-#                QFF_PR_LOCK_MAX_GAP's 10 s.
+#                a run that had pushed). The interval is met at a look, on
+#                a whole-second clock: with the defaults (a look every 2 s,
+#                5 s) that is the third look as a rule, the second now and
+#                then, so a lookup every 4 to 6 s. A PR opened right after one
+#                waits that long, plus the round's own calls before its PUT
+#                (the lookup, a read of the lock state): inside
+#                QFF_PR_LOCK_MAX_GAP's 10 s by a few seconds, not by five.
 #   not pushed   every QFF_PR_WATCH_SLOW s: no ref, or a worktree git can't
 #                read. A safety net for a push the local ref didn't record.
 # The first look, one tick in, is what "was there before" means: a ref pushed

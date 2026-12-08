@@ -7387,15 +7387,35 @@ wait_until() {
 }
 gone() { ! kill -0 "$1" 2>/dev/null; }
 locked12() { [ "$(cat "$SHIM/locked-12" 2>/dev/null)" = true ]; }
-looked() { grep -q -F -- "show-ref --verify --hash" "$SHIM/calls.log" 2>/dev/null; }   # the loop took its first look
+# looked [n] → the loop has logged n looks at the ref (default: one). based → it
+# has taken its baseline: its first look has returned. The git shim logs a look
+# before git reads the ref, so one logged look proves nothing about the read;
+# the loop runs one command at a time, so a second logged look does. A test that
+# pushes during the watch waits for `based` first: a ref moved before the first
+# read would be the baseline itself, and the push would not be seen as one.
+looked() {
+  local c; c=$(grep -c -F -- "show-ref --verify --hash" "$SHIM/calls.log" 2>/dev/null)
+  [ "${c:-0}" -ge "${1:-1}" ]
+}
+based() { looked 2; }
 lookups() { local c; c=$(grep -c -- 'pulls?head=' "$SHIM/gh.log" 2>/dev/null); echo "${c:-0}"; }
 lookups_ge() { [ "$(lookups)" -ge "$1" ]; }
 logged() { grep -q -F -- "$1" "$QFF_LOG_DIR/factory.log" 2>/dev/null; }
-# watch_bg <args …> → the loop in the background, its pid in WP; wkill stops and
-# reaps it, whatever the test's outcome. watch_fg runs it to its end: out, rc
-# and took (whole seconds).
-watch_bg() { qff_pr_watch "$@" & WP=$!; }
-wkill() { { kill "$WP"; wait "$WP"; } 2>/dev/null; }
+# watch_bg <args …> → the loop in the background, its pid in WP. It runs in a
+# process group of its own (job control, for the launch only), with $WBIN first
+# in its PATH when that is set. wkill ends the loop and whatever it had running
+# (a sleep, a git or gh call), whatever the test's outcome, and waits until
+# none of it is left (wgone): nothing of one test's loop outlives the test or
+# writes into the next one's logs. wkill_loop kills the loop's shell alone, as
+# the pass does. watch_fg runs the loop to its end: out, rc and took (whole
+# seconds).
+watch_bg() { set -m; ( PATH="${WBIN:+$WBIN:}$PATH"; qff_pr_watch "$@" ) & WP=$!; set +m; }
+wgone() { ! pgrep -g "$WP" >/dev/null 2>&1; }
+wkill_loop() { { kill "$WP"; wait "$WP"; } 2>/dev/null; }
+wkill() {
+  { kill -- -"$WP"; kill "$WP"; wait "$WP"; } 2>/dev/null   # the group, and the loop by its pid all the same
+  wait_until 5 wgone || kill -KILL -- -"$WP" 2>/dev/null
+}
 watch_fg() { local t0=$SECONDS; out=$(qff_pr_watch "$@" 2>&1); rc=$?; took=$((SECONDS - t0)); }
 
 wfresh; set_pr_lookup 12; QFF_PR_WATCH_SLOW=1
@@ -7412,12 +7432,21 @@ assert_true "watch: the pass dies mid-run -> the loop ends on its own within 2 s
 wkill
 assert_eq "$(logf gh.log)" "" "watch: ... without a call to GitHub"
 
-wfresh; set_pr_lookup 12; QFF_PR_WATCH_TICK=0.6
-watch_bg $LR 547 547 "$WT" $$
-sleep 0.2
-assert_eq "$(logf calls.log)" "" "watch: each iteration sleeps first: nothing is read or asked before the first tick"
-assert_true "watch: ... the first look at the ref comes after it" wait_until 4 looked
+# Each iteration sleeps first. Shown by order, not by the clock: for this one
+# loop `sleep` is a shim that logs to calls.log, as git and gh do. The test
+# shell keeps the real one, so its own polls stay out of the log.
+wfresh; set_pr_lookup 12; QFF_PR_WATCH_SLOW=600
+mkdir -p "$T/sleep-shim"
+printf '#!/opt/homebrew/bin/bash\necho "sleep $*" >>"%s"\nexec "%s" "$@"\n' "$SHIM/calls.log" "$(type -P sleep)" >"$T/sleep-shim/sleep"
+chmod +x "$T/sleep-shim/sleep"
+WBIN="$T/sleep-shim" watch_bg $LR 547 547 "$WT" $$
+assert_true "watch: the loop takes look after look at the ref" wait_until 15 looked 2
 wkill
+assert_eq "$(head -n 4 "$SHIM/calls.log" 2>/dev/null)" "sleep 0.1
+$READ
+sleep 0.1
+$READ" "watch: each iteration sleeps first: one sleep of QFF_PR_WATCH_TICK, then one look at the ref, and nothing before the first sleep"
+assert_true "watch: ... and a loop that is killed leaves nothing running" wgone
 
 wfresh; set_pr_lookup 12; QFF_PR_WATCH_SLOW=1
 watch_fg $LR 547 547 "$WT" $$
@@ -7428,7 +7457,7 @@ assert_eq "$(grep '^git ' "$SHIM/calls.log" | sort -u)" "$READ" "watch: one loca
 
 wfresh; set_pr_lookup 12; QFF_PR_WATCH_SLOW=600
 watch_bg $LR 547 547 "$WT" $$
-wait_until 5 looked; sleep 1
+wait_until 15 based; sleep 1
 assert_eq "$(logf gh.log)" "" "watch: just pushed: with no ref, after 1 s GitHub has not been asked"
 wgit update-ref "$REF" HEAD
 assert_true "watch: ... the ref appears -> the PR is locked within 3 s" wait_until 3 locked12
@@ -7443,7 +7472,7 @@ assert_eq "$rc:$out|$((took <= 4))|$(cat "$SHIM/locked-12" 2>/dev/null)" "0:|1|t
 
 wfresh; set_pr_lookup 12; wgit update-ref "$REF" HEAD~1; QFF_PR_WATCH_PUSHED=600 QFF_PR_WATCH_SLOW=600
 watch_bg $LR 547 547 "$WT" $$
-wait_until 5 looked; sleep 1
+wait_until 15 based; sleep 1
 assert_eq "$(logf gh.log)" "" "watch: pushed is not just pushed: a ref from before the watch -> after 1 s GitHub has not been asked"
 wgit update-ref "$REF" HEAD
 assert_true "watch: ... the ref moves to another commit -> the PR is locked within 3 s" wait_until 3 locked12
@@ -7453,7 +7482,7 @@ wkill
 # The just-pushed tier ends: its 120 s (_QFF_PR_WATCH_FRESH) are 1 s here.
 wfresh; QFF_PR_WATCH_PUSHED=600 QFF_PR_WATCH_SLOW=600; _QFF_PR_WATCH_FRESH=1
 watch_bg $LR 547 547 "$WT" $$
-wait_until 5 looked
+wait_until 15 based
 wgit update-ref "$REF" HEAD
 assert_true "watch: just pushed and no PR yet -> GitHub is asked at every tick (PUSHED and SLOW are 600 s here)" wait_until 3 lookups_ge 2
 settled=0
@@ -7466,7 +7495,7 @@ assert_eq "$settled" "1" "watch: ... once the push is older than that, back to e
 
 wfresh; qff_record_write $LR 547 branch=547-fix/x; set_pr_lookup 12 '.head.ref = "547-fix/x"'; QFF_PR_WATCH_SLOW=600
 watch_bg $LR 547 547-fix/x "$WT" $$
-wait_until 5 looked
+wait_until 15 based
 wgit update-ref "$REF-fix/x" HEAD
 assert_true "watch: a branch with a slash (547-fix/x): its ref appears -> the PR is locked within 3 s" wait_until 3 locked12
 wait_until 3 gone "$WP"; wkill
@@ -7510,7 +7539,7 @@ chmod +x "$SHIM/gh.hook"
 watch_bg $LR 547 547 "$T/no-such-worktree" $$   # no repo to look at: the slow tier still asks
 assert_true "watch: a worktree that can't be read -> still a lookup every QFF_PR_WATCH_SLOW s (the lock call starts)" \
   wait_until 6 test -e "$SHIM/put.started"
-wkill
+wkill_loop   # the loop's shell alone, as the pass kills it: its lock call lives on
 assert_eq "$(wrec pr_locked)|$(wrec pr)|$(cat "$SHIM/locked-12" 2>/dev/null)" "12||" \
   "watch: killed while its lock call runs: the mark is recorded, the lock and the record's pr are not there yet"
 rnd   # the pass's own last round, while the killed loop's PUT is still on its way
@@ -7523,6 +7552,8 @@ assert_true "watch: ... the killed loop's PUT lands too: two lock events from on
 out=$(QFF_PR_LOCK_MAX_GAP=600 qff_pr_lock_reason $LR 12); rc=$?
 assert_eq "$rc:$out" "0:" "watch: ... and the lock check stays clean (the first lock event counts)"
 assert_eq "$(wrec pr)|$(wrec pr_locked)|$(cat "$SHIM/locked-12")" "12|12|true" "watch: ... the record and the lock are as the round left them"
+assert_true "watch: ... and with that call over, nothing of the killed loop is left running" wait_until 15 wgone
+wkill
 
 # always rc 0, nothing printed, never a hot loop
 while IFS='|' read -r what args <&3; do
