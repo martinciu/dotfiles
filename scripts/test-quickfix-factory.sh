@@ -6916,6 +6916,173 @@ assert_eq "$rc:$out" "1:PR review by bob" "pr lock: ... and only an exact PRIVAT
 clear_fixtures
 rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"
 
+# ─── section: qff_pr_lock / qff_pr_unlock ───
+echo
+echo "qff_pr_lock / qff_pr_unlock"
+
+new_world
+LR=martinciu/ccpulse
+plk() { qff_pr_lock $LR 547 12; }
+pul() { qff_pr_unlock $LR 547; }
+prec() { qff_record_get $LR 547 "$1" 2>/dev/null; }
+pworld() { clear_fixtures; reset_logs; rm -rf "${QFF_STATE_DIR:?}" "${QFF_LOG_DIR:?}"; }
+
+# qff_pr_lock
+pworld
+# The record must say pr_locked=12 by the time the lock call is made.
+printf '#!/opt/homebrew/bin/bash\ncase " $* " in *" -X PUT "*) cp "%s" "%s" 2>/dev/null ;; esac\n' \
+  "$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json" "$SHIM/rec-at-put.json" >"$SHIM/gh.hook"; chmod +x "$SHIM/gh.hook"
+out=$(plk); rc=$?
+assert_eq "$rc:$out|$(cat "$SHIM/locked-12")|$(prec pr_locked)" "0:|true|12" "pr lock: an unlocked PR is locked and recorded"
+assert_eq "$(jq -r .pr_locked "$SHIM/rec-at-put.json" 2>/dev/null)" "12" "pr lock: the record is written before the lock call"
+assert_eq "$(grep -c -- 'issues/12 --jq .locked' "$SHIM/gh.log")" "2" "pr lock: the state of the PR is read before the call and read back after it"
+assert_contains "$(logf gh.log)" "api repos/martinciu/ccpulse/issues/12/lock -X PUT" "pr lock: PUT on the PR's lock endpoint"
+assert_eq "$(ls "$SHIM"/locked-* 2>/dev/null | sed 's|.*/||')" "locked-12" "pr lock: the issue's own lock state is never touched"
+assert_eq "$(prec locked)" "" "pr lock: ... nor the record's locked field"
+pworld; echo true >"$SHIM/locked-12"; out=$(plk); rc=$?
+assert_eq "$rc:$out|$(prec pr_locked)" "0:|" "pr lock: a PR found locked is left alone and not marked"
+assert_not_contains "$(logf gh.log)" "/lock" "pr lock: ... no lock call"
+assert_eq "$(ls -A "$QFF_STATE_DIR/runs" 2>/dev/null)" "" "pr lock: ... and no record is made for it"
+pworld; touch "$SHIM/locked.fail"; out=$(plk); rc=$?
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock: an unreadable state locks nothing"
+assert_not_contains "$(logf gh.log)" "/lock" "pr lock: ... nothing is locked blind"
+assert_eq "$(prec pr_locked)" "" "pr lock: ... and nothing is marked"
+pworld; printf 'garbage\n' >"$SHIM/locked-12"; out=$(plk); rc=$?
+assert_eq "$rc:$out" "1:PR lock unavailable" "pr lock: a state that is neither true nor false locks nothing"
+pworld; touch "$SHIM/lock.fail"; out=$(plk); rc=$?
+assert_eq "$rc:$out|$(prec pr_locked)" "1:PR lock failed|12" "pr lock: a failed call keeps the mark"
+pworld; touch "$SHIM/lock.noop"; out=$(plk); rc=$?
+assert_eq "$rc:$out" "1:PR lock failed" "pr lock: a call that changes nothing (lock.noop)"
+assert_eq "$(prec pr_locked)" "12" "pr lock: ... keeps the mark too"
+pworld; mkdir -p "$QFF_STATE_DIR"; : >"$QFF_STATE_DIR/runs"   # a file where the records dir goes
+out=$(plk 2>/dev/null); rc=$?
+assert_eq "$rc:$out" "1:PR lock failed" "pr lock: a record that can't be written"
+assert_not_contains "$(logf gh.log)" "/lock" "pr lock: ... and no lock nobody would remember"
+for args in "martinciu 547 12" "martinciu/ccpulse 5x 12" "martinciu/ccpulse '' 12" "martinciu/ccpulse 547 1x" "martinciu/ccpulse 547 ''" "../x/y 547 12"; do
+  pworld
+  out=$(eval "qff_pr_lock $args" 2>&1); rc=$?
+  assert_eq "$rc:$out:$(logf gh.log)" "1:PR lock unavailable:" "pr lock: arguments '$args' -> 'PR lock unavailable', no gh call"
+done
+pworld
+out=$(qff_pr_lock $LR 547 $'12\n13' 2>&1); rc=$?
+assert_eq "$rc:$out:$(logf gh.log)" "1:PR lock unavailable:" "pr lock: a PR number with a newline is refused, no gh call"
+pworld; qff_record_write $LR 547 locked=1 outcome=running; out=$(plk); rc=$?
+assert_eq "$rc:$(prec locked):$(prec outcome):$(prec pr_locked)" "0:1:running:12" "pr lock: the marks of the issue and of the run are kept"
+
+# qff_pr_unlock
+pworld; echo true >"$SHIM/locked-12"; out=$(pul); rc=$?
+assert_eq "$rc:$out|$(logf gh.log)" "0:|" "pr unlock: no run record -> nothing to do, gh is not called"
+qff_record_write $LR 547 outcome=running; reset_logs; out=$(pul); rc=$?
+assert_eq "$rc|$(logf gh.log)" "0|" "pr unlock: nothing marked -> gh is not called"
+assert_eq "$(cat "$SHIM/locked-12")" "true" "pr unlock: ... a PR the owner locked stays locked"
+qff_record_write $LR 547 pr_locked= ; reset_logs; out=$(pul); rc=$?
+assert_eq "$rc|$(logf gh.log)" "0|" "pr unlock: an empty mark -> gh is not called"
+qff_record_write $LR 547 pr_locked=12; reset_logs; out=$(pul); rc=$?
+assert_eq "$rc|$(cat "$SHIM/locked-12")|$(prec pr_locked)" "0|false|" "pr unlock: the factory's lock comes off and the mark is cleared"
+assert_eq "$out" "" "pr unlock: ... silently"
+assert_contains "$(logf gh.log)" "api repos/martinciu/ccpulse/issues/12/lock -X DELETE" "pr unlock: DELETE on the PR's lock endpoint"
+assert_eq "$(grep -c -- 'issues/12 --jq .locked' "$SHIM/gh.log")" "1" "pr unlock: the state is read back after the call"
+pworld; echo true >"$SHIM/locked-12"; qff_record_write $LR 547 pr_locked=12; touch "$SHIM/unlock.fail"; out=$(pul); rc=$?
+assert_eq "$rc|$(prec pr_locked)" "1|12" "pr unlock: a failed call keeps the mark"
+for f in unlock.fail unlock.noop locked.fail; do
+  pworld; echo true >"$SHIM/locked-12"; qff_record_write $LR 547 outcome=running pr_locked=12; touch "$SHIM/$f"
+  out=$(pul); rc=$?
+  assert_eq "$rc:$out|$(prec pr_locked)" "1:|12" "pr unlock: $f -> rc 1, silent, the mark stays for a retry"
+done
+pworld; qff_record_write $LR 547 pr_locked=12; out=$(pul); rc=$?   # never actually locked
+assert_eq "$rc|$(cat "$SHIM/locked-12")|$(prec pr_locked)" "0|false|" "pr unlock: a mark on a PR that isn't locked -> a no-op unlock, cleared"
+pworld; echo true >"$SHIM/locked-12"; echo true >"$SHIM/locked-13"; qff_record_write $LR 547 pr=13 pr_locked=12; out=$(pul); rc=$?
+assert_contains "$(logf gh.log)" "issues/12/lock -X DELETE" "pr unlock: targets pr_locked (12), not pr (13)"
+assert_not_contains "$(logf gh.log)" "issues/13" "pr unlock: ... pr (13) is not even read"
+assert_eq "$rc|$(cat "$SHIM/locked-12")|$(cat "$SHIM/locked-13")|$(prec pr)" "0|false|true|13" "pr unlock: ... 13 stays locked, 12 comes off"
+for bad in '12a' '12/../../x' '-1' '1 2'; do
+  pworld; echo true >"$SHIM/locked-12"; mkdir -p "$QFF_STATE_DIR/runs"
+  jq -nc --arg v "$bad" '{repo:"martinciu/ccpulse", n:"547", pr_locked:$v}' >"$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json"
+  out=$(pul); rc=$?
+  assert_eq "$rc:$out|$(logf gh.log)" "0:|" "pr unlock: a mark that is not a number ('$bad') -> nothing to do, gh is not called"
+done
+pworld; echo true >"$SHIM/locked-12"; mkdir -p "$QFF_STATE_DIR/runs"
+printf 'garbage' >"$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json"   # a record that isn't JSON
+out=$(pul); rc=$?
+assert_eq "$rc:$out|$(logf gh.log)" "0:|" "pr unlock: an unreadable run record -> nothing to do, gh is not called"
+assert_eq "$(cat "$SHIM/locked-12")" "true" "pr unlock: ... a PR it can't show it locked stays locked"
+out=$(qff_pr_unlock martinciu 547); rc=$?
+assert_eq "$rc:$out|$(logf gh.log)" "0:|" "pr unlock: a bad repo -> nothing to do, gh is not called"
+pworld; echo true >"$SHIM/locked-12"; qff_record_write $LR 547 pr_locked=12
+# the unlock call leaves a record nobody can update: the lock is off, the failure to clear is logged
+printf '#!/opt/homebrew/bin/bash\ncase " $* " in *" -X DELETE "*) printf garbage >"%s" ;; esac\n' \
+  "$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json" >"$SHIM/gh.hook"; chmod +x "$SHIM/gh.hook"
+out=$(pul); rc=$?
+assert_eq "$rc:$out|$(cat "$SHIM/locked-12")" "0:|false" "pr unlock: the lock comes off even when the mark can't be cleared"
+assert_contains "$(flog)" "PR unlock martinciu/ccpulse#547: record update failed" "pr unlock: ... and the failure to clear is logged"
+
+# the PR's mark and the issue's mark are independent
+pworld; echo true >"$SHIM/locked-547"; echo true >"$SHIM/locked-12"; qff_record_write $LR 547 locked=1 pr_locked=12
+out=$(pul); rc=$?
+assert_eq "$rc|$(cat "$SHIM/locked-547")|$(prec locked)|$(cat "$SHIM/locked-12")|$(prec pr_locked)" "0|true|1|false|" \
+  "pr unlock: the issue stays locked and marked"
+echo true >"$SHIM/locked-12"; qff_record_write $LR 547 pr_locked=12; reset_logs
+out=$(qff_issue_unlock $LR 547); rc=$?
+assert_eq "$rc|$(cat "$SHIM/locked-547")|$(prec locked)|$(cat "$SHIM/locked-12")|$(prec pr_locked)" "0|false||true|12" \
+  "pr unlock: qff_issue_unlock in turn leaves the PR locked and marked"
+
+# the record fields
+pworld
+out=$(qff_record_write $LR 547 pr_locked=12a 2>&1); rc=$?
+assert_eq "$rc:$out" "1:qff_record_write: bad pr_locked: 12a" "record: pr_locked takes a number or nothing"
+assert_eq "$(ls -A "$QFF_STATE_DIR/runs" 2>/dev/null)" "" "record: ... and a refused pr_locked writes nothing"
+for bad in -1 ' 12' $'12\n' 1.5 0x1; do
+  shown=${bad//$'\n'/\\n}
+  qff_record_write $LR 547 pr_locked="$bad" 2>/dev/null; rc=$?
+  assert_eq "$rc:$(ls -A "$QFF_STATE_DIR/runs" 2>/dev/null)" "1:" "record: pr_locked '$shown' is refused"
+done
+qff_record_write $LR 547 pr_locked=12; rc=$?
+assert_eq "$rc:$(prec pr_locked)" "0:12" "record: pr_locked=12 round-trips"
+qff_record_write $LR 547 pr_locked=; rc=$?
+assert_eq "$rc:$(prec pr_locked)|$(jq -r '.pr_locked | type' "$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json")" "0:|string" "record: pr_locked= clears it (an empty string)"
+qff_record_write $LR 547 pr_finding="PR review by bob"; rc=$?
+assert_eq "$rc:$(prec pr_finding)" "0:PR review by bob" "record: pr_finding round-trips"
+qff_record_write $LR 547 pr_finding="PR review by żółw (a=b)"
+assert_eq "$(prec pr_finding)" "PR review by żółw (a=b)" "record: ... text with accents and an equals sign is kept as is"
+qff_record_write $LR 547 pr_finding=$'PR review\nby bob\tand\x01\rmore\x7f'
+assert_eq "$(prec pr_finding)" "PR review by bob and  more " "record: pr_finding control characters are stored as spaces, one each"
+assert_eq "$(jq -r '.pr_finding | test("[[:cntrl:]]")' "$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json")" "false" "record: ... none is left in the stored value"
+qff_record_write $LR 547 worktree=$'a\nb'
+assert_eq "$(prec worktree)" $'a\nb' "record: only pr_finding is cleaned, other fields keep what they are given"
+# the same bytes in every locale: the daemon runs under launchd with none, a caller may force C
+cat >"$T/pr-finding-locale.sh" <<'CHILD'
+source "$1"
+QFF_STATE_DIR=$2
+qff_record_write martinciu/ccpulse 547 pr_finding=$'PR żółw a\nb \xc2\x85 c\x01' || echo write-failed
+qff_record_get martinciu/ccpulse 547 pr_finding
+CHILD
+for loc in "" "LC_ALL=C" "LANG=en_US.UTF-8"; do
+  rm -rf "${T:?}/pr-finding-state"
+  out=$(env -i HOME=/nohome PATH="$SHIM:$ORIG_PATH" ${loc:+"$loc"} "$BASH" "$T/pr-finding-locale.sh" "$LIB" "$T/pr-finding-state" 2>&1)
+  assert_eq "$out" "PR żółw a b   c " "record: pr_finding is cleaned the same way in a bare env / ${loc:-<no locale>} (a C1 character too)"
+done
+rm -rf "${T:?}/pr-finding-state"
+assert_eq "$(jq -r '[.[] | type] | unique | join(",")' "$QFF_STATE_DIR/runs/martinciu__ccpulse__547.json")" "string" "record: the new fields are JSON strings like the rest"
+
+# strict mode: the caller's set -euo pipefail, and `if ! out=$(…)`
+pworld
+cat >"$T/pr-lock-strict.sh" <<'CHILD'
+set -euo pipefail
+source "$1"
+if ! r=$(qff_pr_lock martinciu/ccpulse 547 12); then echo "lock=blocked:$r"; else echo "lock=clean"; fi
+if qff_pr_unlock martinciu/ccpulse 547; then echo "unlock=ok"; else echo "unlock=rc1"; fi
+CHILD
+out=$(PATH="$SHIM:$ORIG_PATH" "$BASH" "$T/pr-lock-strict.sh" "$LIB" 2>&1)
+assert_eq "$out" $'lock=clean\nunlock=ok' "pr lock: a lock and an unlock under set -euo pipefail"
+assert_eq "$(cat "$SHIM/locked-12")" "false" "pr lock: ... the PR is unlocked at the end"
+pworld; touch "$SHIM/lock.fail"
+out=$(PATH="$SHIM:$ORIG_PATH" "$BASH" "$T/pr-lock-strict.sh" "$LIB" 2>&1)
+assert_eq "$out" $'lock=blocked:PR lock failed\nunlock=ok' "pr lock: a failure reads as a reason under 'if ! r=\$(…)' (the failed lock is then unlocked, a no-op)"
+pworld; echo true >"$SHIM/locked-12"; qff_record_write $LR 547 pr_locked=12; touch "$SHIM/unlock.noop"
+out=$(PATH="$SHIM:$ORIG_PATH" "$BASH" "$T/pr-lock-strict.sh" "$LIB" 2>&1)
+assert_eq "$out" $'lock=clean\nunlock=rc1' "pr unlock: rc 1 when the PR still reads locked, and the script survives it"
+pworld
+
 # ─── sections end here — append new sections ABOVE this line ──
 
 # ─── Summary ────────────────────────────────

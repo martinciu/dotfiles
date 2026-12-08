@@ -71,6 +71,17 @@
 #                                  unlock it again, only when the run record
 #                                  says locked=1; rc 0 silent, rc 1 when it
 #                                  could not be unlocked (record keeps locked=1)
+#   qff_pr_lock <owner/repo> <n> <pr>
+#                                  lock the conversation of pull request <pr>
+#                                  (opened by the run of <owner/repo>#<n>) and
+#                                  note it in that run's record (pr_locked=<pr>);
+#                                  rc 0 silent when it is locked on return, else
+#                                  rc 1 + reason: PR lock unavailable | PR lock
+#                                  failed
+#   qff_pr_unlock <owner/repo> <n>
+#                                  unlock the PR the record's pr_locked names, and
+#                                  only that one; rc 0 silent, rc 1 when it could
+#                                  not be unlocked (record keeps pr_locked)
 #   qff_skip_reason <owner/repo> <n> <checkout> <issue_json>
 #                                  rc 0, silent: eligible; else rc 1 + reason
 #   qff_queue_walk [--all] [--issue <owner/repo>#<n>]
@@ -100,9 +111,9 @@
 #                                  <owner>__<repo>__<n>.json (get: rc 1 when
 #                                  there is no readable record)
 #                                  (fields: checkout project branch worktree
-#                                  session_id pr started outcome bead locked,
-#                                  plus attempts retry_at infra for outcome
-#                                  retry)
+#                                  session_id pr started outcome bead locked
+#                                  pr_locked pr_finding, plus attempts retry_at
+#                                  infra for outcome retry)
 #   qff_retry_pending              the run record waiting on outcome retry with the
 #                                  smallest retry_at, as <repo>\t<n>\t<retry_at>\t
 #                                  <attempts>; the others are logged; nothing when
@@ -166,9 +177,9 @@
 #     means no retries); set-but-empty stays empty for all three.
 #     Sourcing creates nothing on disk.
 #   • qff_comment_reason, qff_edit_reason, qff_pr_comment_reason,
-#     qff_pr_lock_reason, qff_skip_reason, qff_lock_reason and qff_issue_lock
-#     share one contract: rc 0 and silent when clean, else rc 1 and the reason
-#     on stdout.
+#     qff_pr_lock_reason, qff_skip_reason, qff_lock_reason, qff_issue_lock and
+#     qff_pr_lock share one contract: rc 0 and silent when clean, else rc 1 and
+#     the reason on stdout.
 #     qff_merge_gate is the same on failure, but on success prints the head
 #     oid it verified. Call them as `if ! out=$(qff_…); then …` — never
 #     `if out=$(…)`.
@@ -1215,8 +1226,13 @@ _qff_record_path() {
 # reader never sees half a record. rc 1 (stderr says why, nothing written)
 # for a bad id, an unknown field, an outcome other than running / needs-you /
 # ready / merged / retry, a locked other than 1 or empty (1 = the factory
-# locked the issue's conversation and must unlock it), or an existing record
-# that isn't a JSON object.
+# locked the issue's conversation and must unlock it), a pr_locked that isn't a
+# number or empty (the PR the factory locked and must unlock), or an existing
+# record that isn't a JSON object. pr_finding is free text that began as a
+# reason about an untrusted author: it is stored with every control character
+# (a line break, a C1 character included) turned into a space, so it can't
+# break a log line or a notification; jq does it, so the result is the same
+# in any locale (launchd gives the daemon none). No other field is changed.
 qff_record_write() {
   local repo="${1-}" n="${2-}" f kv k v json tmp
   local -a named=()
@@ -1229,7 +1245,7 @@ qff_record_write() {
     k=${kv%%=*} v=${kv#*=}
     case $k in
       checkout | project | branch | worktree | session_id | pr | started | outcome | bead \
-        | attempts | retry_at | infra | locked) ;;
+        | attempts | retry_at | infra | locked | pr_locked | pr_finding) ;;
       *) echo "qff_record_write: unknown field: $k" >&2; return 1 ;;
     esac
     if [[ $k == outcome && ! $v =~ ^(running|needs-you|ready|merged|retry)$ ]]; then
@@ -1237,6 +1253,9 @@ qff_record_write() {
     fi
     if [[ $k == locked && ! $v =~ ^1?$ ]]; then
       echo "qff_record_write: bad locked: $v" >&2; return 1
+    fi
+    if [[ $k == pr_locked && ! $v =~ ^[0-9]*$ ]]; then
+      echo "qff_record_write: bad pr_locked: $v" >&2; return 1
     fi
     named+=(--arg "$k" "$v")
   done
@@ -1246,7 +1265,9 @@ qff_record_write() {
   else
     json='{}'
   fi
-  json=$(jq -c -e --arg repo "$repo" --arg n "$n" "${named[@]}" '. + $ARGS.named' <<<"$json" 2>/dev/null) \
+  json=$(jq -c -e --arg repo "$repo" --arg n "$n" "${named[@]}" \
+    '. + ($ARGS.named | if has("pr_finding") then .pr_finding |= gsub("[[:cntrl:]]"; " ") else . end)' \
+    <<<"$json" 2>/dev/null) \
     || { echo "qff_record_write: jq failed" >&2; return 1; }
   mkdir -p "${f%/*}" 2>/dev/null || { echo "qff_record_write: can't create ${f%/*}" >&2; return 1; }
   tmp=$(mktemp "${f%/*}/.record.XXXXXX" 2>/dev/null) \
@@ -1346,6 +1367,55 @@ qff_issue_unlock() {
   if ! state=$(_qff_issue_locked "$repo" "$n") || [[ $state != false ]]; then return 1; fi
   if ! qff_record_write "$repo" "$n" locked= 2>/dev/null; then
     qff_log "unlock $repo#$n: record update failed"
+  fi
+  return 0
+}
+
+# Lock the conversation of pull request <pr> of <owner/repo>, the PR the run of
+# <owner/repo>#<n> opened, so nobody without write access can add (or delete) a
+# comment on it while the gate may read it. Mirrors qff_issue_lock (a PR is an
+# issue to the lock endpoint): rc 0 and silent when it is locked on return; a PR
+# already locked is left alone (rc 0, no call, the record is not marked). Else
+# rc 1 + one reason: "PR lock unavailable" (the state can't be read, or bad
+# arguments: nothing is locked blind) or "PR lock failed" (the record can't be
+# written, the call fails, or the PR doesn't read locked afterwards). The mark
+# is the run record's of <owner/repo>#<n>: pr_locked=<pr> (the number, not a
+# flag), written before the call and kept on a failure, so the unlock that
+# follows is idempotent. The issue's own lock and its `locked` field are not
+# touched.
+qff_pr_lock() {
+  local repo="${1-}" n="${2-}" pr="${3-}" state
+  if ! _qff_record_path "$repo" "$n" >/dev/null || [[ ! $pr =~ ^[0-9]+$ ]]; then
+    echo "PR lock unavailable"; return 1
+  fi
+  if ! state=$(_qff_issue_locked "$repo" "$pr"); then echo "PR lock unavailable"; return 1; fi
+  if [[ $state == true ]]; then return 0; fi
+  if ! qff_record_write "$repo" "$n" pr_locked="$pr"; then echo "PR lock failed"; return 1; fi
+  if ! gh api "repos/$repo/issues/$pr/lock" -X PUT >/dev/null 2>&1 </dev/null; then
+    echo "PR lock failed"; return 1
+  fi
+  if ! state=$(_qff_issue_locked "$repo" "$pr") || [[ $state != true ]]; then
+    echo "PR lock failed"; return 1
+  fi
+  return 0
+}
+
+# Unlock the pull request the run record of <owner/repo>#<n> says the factory
+# locked: the number in its pr_locked, and only that one (the record's `pr` may
+# name another). rc 0, nothing called, when there is no record, it is unreadable
+# or pr_locked is empty or not a number (a PR found locked is never unlocked).
+# Otherwise the unlock call, then the state read back: rc 0 only when it reads
+# false, and then pr_locked is cleared in the record (a failure to clear is
+# logged). rc 1 when the call fails or the PR doesn't read unlocked; the record
+# keeps pr_locked, so a later unlock retries. Always silent.
+qff_pr_unlock() {
+  local repo="${1-}" n="${2-}" pr state
+  pr=$(qff_record_get "$repo" "$n" pr_locked 2>/dev/null) || return 0
+  if [[ ! $pr =~ ^[0-9]+$ ]]; then return 0; fi
+  if ! gh api "repos/$repo/issues/$pr/lock" -X DELETE >/dev/null 2>&1 </dev/null; then return 1; fi
+  if ! state=$(_qff_issue_locked "$repo" "$pr") || [[ $state != false ]]; then return 1; fi
+  if ! qff_record_write "$repo" "$n" pr_locked= 2>/dev/null; then
+    qff_log "PR unlock $repo#$n: record update failed"
   fi
   return 0
 }
