@@ -1846,15 +1846,17 @@ qff_retry_pending() {
 # An issue that already carries factory:merged was merged by the factory (the
 # pass died, or failed to remove the label, after the merge): only
 # factory:working is removed and its run record deleted — no needs-you.
-# The factory's own lock (the record says locked=1) comes off with the label:
-# once the hand-off label is on and before factory:working is removed — a
-# failed unlock keeps factory:working, so the next pass retries it (the owner
-# is not told again) — and, for an already merged issue, before the label and
-# the record go (a failed unlock is only logged there). A recorded retry is
-# the exception: it loses factory:working and keeps its lock, because the
-# issue stays locked while a retry waits.
+# The factory's own locks come off with the label: the issue's (the record says
+# locked=1) and the pull request's (it says pr_locked=<pr>; never the record's
+# pr, and never a PR found locked, which was never marked). Once the hand-off
+# label is on and before factory:working is removed both are tried, whichever
+# fails — a failed unlock keeps factory:working, so the next pass retries it
+# (the owner is not told again) — and, for an already merged issue, before the
+# label and the record go (a failed unlock is only logged there, each on its
+# own). A recorded retry is the exception: it loses factory:working and keeps
+# its locks, because the issue and its PR stay locked while a retry waits.
 _qff_recover_one() {
-  local repo="$1" n="$2" raw live outcome checkout branch sid pr labelled retrylabel
+  local repo="$1" n="$2" raw live outcome checkout branch sid pr labelled retrylabel unlock_failed=0
   local -a extra=()
   raw=$(gh issue view "$n" -R "$repo" --json state,labels 2>/dev/null </dev/null) || raw=""
   live=$(jq -r -e 'if type == "object" and (.labels | type) == "array"
@@ -1867,6 +1869,9 @@ _qff_recover_one() {
     merged)
       if ! qff_issue_unlock "$repo" "$n"; then
         qff_log "orphan $repo#$n: already merged — unlock failed"
+      fi
+      if ! qff_pr_unlock "$repo" "$n"; then
+        qff_log "orphan $repo#$n: already merged — PR unlock failed"
       fi
       if ! gh issue edit "$n" -R "$repo" --remove-label factory:working >/dev/null 2>&1 </dev/null; then
         qff_log "orphan $repo#$n: already merged — removing factory:working failed"; return 0
@@ -1920,7 +1925,10 @@ _qff_recover_one() {
     qff_log "orphan $repo#$n: needs-you label failed — factory:working kept, retried next pass"
     return 0
   fi
-  if ! qff_issue_unlock "$repo" "$n"; then
+  # Both are tried, whichever fails.
+  if ! qff_issue_unlock "$repo" "$n"; then unlock_failed=1; fi
+  if ! qff_pr_unlock "$repo" "$n"; then unlock_failed=1; fi
+  if ((unlock_failed)); then
     qff_log "orphan $repo#$n: unlock failed — factory:working kept, retried next pass"
     return 0
   fi
@@ -1936,11 +1944,11 @@ _qff_recover_one() {
 # from its run record, "-" when unknown), its record's outcome becomes
 # needs-you (a record is written when there is none), then factory:working is
 # removed; one already labelled factory:merged only loses factory:working
-# (and its record). The factory's own lock comes off before factory:working
-# does (on a hand-off: once the owner was told); a recorded retry keeps it
-# (see _qff_recover_one). rc 0 (per-issue trouble is logged); rc 2 when the
-# search itself failed or its answer is unreadable — the caller logs and goes
-# on.
+# (and its record). The factory's own locks (the issue's, and the PR the record
+# marks) come off before factory:working does (on a hand-off: once the owner
+# was told); a recorded retry keeps them (see _qff_recover_one). rc 0
+# (per-issue trouble is logged); rc 2 when the search itself failed or its
+# answer is unreadable — the caller logs and goes on.
 qff_recover_orphans() {
   local raw listed line
   local -a lines
@@ -3251,13 +3259,16 @@ _qff_janitor_owed() {
 
 # One run record (see qff_janitor). Every early return leaves it in place.
 # First, before any other decision about the record: when it still says
-# locked=1 (its repo and number valid), the factory's own lock is retried, one
-# attempt per record per pass. Outcome retry keeps its lock (it is meant to be
-# on); needs-you / ready: the owner was told, so it comes off; any other
-# outcome is a pass that died, and only a closed issue is unlocked (an open one
-# is orphan recovery's, found by its factory:working label; one that can't be
-# read is left for the next pass). A failure is logged, and the record goes on
-# as it would have.
+# locked=1 or names a PR in pr_locked (its repo and number valid), the
+# factory's own locks are retried, one attempt each per record per pass: the
+# issue's (qff_issue_unlock) and the pull request's (qff_pr_unlock, the number
+# in pr_locked, never the record's pr). Outcome retry keeps its locks (they are
+# meant to be on); needs-you / ready: the owner was told, so they come off; any
+# other outcome is a pass that died, and only a closed issue is unlocked (an
+# open one is orphan recovery's, found by its factory:working label; one that
+# can't be read is left for the next pass; one read serves both locks). Both
+# are tried, whichever fails. A failure is logged (each lock on its own line),
+# and the record goes on as it would have.
 # Next, a needs-you record that says owed=factory:needs-you (its repo and
 # number valid) has the labels of its hand-over finished (_qff_janitor_owed),
 # one try per record per pass. owed is read from the record only at outcome
@@ -3266,7 +3277,7 @@ _qff_janitor_owed() {
 _qff_janitor_one() {
   local file="$1" raw repo n outcome branch pr checkout project bead
   local view verdict merged="" merged_oid="" lookup=1 listed session live b src tip wtdirty have_branch=0
-  local valid=0 unlock=0 issue istate
+  local valid=0 unlock=0 issue istate marked=0
   local -a v failed=()
   raw=$(jq -r 'if type != "object" then error("not an object") else
       [.repo, .n, .outcome, .branch, .pr, .checkout, .project, .bead]
@@ -3279,7 +3290,9 @@ _qff_janitor_one() {
   repo=${v[0]} n=${v[1]} outcome=${v[2]} branch=${v[3]} pr=${v[4]}
   checkout=${v[5]} project=${v[6]} bead=${v[7]}
   if _qff_repo_ok "$repo" && [[ $n =~ ^[0-9]+$ ]]; then valid=1; fi
-  if ((valid)) && [[ $(qff_record_get "$repo" "$n" locked 2>/dev/null) == 1 ]]; then
+  if ((valid)) && [[ $(qff_record_get "$repo" "$n" locked 2>/dev/null) == 1 ]]; then marked=1; fi
+  if ((valid && !marked)) && [[ $(qff_record_get "$repo" "$n" pr_locked 2>/dev/null) =~ ^[0-9]+$ ]]; then marked=1; fi
+  if ((marked)); then
     case $outcome in
       retry) ;;
       needs-you | ready) unlock=1 ;;
@@ -3294,8 +3307,15 @@ _qff_janitor_one() {
         esac ;;
     esac
   fi
-  if ((unlock)) && ! qff_issue_unlock "$repo" "$n"; then
-    qff_log "janitor: $repo#$n — unlock failed"
+  if ((unlock)); then
+    # Independent: a failure of one never keeps the other from being tried, and
+    # neither keeps the owed-label retry below from running.
+    if ! qff_issue_unlock "$repo" "$n"; then
+      qff_log "janitor: $repo#$n — unlock failed"
+    fi
+    if ! qff_pr_unlock "$repo" "$n"; then
+      qff_log "janitor: $repo#$n — PR unlock failed"
+    fi
   fi
   if ((valid)) && [[ $outcome == needs-you ]] \
     && [[ $(qff_record_get "$repo" "$n" owed 2>/dev/null) == factory:needs-you ]]; then
@@ -3448,13 +3468,14 @@ _qff_janitor_one() {
 # bead, else <issue_prefix>-<n>), the primary fast-forward, and the record is
 # deleted, unless wt remove failed (then it stays for the next pass). A record
 # without the issue's branch is never touched (logged each pass).
-# Before any of that, for every record that still says locked=1 (any outcome):
-# the factory's own lock is retried, once per record per pass. outcome retry is
-# left locked (a waiting retry keeps its lock); needs-you / ready: unlocked
-# (the owner was told), whether the issue is open or closed; any other outcome
-# (a pass that died): unlocked only when the issue is closed — an open one is
-# orphan recovery's, one that can't be read is left for the next pass (logged).
-# A failed unlock is logged, and tried again next pass only while the record
+# Before any of that, for every record that still says locked=1 or names a PR in
+# pr_locked (any outcome): the factory's own locks are retried, the issue's and
+# the PR's, once each per record per pass. outcome retry is left locked (a
+# waiting retry keeps its locks); needs-you / ready: unlocked (the owner was
+# told), whether the issue is open or closed; any other outcome (a pass that
+# died): unlocked only when the issue is closed — an open one is orphan
+# recovery's, one that can't be read is left for the next pass (logged). A
+# failed unlock is logged, and tried again next pass only while the record
 # stays: a record that qualifies is cleaned up and deleted as above all the
 # same, and then nothing remembers the lock — it stays until the owner takes
 # it off by hand.

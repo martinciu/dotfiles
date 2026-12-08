@@ -780,23 +780,35 @@ quota_or_exit() {
 # more write, after the failed removal). The janitor of a later pass finishes
 # the labels from that (_qff_janitor_owed). A pass that holds factory:working
 # never writes owed.
-# The factory's lock (the run record says locked=1) comes off here too, and
-# only here for a pass that ends: after a merge before the record is deleted
-# (the unlock reads it; a failure costs a log line and a notification, nothing
-# else), and on needs-you / ready once the owner was told and the record says
-# so. A failed unlock there keeps factory:working, so the next pass's orphan
-# recovery retries it; a pass that holds factory:retry has no such label to
-# keep (no pass would find a kept factory:retry), so the failure is only
-# logged, factory:retry comes off as it would have, and the janitor retries
-# the unlock from the record (it keeps locked=1). A retry hand-off never
-# unlocks: the issue stays locked while the retry waits.
+# The factory's locks come off here too, and only here for a pass that ends:
+# the issue's (the run record says locked=1) and the pull request's (it says
+# pr_locked=<pr>: qff_pr_unlock unlocks that number, whatever the record's pr
+# says; a PR found locked was never marked and stays as it is). After a merge
+# both come off before the record is deleted (the unlocks read it; each
+# failure costs a log line and a notification, nothing else, and one does not
+# keep the other from being tried), and on needs-you / ready (a held PR is
+# ready too) once the owner was told and the record says so. A failed unlock
+# there, either one, keeps factory:working, so the next pass's orphan recovery
+# retries it; a pass that holds factory:retry (a waiting retry handed over,
+# one given up at the bound included) has no such label to keep (no pass would
+# find a kept factory:retry), so the failure is only logged, factory:retry
+# comes off as it would have, and the janitor retries the unlock from the
+# record (it keeps locked=1 or pr_locked). A retry hand-off never unlocks:
+# the issue and the PR stay locked while the retry waits.
 finish_pass() {
-  local summary unlock_failed=0 keep=0
+  local summary unlock_failed=0 keep=0 prl
   keep_held=0 summary_tail="" kept_why=""
   if [[ $outcome == merged ]]; then
     if ! qff_issue_unlock "$repo" "$n"; then
       qff_log "pass: $repo#$n — unlock failed after the merge"
       qff_notify "quick-fix factory" "$repo#$n: merged, but the issue is still locked — unlock it by hand"
+    fi
+    # A failed unlock leaves pr_locked in the record (rc 1 says it was a number
+    # there), so the number for the notification is read before the record goes.
+    if ! qff_pr_unlock "$repo" "$n"; then
+      prl=$(QFF_NO_LOG=1 qff_record_get "$repo" "$n" pr_locked) || prl="?"
+      qff_log "pass: $repo#$n — PR unlock failed after the merge"
+      qff_notify "quick-fix factory" "$repo#$n: merged, but PR #$prl is still locked — unlock it by hand"
     fi
     qff_record_delete "$repo" "$n" || { qff_log "pass: $repo#$n — run record delete failed"; internal=1; }
   elif [[ $outcome == retry ]]; then
@@ -812,7 +824,9 @@ finish_pass() {
     else
       record outcome="$outcome"
     fi
+    # Both are tried, whichever fails: one failure keeps factory:working (below).
     if ! qff_issue_unlock "$repo" "$n"; then unlock_failed=1; fi
+    if ! qff_pr_unlock "$repo" "$n"; then unlock_failed=1; fi
   fi
   if ((keep_held)); then
     keep=1
@@ -884,9 +898,10 @@ retry_miss() {
 #      at the QFF_RETRY_MISSES-th miss in a row, needs-you and exit 1;
 #      closed, or open without factory:retry (the owner removed it) → the
 #      retry is dropped: record needs-you (so the janitor cleans up once a PR
-#      merges), the factory's lock taken off (the issue stayed locked while
-#      the retry waited; a failed unlock is only logged and the record keeps
-#      locked=1 for the janitor), a summary line, no label touched, and back
+#      merges), the factory's locks taken off (the issue and the PR the record
+#      marks stayed locked while the retry waited; each is tried, a failed
+#      unlock is only logged and the record keeps locked=1 / pr_locked for the
+#      janitor), a summary line, no label touched, and back
 #      to the caller (the next waiting retry, or the queue once none waits,
 #      this same pass);
 #      open and still factory:working (the retry
@@ -970,6 +985,9 @@ resume_retry() {
       fi
       if ! qff_issue_unlock "$repo" "$n"; then
         qff_log "pass: $id — unlock failed"
+      fi
+      if ! qff_pr_unlock "$repo" "$n"; then
+        qff_log "pass: $id — PR unlock failed"
       fi
       out="pass: $id outcome=needs-you rc=- reason=retry dropped: $live"
       qff_log "$out"
@@ -1216,10 +1234,19 @@ started=$(date +%s)
 set_runbase
 project=$(qff_project_for "$checkout") || project=""
 # A fresh claim starts the retry ladder and its miss count over, forgets a label
-# an earlier claim still owed, and drops the resume files an earlier claim of
-# this issue left today (the report would count them with this one).
+# an earlier claim still owed and the PR it marked (and what the watcher read on
+# it), and drops the resume files an earlier claim of this issue left today (the
+# report would count them with this one). A PR the record still marks is
+# unlocked first, once: the reset below would forget the mark, and with it the
+# only way to find that lock again. A failure is logged and notified and the
+# claim goes on (a record without a mark costs no call).
+if ! qff_pr_unlock "$repo" "$n"; then
+  prl=$(QFF_NO_LOG=1 qff_record_get "$repo" "$n" pr_locked) || prl="?"
+  qff_log "pass: $repo#$n — PR #$prl from an earlier claim is still locked"
+  qff_notify "quick-fix factory" "$repo#$n: PR #$prl from an earlier claim is still locked — unlock it by hand"
+fi
 record checkout="$checkout" project="$project" started="$started" outcome=running \
-  branch= bead= worktree= session_id= pr= attempts= retry_at= infra= misses= owed=
+  branch= bead= worktree= session_id= pr= attempts= retry_at= infra= misses= owed= pr_locked= pr_finding=
 rm -f -- "$runbase".r*.json "$runbase".r*.err 2>/dev/null \
   || qff_log "pass: $repo#$n — stale resume files not removed"
 
