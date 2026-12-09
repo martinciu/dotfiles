@@ -51,6 +51,15 @@
 #                                  PR comment, review comment and review is by
 #                                  the owner or a trusted commenter; else rc 1 +
 #                                  reason (fails closed)
+#   qff_pr_lock_reason <owner/repo> <pr>
+#                                  rc 0 silent when the repo is private, or the PR
+#                                  is locked, was locked within QFF_PR_LOCK_MAX_GAP
+#                                  seconds of its creation and was never unlocked,
+#                                  by GitHub's own history; else rc 1 + reason: PR
+#                                  lock unavailable | PR lock lifted | PR unlocked |
+#                                  PR locked late (<N> s) (fails closed)
+#   qff_pr_knobs_reason            rc 0 silent when the QFF_PR_* knobs are valid;
+#                                  else rc 1 + "bad <NAME> (<value>)"
 #   qff_lock_reason <owner/repo> <n>
 #                                  rc 0 silent when the issue's conversation is
 #                                  locked; else rc 1 + reason: issue unlocked, or
@@ -63,6 +72,42 @@
 #                                  unlock it again, only when the run record
 #                                  says locked=1; rc 0 silent, rc 1 when it
 #                                  could not be unlocked (record keeps locked=1)
+#   qff_pr_lock <owner/repo> <n> <pr>
+#                                  lock the conversation of pull request <pr>
+#                                  (opened by the run of <owner/repo>#<n>) and
+#                                  note it in that run's record (pr_locked=<pr>);
+#                                  rc 0 silent when it is locked on return, else
+#                                  rc 1 + reason: PR lock unavailable | PR lock
+#                                  failed
+#   qff_pr_unlock <owner/repo> <n>
+#                                  unlock the PR the record's pr_locked names, and
+#                                  only that one; rc 0 silent, rc 1 when it could
+#                                  not be unlocked (record keeps pr_locked)
+#   qff_pr_find <owner/repo> <branch>
+#                                  the number of the claim's PR: the one open PR
+#                                  whose head is <branch> of <owner/repo> itself,
+#                                  by QFF_OWNER; nothing when there is none; rc 1
+#                                  (nothing printed) when that can't be told: a
+#                                  failed lookup, an odd answer, two such PRs
+#   qff_pr_watch_round <owner/repo> <n> <branch>
+#                                  one round of the PR watcher: find the claim's
+#                                  PR, lock it (qff_pr_lock), read its thread once
+#                                  under the lock (a failing answer goes to the
+#                                  record's pr_finding), then record it (pr);
+#                                  rc 0 done (the record already has pr: nothing
+#                                  is called), rc 1 not yet, the cause logged;
+#                                  prints nothing
+#   qff_pr_watch <owner/repo> <n> <branch> <worktree> <pass-pid>
+#                                  the watcher's loop, run in the background
+#                                  beside a headless run: a round at every
+#                                  QFF_PR_WATCH_TICK for 120 s after a push shows
+#                                  on the branch's remote-tracking ref in
+#                                  <worktree>, every QFF_PR_WATCH_PUSHED s while
+#                                  that ref exists otherwise, every
+#                                  QFF_PR_WATCH_SLOW s without one; ends when a
+#                                  round is done, <pass-pid> is gone or
+#                                  QFF_TIMEOUT s have passed; always rc 0, prints
+#                                  nothing, may be killed at any moment
 #   qff_skip_reason <owner/repo> <n> <checkout> <issue_json>
 #                                  rc 0, silent: eligible; else rc 1 + reason
 #   qff_queue_walk [--all] [--issue <owner/repo>#<n>]
@@ -92,10 +137,11 @@
 #                                  <owner>__<repo>__<n>.json (get: rc 1 when
 #                                  there is no readable record)
 #                                  (fields: checkout project branch worktree
-#                                  session_id pr started outcome bead locked,
-#                                  plus attempts retry_at infra misses for outcome
-#                                  retry, and owed: the label a hand-over still
-#                                  owes, empty or factory:needs-you)
+#                                  session_id pr started outcome bead locked
+#                                  pr_locked pr_finding, plus attempts
+#                                  retry_at infra misses for outcome retry,
+#                                  and owed: the label a hand-over still owes,
+#                                  empty or factory:needs-you)
 #   qff_retry_pending              the run record waiting on outcome retry with the
 #                                  smallest retry_at, as <repo>\t<n>\t<retry_at>\t
 #                                  <attempts>; the others are logged; nothing when
@@ -108,14 +154,17 @@
 #   qff_recover_orphans            factory:working issues of a dead pass →
 #                                  needs-you (already factory:merged: only
 #                                  factory:working comes off); the factory's own
-#                                  lock comes off before factory:working does
-#                                  (a recorded retry keeps it); rc 2 when the
+#                                  locks (the issue's, and the PR's the record
+#                                  marks) come off before factory:working does
+#                                  (a recorded retry keeps both); rc 2 when the
 #                                  search failed
 #   qff_merge_gate <owner/repo> <n> <pr> <worktree> <branch> <started> <result_text>
 #                                  rc 0 + the verified head oid on stdout (pass
 #                                  it to qff_merge); else rc 1 + the first failure
 #                                  (the issue itself is re-read first: still open,
-#                                  a claimed quick-fix, not handed off)
+#                                  a claimed quick-fix, not handed off; before
+#                                  the PR's thread, what the watcher found on it
+#                                  and qff_pr_lock_reason)
 #   qff_hold_reason <owner/repo> <pr>
 #                                  rc 0 silent: nothing holds the PR; rc 1 +
 #                                  reason: a changed path is on the base
@@ -130,8 +179,9 @@
 #                                  else ran)
 #   qff_janitor                    clean up after issues the owner took over
 #                                  once their PR is merged; first retries a lock
-#                                  a record still says is the factory's (a dead
-#                                  pass's closed issue, a failed unlock), then
+#                                  a record still says is the factory's, the
+#                                  issue's (locked=1) or a PR's (pr_locked): a dead
+#                                  pass's closed issue, a failed unlock; then
 #                                  finishes the labels of a hand-over a record
 #                                  says still owes one (owed); always rc 0
 #   qff_status_json                the factory's state right now as one JSON object
@@ -166,8 +216,11 @@
 #     means no retries); set-but-empty stays empty for all three.
 #     Sourcing creates nothing on disk.
 #   • qff_comment_reason, qff_edit_reason, qff_pr_comment_reason,
-#     qff_skip_reason, qff_lock_reason and qff_issue_lock share one contract:
-#     rc 0 and silent when clean, else rc 1 and the reason on stdout.
+#     qff_pr_lock_reason, qff_skip_reason, qff_lock_reason, qff_issue_lock and
+#     qff_pr_lock share one contract: rc 0 and silent when clean, else rc 1 and
+#     the reason on stdout; so do the knob checks (qff_retry_knobs_reason,
+#     qff_pr_knobs_reason, qff_quota_knobs_reason) and the watcher's finding
+#     (_qff_pr_finding_reason, which the CLI's trust checks ask too).
 #     qff_merge_gate is the same on failure, but on success prints the head
 #     oid it verified. Call them as `if ! out=$(qff_…); then …` — never
 #     `if out=$(…)`.
@@ -209,6 +262,12 @@
 : "${QFF_RETRY_DELAYS=1800 7200}"   # no colon: set-but-empty stays empty (no retries)
 : "${QFF_INFRA_DENIALS:=3}"      # denials on a clean run that mean auto mode is off
 : "${QFF_RETRY_MISSES:=3}"       # passes a waiting retry may miss before it is given up
+: "${QFF_PR_LOCK_MAX_GAP:=10}"   # seconds a PR may be open before it is locked; later is a refusal
+: "${QFF_PR_WATCH_TICK:=2}"      # seconds (may be fractional) between two looks of the PR watcher
+                                 # at the branch's remote-tracking ref
+: "${QFF_PR_WATCH_PUSHED:=5}"    # seconds between its PR lookups while that ref exists
+                                 # (right after a push it saw: one at every look)
+: "${QFF_PR_WATCH_SLOW:=30}"     # seconds between its PR lookups while there is no such ref
 
 # Append "<date> <time> <msg>" to $QFF_LOG_DIR/factory.log. A diagnostic must
 # never break the caller: an unwritable log dir is silently ignored. With
@@ -529,19 +588,28 @@ qff_comment_reason() {
   esac
 }
 
+# rc 0 only when <owner/repo>'s visibility reads exactly PRIVATE (only people the
+# owner let in can write there, so nothing on a PR there needs checking); rc 1
+# for anything else: PUBLIC, INTERNAL, another answer, or a failed call. Not
+# knowing is never "private".
+_qff_pr_private() {
+  local vis
+  vis=$(gh repo view "${1-}" --json visibility --jq .visibility 2>/dev/null </dev/null) || return 1
+  [[ $vis == PRIVATE ]]
+}
+
 # qff_pr_comment_reason <owner/repo> <pr> → reason contract. On a public repo
 # anyone can comment on or review the factory's PR, so an author other than the
 # owner / QFF_TRUSTED_COMMENTERS stops the run. Only a repo whose visibility
-# reads exactly PRIVATE skips the check (only people the owner let in can write
-# there); PUBLIC, INTERNAL, a gh error or any other answer runs it. The
-# conversation, the review comments and the reviews are read in that order;
-# the first untrusted author is the reason. Fails closed: an unreadable list
-# is "PR comments unavailable", never an empty one.
+# reads exactly PRIVATE skips the check (_qff_pr_private); PUBLIC, INTERNAL, a
+# gh error or any other answer runs it. The conversation, the review comments
+# and the reviews are read in that order; the first untrusted author is the
+# reason. Fails closed: an unreadable list is "PR comments unavailable", never
+# an empty one.
 qff_pr_comment_reason() {
-  local repo="${1-}" pr="${2-}" vis login rc i
+  local repo="${1-}" pr="${2-}" login rc i
   if [[ $repo != */* || ! $pr =~ ^[0-9]+$ ]]; then echo "PR comments unavailable"; return 1; fi
-  vis=$(gh repo view "$repo" --json visibility --jq .visibility 2>/dev/null </dev/null) || vis=""
-  if [[ $vis == PRIVATE ]]; then return 0; fi
+  if _qff_pr_private "$repo"; then return 0; fi
   local -a checks=(
     "PR comment"        "repos/$repo/issues/$pr/comments"
     "PR review comment" "repos/$repo/pulls/$pr/comments"
@@ -555,6 +623,125 @@ qff_pr_comment_reason() {
       1) echo "${checks[i]} by $login"; return 1 ;;
       *) echo "PR comments unavailable"; return 1 ;;
     esac
+  done
+  return 0
+}
+
+# One GraphQL query for what GitHub's own history says about a PR's lock: when
+# the PR was created, whether it is locked now, and every lock / unlock event
+# with its time (first: 100, a longer history is judged unreadable below).
+IFS= read -r -d '' _QFF_PR_LOCK_QUERY <<'GQL' || true
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      createdAt
+      locked
+      timelineItems(itemTypes: [LOCKED_EVENT, UNLOCKED_EVENT], first: 100) {
+        pageInfo { hasNextPage }
+        nodes { __typename ... on LockedEvent { createdAt } ... on UnlockedEvent { createdAt } }
+      }
+    }
+  }
+}
+GQL
+
+# Reads that query's answer on stdin (arg: $max = QFF_PR_LOCK_MAX_GAP, a plain
+# non-negative integer) and prints the reason, or an empty string when clean.
+# Any shape surprise is a jq error, which the caller turns into "PR lock
+# unavailable": errors in the answer, no pullRequest object, a createdAt or
+# locked that isn't a time / boolean, a truncated history, an event that is
+# neither a lock nor an unlock or has no time, or a PR that is locked with no
+# lock event on record (GitHub's history can lag behind the lock itself).
+# Judged in this order, the first match wins:
+#   PR lock lifted           any unlock event, whatever came after it
+#   PR unlocked              locked is false now
+#   PR locked late (<N> s)   N = earliest lock event − createdAt, whole seconds,
+#                            greater than $max (a second lock event, e.g. from
+#                            a loop stopped while its call still ran, counts
+#                            for nothing: only the earliest does)
+# Both times are GitHub's, so no clock here matters. fromdateiso8601 takes
+# whole seconds only, which is what GitHub prints.
+IFS= read -r -d '' _QFF_PR_LOCK_JQ <<'JQ' || true
+def arr: if type == "array" then .[] else error("not an array") end;
+def bool: if type == "boolean" then . else error("not a boolean") end;
+def stamp: if type == "string" then fromdateiso8601 else error("no timestamp") end;
+if .errors then error("graphql errors") else . end
+| .data.repository.pullRequest as $p
+| if ($p | type) != "object" then error("no pull request") else . end
+| ($p.createdAt | stamp) as $created
+| ($p.locked | bool) as $locked
+| if ($p.timelineItems.pageInfo.hasNextPage | bool) then error("history truncated") else . end
+| [ $p.timelineItems.nodes | arr
+    | if type == "object" then . else error("not an object") end
+    | {kind: .__typename, at: (.createdAt | stamp)}
+    | if .kind == "LockedEvent" or .kind == "UnlockedEvent" then . else error("unknown event") end
+  ] as $events
+| [$events[] | select(.kind == "LockedEvent") | .at] as $locks
+| [$events[] | select(.kind == "UnlockedEvent")] as $unlocks
+| if $locked and ($locks | length) == 0 then error("locked, but no lock event on record")
+  elif ($unlocks | length) > 0 then "PR lock lifted"
+  elif ($locked | not) then "PR unlocked"
+  else (($locks | min) - $created) as $gap
+    | if $gap > $max then "PR locked late (\($gap) s)" else "" end
+  end
+JQ
+
+# qff_pr_lock_reason <owner/repo> <pr> → reason contract. Whether the PR was
+# locked in time, read from GitHub's history (not from a log of ours): clean
+# only when it is locked now, its first lock came at most QFF_PR_LOCK_MAX_GAP
+# seconds after it was created and it was never unlocked. A repo whose
+# visibility reads exactly PRIVATE is clean at once (_qff_pr_private). Else one
+# GraphQL read, and the first reason that applies, in this order:
+#   PR lock unavailable      bad arguments (no gh call), a QFF_PR_LOCK_MAX_GAP
+#                            that is not a plain integer, a failed call or an
+#                            odd or truncated answer (see _QFF_PR_LOCK_JQ): a
+#                            lock that can't be confirmed is never a lock
+#   PR lock lifted           the history holds an unlock event
+#   PR unlocked              it isn't locked now
+#   PR locked late (<N> s)   the first lock came N s after the PR, N > the bound
+# Fails closed: an unreadable answer is never a clean one.
+qff_pr_lock_reason() {
+  local repo="${1-}" pr="${2-}" max="${QFF_PR_LOCK_MAX_GAP-}" raw reason
+  # The number goes out as a typed -F parameter, so it must be a plain integer.
+  if ! _qff_repo_ok "$repo" || [[ ! $pr =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "PR lock unavailable"; return 1
+  fi
+  if _qff_pr_private "$repo"; then return 0; fi
+  if [[ ! $max =~ ^(0|[1-9][0-9]{0,8})$ ]]; then echo "PR lock unavailable"; return 1; fi
+  # -f (raw string) for owner/name so an odd repo name is never type-coerced.
+  raw=$(gh api graphql -f owner="${repo%%/*}" -f name="${repo#*/}" -F number="$pr" \
+    -f query="$_QFF_PR_LOCK_QUERY" 2>/dev/null </dev/null) \
+    || { echo "PR lock unavailable"; return 1; }
+  # -e: an empty answer produces no output at all, which must fail (a clean
+  # answer prints an empty string, which -e accepts).
+  reason=$(printf '%s' "$raw" | jq -r -e --argjson max "$max" "$_QFF_PR_LOCK_JQ" 2>/dev/null) \
+    || { echo "PR lock unavailable"; return 1; }
+  if [[ -n $reason ]]; then echo "$reason"; return 1; fi
+  return 0
+}
+
+# rc 0 silent when every QFF_PR_* knob is valid; else rc 1 and "bad <NAME>
+# (<value>)" for the first bad one. LOCK_MAX_GAP: an integer ≥ 0; WATCH_PUSHED
+# and WATCH_SLOW: an integer ≥ 1; WATCH_TICK: a number of seconds, fractions
+# allowed, above zero (it only ever goes to `sleep`). The integers have no
+# leading zero (bash arithmetic would read it as octal) and a bounded length
+# (no value overflows the arithmetic).
+qff_pr_knobs_reason() {
+  local name val re zero='^0+(\.0+)?$' bad
+  for name in QFF_PR_LOCK_MAX_GAP QFF_PR_WATCH_TICK QFF_PR_WATCH_PUSHED QFF_PR_WATCH_SLOW; do
+    val=${!name-}
+    case $name in
+      QFF_PR_LOCK_MAX_GAP) re='^(0|[1-9][0-9]{0,8})$' ;;
+      QFF_PR_WATCH_TICK) re='^[0-9]+(\.[0-9]+)?$' ;;
+      *) re='^[1-9][0-9]{0,5}$' ;;
+    esac
+    bad=0
+    if [[ ! $val =~ $re ]]; then bad=1; fi
+    if [[ $name == QFF_PR_WATCH_TICK && $val =~ $zero ]]; then bad=1; fi
+    if ((bad)); then
+      echo "bad $name (${val//[$'\n\r']/ })"
+      return 1
+    fi
   done
   return 0
 }
@@ -1088,10 +1275,15 @@ _qff_record_path() {
 # reader never sees half a record. rc 1 (stderr says why, nothing written)
 # for a bad id, an unknown field, an outcome other than running / needs-you /
 # ready / merged / retry, a locked other than 1 or empty (1 = the factory
-# locked the issue's conversation and must unlock it), an owed other than
+# locked the issue's conversation and must unlock it), a pr_locked that isn't a
+# number or empty (the PR the factory locked and must unlock), an owed other than
 # empty or factory:needs-you (the label a hand-over still owes the issue), or
 # an existing record that isn't a JSON object. misses (the passes a waiting
-# retry has missed) is stored as given.
+# retry has missed) is stored as given. pr_finding is free text that began as a
+# reason about an untrusted author: it is stored with every control character
+# (a line break, a C1 character included) turned into a space, so it can't
+# break a log line or a notification; jq does it, so the result is the same
+# in any locale (launchd gives the daemon none). No other field is changed.
 qff_record_write() {
   local repo="${1-}" n="${2-}" f kv k v json tmp
   local -a named=()
@@ -1104,7 +1296,7 @@ qff_record_write() {
     k=${kv%%=*} v=${kv#*=}
     case $k in
       checkout | project | branch | worktree | session_id | pr | started | outcome | bead \
-        | attempts | retry_at | infra | misses | owed | locked) ;;
+        | attempts | retry_at | infra | misses | owed | locked | pr_locked | pr_finding) ;;
       *) echo "qff_record_write: unknown field: $k" >&2; return 1 ;;
     esac
     if [[ $k == outcome && ! $v =~ ^(running|needs-you|ready|merged|retry)$ ]]; then
@@ -1112,6 +1304,9 @@ qff_record_write() {
     fi
     if [[ $k == locked && ! $v =~ ^1?$ ]]; then
       echo "qff_record_write: bad locked: $v" >&2; return 1
+    fi
+    if [[ $k == pr_locked && ! $v =~ ^[0-9]*$ ]]; then
+      echo "qff_record_write: bad pr_locked: $v" >&2; return 1
     fi
     if [[ $k == owed && ! $v =~ ^(factory:needs-you)?$ ]]; then
       echo "qff_record_write: bad owed: $v" >&2; return 1
@@ -1124,7 +1319,9 @@ qff_record_write() {
   else
     json='{}'
   fi
-  json=$(jq -c -e --arg repo "$repo" --arg n "$n" "${named[@]}" '. + $ARGS.named' <<<"$json" 2>/dev/null) \
+  json=$(jq -c -e --arg repo "$repo" --arg n "$n" "${named[@]}" \
+    '. + ($ARGS.named | if has("pr_finding") then .pr_finding |= gsub("[[:cntrl:]]"; " ") else . end)' \
+    <<<"$json" 2>/dev/null) \
     || { echo "qff_record_write: jq failed" >&2; return 1; }
   mkdir -p "${f%/*}" 2>/dev/null || { echo "qff_record_write: can't create ${f%/*}" >&2; return 1; }
   tmp=$(mktemp "${f%/*}/.record.XXXXXX" 2>/dev/null) \
@@ -1226,6 +1423,329 @@ qff_issue_unlock() {
     qff_log "unlock $repo#$n: record update failed"
   fi
   return 0
+}
+
+# Lock the conversation of pull request <pr> of <owner/repo>, the PR the run of
+# <owner/repo>#<n> opened, so nobody without write access can add (or delete) a
+# comment on it while the gate may read it. Mirrors qff_issue_lock (a PR is an
+# issue to the lock endpoint): rc 0 and silent when it is locked on return; a PR
+# already locked is left alone (rc 0, no call, the record is not marked). Else
+# rc 1 + one reason: "PR lock unavailable" (the state can't be read, or bad
+# arguments: nothing is locked blind) or "PR lock failed" (the record can't be
+# written, the call fails, or the PR doesn't read locked afterwards). The mark
+# is the run record's of <owner/repo>#<n>: pr_locked=<pr> (the number, not a
+# flag), written before the call and kept on a failure, so the unlock that
+# follows is idempotent. The issue's own lock and its `locked` field are not
+# touched.
+qff_pr_lock() {
+  local repo="${1-}" n="${2-}" pr="${3-}" state
+  if ! _qff_record_path "$repo" "$n" >/dev/null || [[ ! $pr =~ ^[0-9]+$ ]]; then
+    echo "PR lock unavailable"; return 1
+  fi
+  if ! state=$(_qff_issue_locked "$repo" "$pr"); then echo "PR lock unavailable"; return 1; fi
+  if [[ $state == true ]]; then return 0; fi
+  if ! qff_record_write "$repo" "$n" pr_locked="$pr"; then echo "PR lock failed"; return 1; fi
+  if ! gh api "repos/$repo/issues/$pr/lock" -X PUT >/dev/null 2>&1 </dev/null; then
+    echo "PR lock failed"; return 1
+  fi
+  if ! state=$(_qff_issue_locked "$repo" "$pr") || [[ $state != true ]]; then
+    echo "PR lock failed"; return 1
+  fi
+  return 0
+}
+
+# Unlock the pull request the run record of <owner/repo>#<n> says the factory
+# locked: the number in its pr_locked, and only that one (the record's `pr` may
+# name another). rc 0, nothing called, when there is no record, it is unreadable
+# or pr_locked is empty or not a number (a PR found locked is never unlocked).
+# Otherwise the unlock call, then the state read back: rc 0 only when it reads
+# false, and then pr_locked is cleared in the record (a failure to clear is
+# logged). rc 1 when the call fails or the PR doesn't read unlocked; the record
+# keeps pr_locked, so a later unlock retries. Always silent.
+qff_pr_unlock() {
+  local repo="${1-}" n="${2-}" pr state
+  pr=$(qff_record_get "$repo" "$n" pr_locked 2>/dev/null) || return 0
+  if [[ ! $pr =~ ^[0-9]+$ ]]; then return 0; fi
+  if ! gh api "repos/$repo/issues/$pr/lock" -X DELETE >/dev/null 2>&1 </dev/null; then return 1; fi
+  if ! state=$(_qff_issue_locked "$repo" "$pr") || [[ $state != false ]]; then return 1; fi
+  if ! qff_record_write "$repo" "$n" pr_locked= 2>/dev/null; then
+    qff_log "PR unlock $repo#$n: record update failed"
+  fi
+  return 0
+}
+
+# ─── the PR watcher ──────────────────────────────
+# A headless run opens its pull request at a moment the pass can't know. The
+# pass therefore runs qff_pr_watch in the background beside the run: it finds
+# the claim's PR, locks it and reads its thread once under the lock. Whether
+# the lock came in time is not decided here: qff_pr_lock_reason reads that from
+# GitHub's history afterwards.
+
+# rc 0 when <branch> can go into the lookup's URL and into a ref path as it is:
+# only the characters _qff_issue_branch_ok allows in a branch (letters, digits,
+# . _ / -) and no "..". Nothing in it can end the query's value or add a
+# parameter to it (& ? # % + : and whitespace are all out).
+_qff_pr_branch_ok() {
+  local b="${1-}" re='^[A-Za-z0-9._/-]+$'
+  if [[ ! $b =~ $re || $b == *..* ]]; then return 1; fi
+  return 0
+}
+
+# qff_pr_find <owner/repo> <branch> → the number of the claim's pull request:
+# the one open PR whose head is exactly <branch> in <owner/repo> itself (not a
+# fork) and whose author is QFF_OWNER. One call, the REST list filtered by head
+# (the slug's owner part as given, and the branch), 100 entries at most. Every
+# entry is then judged here, never taken on the filter's word: state "open",
+# head.ref == <branch>, head.repo.full_name == <owner/repo> (without regard to
+# case, as GitHub reads a slug) and user.login == QFF_OWNER. A null head, head
+# repo (a deleted fork) or user (a ghost) is no match, and no error.
+#   rc 0 + the number   exactly one match
+#   rc 0, nothing       no match: no PR yet
+#   rc 1, nothing       bad arguments (no call), a failed call, an answer that
+#                       isn't one array, an entry that is neither an object nor
+#                       null, a match whose number isn't a plain positive
+#                       integer, or more than one match (the same head against
+#                       two bases: which one is the claim's can't be told)
+# Fails closed: "can't tell" is never "no PR".
+qff_pr_find() {
+  local repo="${1-}" branch="${2-}" raw pr
+  if ! _qff_repo_ok "$repo" || ! _qff_pr_branch_ok "$branch"; then return 1; fi
+  raw=$(gh api "repos/$repo/pulls?head=${repo%%/*}:$branch&state=open&per_page=100" 2>/dev/null </dev/null) \
+    || return 1
+  # -s: the answer must be exactly one JSON value (an empty answer is none).
+  # An empty string stands for "no match": -e accepts it, and fails on no
+  # output at all.
+  pr=$(printf '%s' "$raw" | jq -r -e -s --arg repo "$repo" --arg branch "$branch" --arg owner "$QFF_OWNER" '
+    if length != 1 or (.[0] | type) != "array" then error("not one array") else .[0] end
+    | [ .[]
+        | select(.state == "open" and .head.ref == $branch and .user.login == $owner
+            and (.head.repo.full_name | type == "string" and ascii_downcase == ($repo | ascii_downcase)))
+        | .number | if type == "number" then . else error("no number") end ]
+    | if length > 1 then error("more than one") elif length == 1 then .[0] else "" end' 2>/dev/null) \
+    || return 1
+  if [[ -z $pr ]]; then return 0; fi
+  if [[ ! $pr =~ ^[1-9][0-9]{0,8}$ ]]; then return 1; fi
+  printf '%s\n' "$pr"
+  return 0
+}
+
+# One round of the watcher for the claim <owner/repo>#<n> on <branch>, for
+# qff_pr_watch_round and qff_pr_watch (both have checked <owner/repo> and <n>).
+# rc 0: done, the record names the claim's PR: this round locked it (or found
+# it locked), read it and recorded it, or `pr` was there already (step 1, which
+# proves no lock). rc 1: not yet, with the cause in the caller's variable
+# watch_why (bash's dynamic scope). Nothing is printed or logged here, so the
+# loop can log a cause once instead of at every round.
+#
+# The steps, each of them safe to repeat:
+#   1. The record already has `pr` → done, nothing is called (step 6 says
+#      what that does and does not prove). No readable record → not yet: the
+#      watcher never makes one, a lock needs a claim to belong to.
+#   2. qff_pr_find. A failed lookup and "no PR yet" are both "not yet".
+#   3. A mark is never moved off a PR the factory locked: when the record's
+#      pr_locked names another number than the PR found (the claim's PR was
+#      replaced between two rounds), that one is unlocked first
+#      (qff_pr_unlock). When it can't be, this is "not yet" and the PR found
+#      stays as it is: qff_pr_lock would overwrite the mark, and a lock
+#      nobody remembers is never unlocked.
+#   4. qff_pr_lock: the mark, then the lock. A PR found locked is left alone
+#      and not marked; a mark that already names it stays (a round cut short
+#      after its lock call).
+#   5. qff_pr_comment_reason, once under the lock. A failing answer becomes
+#      the record's pr_finding, unless there is one already: a finding is
+#      never cleared for this claim, and never replaced by a later one. A
+#      finding that can't be written is "not yet", so step 6 can't hide it.
+#   6. pr=<found>, written last: a round that was cut short leaves no `pr`,
+#      so the next one takes it up again. The reverse does not hold: `pr` in
+#      the record is no proof that a round locked that PR. The pass writes it
+#      too (judge_run, once gh shows the PR the run named is this run's; the
+#      lookup before a resume), and a resume reads it back. A round then does
+#      nothing (step 1), and the lock check (qff_pr_lock_reason, asked by the
+#      pass's trust checks and by the merge gate; public repos only) refuses
+#      that PR afterwards: a PR nobody locked in time is refused, which is
+#      the intended outcome.
+#
+# Everything that writes (the unlock, the lock, the record) runs in this shell,
+# never inside $(…): the loop is ended the moment the run returns. The pass
+# signals the loop's whole process group (the CLI's watch_stop), and falls
+# back to the loop's own shell when the group can't be signalled. In that
+# case, and for any caller that kills only the shell, a command substitution
+# would live on and finish its steps alone, against a record the pass writes
+# again by then (which is why the reason qff_pr_lock prints is not captured).
+# Ended here, the loop leaves at most the one command that was running, when
+# the signal came too late for it: a gh call that still lands, an `mv` that
+# still replaces the record, or a temp file beside the record that nothing
+# reads. What only reads (the record, the lookup, the thread) may stay in $(…):
+# left behind, it finishes reading and changes nothing. Whatever a kill leaves,
+# the next round takes up from the record and from GitHub's state.
+_qff_pr_round() {
+  local repo="${1-}" n="${2-}" branch="${3-}" pr marked finding had
+  watch_why=""
+  # QFF_NO_LOG: an unreadable record is this function's cause to report, once.
+  if ! pr=$(QFF_NO_LOG=1 qff_record_get "$repo" "$n" pr); then
+    watch_why="no readable run record"; return 1
+  fi
+  if [[ -n $pr ]]; then return 0; fi
+  if ! pr=$(qff_pr_find "$repo" "$branch"); then watch_why="PR lookup failed"; return 1; fi
+  if [[ -z $pr ]]; then watch_why="no PR yet"; return 1; fi
+  marked=$(QFF_NO_LOG=1 qff_record_get "$repo" "$n" pr_locked) || marked=""
+  if [[ $marked =~ ^[0-9]+$ && $marked != "$pr" ]]; then
+    if ! qff_pr_unlock "$repo" "$n" >/dev/null 2>&1; then
+      watch_why="PR #$marked not unlocked, PR #$pr left unlocked"; return 1
+    fi
+  fi
+  if ! qff_pr_lock "$repo" "$n" "$pr" >/dev/null 2>&1; then
+    watch_why="PR #$pr not locked"; return 1
+  fi
+  if ! finding=$(qff_pr_comment_reason "$repo" "$pr"); then
+    had=$(QFF_NO_LOG=1 qff_record_get "$repo" "$n" pr_finding) || had=""
+    if [[ -z $had ]] \
+      && ! qff_record_write "$repo" "$n" pr_finding="${finding:-PR comments unavailable}" 2>/dev/null; then
+      watch_why="PR #$pr finding not recorded"; return 1
+    fi
+  fi
+  if ! qff_record_write "$repo" "$n" pr="$pr" 2>/dev/null; then
+    watch_why="PR #$pr not recorded"; return 1
+  fi
+  return 0
+}
+
+# qff_pr_watch_round <owner/repo> <n> <branch> → one round of the watcher (the
+# steps: _qff_pr_round), for the pass itself: once the run has returned and
+# the loop is stopped, a last round finds a PR the loop hadn't seen yet. rc 0:
+# done (the record names a PR; when it already did, whoever wrote it, nothing
+# is called). rc 1: not yet, the cause logged as "PR watch <owner/repo>#<n>:
+# <cause>" ("no PR yet" is one of them). Prints nothing. Whether the repo is
+# private is the caller's to know: this locks whatever PR the lookup finds.
+qff_pr_watch_round() {
+  local watch_why=""
+  if ! _qff_record_path "${1-}" "${2-}" >/dev/null; then
+    qff_log "PR watch: bad arguments"; return 1
+  fi
+  if _qff_pr_round "$1" "$2" "${3-}"; then return 0; fi
+  qff_log "PR watch $1#$2: $watch_why"
+  return 1
+}
+
+# _qff_pr_finding_reason <owner/repo> <n> → reason contract, for what a round
+# read on the claim's PR under its lock: the pr_finding of the run record of
+# <owner/repo>#<n> (_qff_pr_round writes it once and never clears it for the
+# claim). rc 0 and silent when the record holds none, or when there is no
+# record at all (nothing was watched, so nothing was found). Else rc 1 + one
+# line: the finding as it was recorded ("PR review by <login>", "PR comments
+# unavailable", …), or "run record unreadable" when a record is there but can't
+# be read, and for bad arguments: a record that may hide a finding is never
+# taken for one without. No gh call. untrusted_reason (the CLI) and
+# qff_merge_gate ask this before they ask about the PR's lock and read its
+# thread as it is now: what an author posted and deleted again is in no thread
+# any more, only here.
+_qff_pr_finding_reason() {
+  local f out
+  if ! f=$(_qff_record_path "${1-}" "${2-}"); then echo "run record unreadable"; return 1; fi
+  # -L: a dangling link is a record that is there and can't be read.
+  if [[ ! -e $f && ! -L $f ]]; then return 0; fi
+  if ! out=$(qff_record_get "$1" "$2" pr_finding); then echo "run record unreadable"; return 1; fi
+  out=${out//[$'\n\r']/ }
+  if [[ -n $out ]]; then printf '%s\n' "$out"; return 1; fi
+  return 0
+}
+
+# How long a push counts as "just pushed" for qff_pr_watch, in seconds. Not a
+# knob: measured on 20 PRs of this repo (2026-12-02 to 12-07), the PR was
+# opened 1 to 41 s after the branch's last push.
+_QFF_PR_WATCH_FRESH=120
+
+# qff_pr_watch <owner/repo> <n> <branch> <worktree> <pass-pid> → the watcher's
+# loop: rounds (_qff_pr_round) until one is done. Meant for the background,
+# beside a headless run, its output thrown away. Always rc 0 and nothing
+# printed: it can't fail or hold up the pass, whatever happens inside is a
+# line in the factory log (a cause is logged when it changes, not at every
+# round). It may be killed at any moment and started again: all it knows is in
+# the run record and on GitHub.
+#
+# Each iteration sleeps QFF_PR_WATCH_TICK first (so a run that returns at once
+# sees no call at all), then:
+#   • ends when <pass-pid> no longer answers `kill -0` (the pass died), or
+#     QFF_TIMEOUT seconds have passed since the loop began (a run lasts no
+#     longer);
+#   • looks at refs/remotes/origin/<branch> in <worktree>: one local git call,
+#     no network. A PR can't exist before its branch is pushed, and the run's
+#     own push moves this ref;
+#   • runs a round when the time since the last one (at first: since the loop
+#     began) has reached the interval of the tier it is in, and ends when that
+#     round is done.
+# The tiers:
+#   just pushed  a round at every tick: the ref appeared or changed during
+#                this watch, within the last 120 s (_QFF_PR_WATCH_FRESH).
+#   pushed       every QFF_PR_WATCH_PUSHED s: the ref exists otherwise, a ref
+#                that was there at the loop's first look included (a resume of
+#                a run that had pushed). The interval is met at a look, on
+#                a whole-second clock: with the defaults (a look every 2 s,
+#                5 s) that is the third look as a rule, the second now and
+#                then, so a lookup every 4 to 6 s. A PR opened right after one
+#                waits that long, plus the round's own calls before its PUT
+#                (the lookup, a read of the lock state): inside
+#                QFF_PR_LOCK_MAX_GAP's 10 s by a few seconds, not by five.
+#   not pushed   every QFF_PR_WATCH_SLOW s: no ref, or a worktree git can't
+#                read. A safety net for a push the local ref didn't record.
+# The first look, one tick in, is what "was there before" means: a ref pushed
+# within that first tick counts as pushed, not as just pushed.
+#
+# The clock is whole seconds (the tick goes to `sleep` as it is; no fractional
+# arithmetic, which would depend on the locale, #477), so an interval may come
+# up to a second early or late. Bad arguments, a bad QFF_PR_* knob or
+# QFF_TIMEOUT, or a `sleep` that fails end the loop at once with a log line:
+# never a loop that spins.
+qff_pr_watch() {
+  # || true: errexit is off inside, whatever the caller set.
+  _qff_pr_watch_loop "$@" >/dev/null 2>&1 </dev/null || true
+  return 0
+}
+
+# The body of qff_pr_watch (which see), free to print and to return anything.
+_qff_pr_watch_loop() {
+  local repo="${1-}" n="${2-}" branch="${3-}" wt="${4-}" pass="${5-}"
+  local fresh="${_QFF_PR_WATCH_FRESH-}" knobs watch_why="" logged="" start now last ref seen="" moved="" first=1 every
+  if ! _qff_record_path "$repo" "$n" >/dev/null || ! _qff_pr_branch_ok "$branch" \
+    || [[ -z $wt || ! $pass =~ ^[1-9][0-9]{0,9}$ ]]; then
+    qff_log "PR watch: bad arguments"; return 0
+  fi
+  # Every number used below is checked first: no arithmetic on a stray string.
+  if [[ ! $fresh =~ ^[1-9][0-9]{0,5}$ ]]; then fresh=120; fi
+  if ! knobs=$(qff_pr_knobs_reason); then qff_log "PR watch $repo#$n: $knobs"; return 0; fi
+  if [[ ! ${QFF_TIMEOUT-} =~ ^[1-9][0-9]{0,17}$ ]]; then
+    knobs=${QFF_TIMEOUT-}
+    qff_log "PR watch $repo#$n: bad QFF_TIMEOUT (${knobs//[$'\n\r']/ })"; return 0
+  fi
+  printf -v start '%(%s)T' -1
+  last=$start
+  while :; do
+    if ! sleep "$QFF_PR_WATCH_TICK"; then qff_log "PR watch $repo#$n: sleep failed"; return 0; fi
+    if ! kill -0 "$pass" 2>/dev/null; then return 0; fi
+    printf -v now '%(%s)T' -1
+    if ((now - start >= QFF_TIMEOUT)); then return 0; fi
+    ref=$(git -C "$wt" show-ref --verify --hash "refs/remotes/origin/$branch" 2>/dev/null) || ref=""
+    if ((first)); then
+      first=0
+    elif [[ -n $ref && $ref != "$seen" ]]; then
+      moved=$now
+    fi
+    seen=$ref
+    if [[ -z $ref ]]; then
+      every=$QFF_PR_WATCH_SLOW
+    elif [[ -n $moved ]] && ((now - moved <= fresh)); then
+      every=0
+    else
+      every=$QFF_PR_WATCH_PUSHED
+    fi
+    if ((now - last < every)); then continue; fi
+    last=$now
+    if _qff_pr_round "$repo" "$n" "$branch"; then return 0; fi
+    if [[ $watch_why != "$logged" ]]; then
+      qff_log "PR watch $repo#$n: $watch_why"
+      logged=$watch_why
+    fi
+  done
 }
 
 # ─── notifying the owner ─────────────────────────
@@ -1362,15 +1882,17 @@ qff_retry_pending() {
 # An issue that already carries factory:merged was merged by the factory (the
 # pass died, or failed to remove the label, after the merge): only
 # factory:working is removed and its run record deleted — no needs-you.
-# The factory's own lock (the record says locked=1) comes off with the label:
-# once the hand-off label is on and before factory:working is removed — a
-# failed unlock keeps factory:working, so the next pass retries it (the owner
-# is not told again) — and, for an already merged issue, before the label and
-# the record go (a failed unlock is only logged there). A recorded retry is
-# the exception: it loses factory:working and keeps its lock, because the
-# issue stays locked while a retry waits.
+# The factory's own locks come off with the label: the issue's (the record says
+# locked=1) and the pull request's (it says pr_locked=<pr>; never the record's
+# pr, and never a PR found locked, which was never marked). Once the hand-off
+# label is on and before factory:working is removed both are tried, whichever
+# fails — a failed unlock keeps factory:working, so the next pass retries it
+# (the owner is not told again) — and, for an already merged issue, before the
+# label and the record go (a failed unlock is only logged there, each on its
+# own). A recorded retry is the exception: it loses factory:working and keeps
+# its locks, because the issue and its PR stay locked while a retry waits.
 _qff_recover_one() {
-  local repo="$1" n="$2" raw live outcome checkout branch sid pr labelled retrylabel
+  local repo="$1" n="$2" raw live outcome checkout branch sid pr labelled retrylabel unlock_failed=0
   local -a extra=()
   raw=$(gh issue view "$n" -R "$repo" --json state,labels 2>/dev/null </dev/null) || raw=""
   live=$(jq -r -e 'if type == "object" and (.labels | type) == "array"
@@ -1383,6 +1905,9 @@ _qff_recover_one() {
     merged)
       if ! qff_issue_unlock "$repo" "$n"; then
         qff_log "orphan $repo#$n: already merged — unlock failed"
+      fi
+      if ! qff_pr_unlock "$repo" "$n"; then
+        qff_log "orphan $repo#$n: already merged — PR unlock failed"
       fi
       if ! gh issue edit "$n" -R "$repo" --remove-label factory:working >/dev/null 2>&1 </dev/null; then
         qff_log "orphan $repo#$n: already merged — removing factory:working failed"; return 0
@@ -1436,7 +1961,10 @@ _qff_recover_one() {
     qff_log "orphan $repo#$n: needs-you label failed — factory:working kept, retried next pass"
     return 0
   fi
-  if ! qff_issue_unlock "$repo" "$n"; then
+  # Both are tried, whichever fails.
+  if ! qff_issue_unlock "$repo" "$n"; then unlock_failed=1; fi
+  if ! qff_pr_unlock "$repo" "$n"; then unlock_failed=1; fi
+  if ((unlock_failed)); then
     qff_log "orphan $repo#$n: unlock failed — factory:working kept, retried next pass"
     return 0
   fi
@@ -1452,11 +1980,11 @@ _qff_recover_one() {
 # from its run record, "-" when unknown), its record's outcome becomes
 # needs-you (a record is written when there is none), then factory:working is
 # removed; one already labelled factory:merged only loses factory:working
-# (and its record). The factory's own lock comes off before factory:working
-# does (on a hand-off: once the owner was told); a recorded retry keeps it
-# (see _qff_recover_one). rc 0 (per-issue trouble is logged); rc 2 when the
-# search itself failed or its answer is unreadable — the caller logs and goes
-# on.
+# (and its record). The factory's own locks (the issue's, and the PR the record
+# marks) come off before factory:working does (on a hand-off: once the owner
+# was told); a recorded retry keeps them (see _qff_recover_one). rc 0
+# (per-issue trouble is logged); rc 2 when the search itself failed or its
+# answer is unreadable — the caller logs and goes on.
 qff_recover_orphans() {
   local raw listed line
   local -a lines
@@ -1627,6 +2155,19 @@ _qff_ci_config_reason() {
 #                          write access could add or delete a comment since)
 #   comment by <login> …   see qff_comment_reason
 #   edited by <login> …    see qff_edit_reason
+#   run record unreadable  the run record of <owner/repo>#<n> is there but can't
+#                          be read, so what the watcher found can't be told (no
+#                          record at all: no finding)
+#   <the watcher's finding>
+#                          that record's pr_finding, as it stands: what the
+#                          watcher read on the PR under its lock, e.g. "PR
+#                          review by <login>" (see _qff_pr_finding_reason); it
+#                          holds even when the thread is clean again by now
+#   PR lock unavailable | PR lock lifted | PR unlocked | PR locked late (<N> s)
+#                          see qff_pr_lock_reason (public repos only): by
+#                          GitHub's history the PR must be locked, have been
+#                          locked within QFF_PR_LOCK_MAX_GAP seconds of its
+#                          creation, and never have been unlocked
 #   PR comment by <login> …
 #                          see qff_pr_comment_reason (public repos only)
 # The PR number comes from the headless run, so it is untrusted: the identity
@@ -1718,6 +2259,12 @@ qff_merge_gate() {
   if ! out=$(qff_lock_reason "$repo" "$n"); then echo "${out:-lock unavailable}"; return 1; fi
   if ! out=$(qff_comment_reason "$repo" "$n"); then echo "${out:-comments unavailable}"; return 1; fi
   if ! out=$(qff_edit_reason "$repo" "$n"); then echo "${out:-edit check failed}"; return 1; fi
+  # The PR's own thread, last, and before it what can vouch for that thread: a
+  # clean thread says nothing when a stranger was seen on it under the lock
+  # (and deleted the comment since), or when the PR wasn't locked in time, so
+  # that anything could have been posted, read by the run and deleted.
+  if ! out=$(_qff_pr_finding_reason "$repo" "$n"); then echo "${out:-run record unreadable}"; return 1; fi
+  if ! out=$(qff_pr_lock_reason "$repo" "$pr"); then echo "${out:-PR lock unavailable}"; return 1; fi
   if ! out=$(qff_pr_comment_reason "$repo" "$pr"); then echo "${out:-PR comments unavailable}"; return 1; fi
   printf '%s\n' "$oid"
   return 0
@@ -2767,13 +3314,16 @@ _qff_janitor_owed() {
 
 # One run record (see qff_janitor). Every early return leaves it in place.
 # First, before any other decision about the record: when it still says
-# locked=1 (its repo and number valid), the factory's own lock is retried, one
-# attempt per record per pass. Outcome retry keeps its lock (it is meant to be
-# on); needs-you / ready: the owner was told, so it comes off; any other
-# outcome is a pass that died, and only a closed issue is unlocked (an open one
-# is orphan recovery's, found by its factory:working label; one that can't be
-# read is left for the next pass). A failure is logged, and the record goes on
-# as it would have.
+# locked=1 or names a PR in pr_locked (its repo and number valid), the
+# factory's own locks are retried, one attempt each per record per pass: the
+# issue's (qff_issue_unlock) and the pull request's (qff_pr_unlock, the number
+# in pr_locked, never the record's pr). Outcome retry keeps its locks (they are
+# meant to be on); needs-you / ready: the owner was told, so they come off; any
+# other outcome is a pass that died, and only a closed issue is unlocked (an
+# open one is orphan recovery's, found by its factory:working label; one that
+# can't be read is left for the next pass; one read serves both locks). Both
+# are tried, whichever fails. A failure is logged (each lock on its own line),
+# and the record goes on as it would have.
 # Next, a needs-you record that says owed=factory:needs-you (its repo and
 # number valid) has the labels of its hand-over finished (_qff_janitor_owed),
 # one try per record per pass. owed is read from the record only at outcome
@@ -2782,7 +3332,7 @@ _qff_janitor_owed() {
 _qff_janitor_one() {
   local file="$1" raw repo n outcome branch pr checkout project bead
   local view verdict merged="" merged_oid="" lookup=1 listed session live b src tip wtdirty have_branch=0
-  local valid=0 unlock=0 issue istate
+  local valid=0 unlock=0 issue istate marked=0
   local -a v failed=()
   raw=$(jq -r 'if type != "object" then error("not an object") else
       [.repo, .n, .outcome, .branch, .pr, .checkout, .project, .bead]
@@ -2795,7 +3345,9 @@ _qff_janitor_one() {
   repo=${v[0]} n=${v[1]} outcome=${v[2]} branch=${v[3]} pr=${v[4]}
   checkout=${v[5]} project=${v[6]} bead=${v[7]}
   if _qff_repo_ok "$repo" && [[ $n =~ ^[0-9]+$ ]]; then valid=1; fi
-  if ((valid)) && [[ $(qff_record_get "$repo" "$n" locked 2>/dev/null) == 1 ]]; then
+  if ((valid)) && [[ $(qff_record_get "$repo" "$n" locked 2>/dev/null) == 1 ]]; then marked=1; fi
+  if ((valid && !marked)) && [[ $(qff_record_get "$repo" "$n" pr_locked 2>/dev/null) =~ ^[0-9]+$ ]]; then marked=1; fi
+  if ((marked)); then
     case $outcome in
       retry) ;;
       needs-you | ready) unlock=1 ;;
@@ -2810,8 +3362,15 @@ _qff_janitor_one() {
         esac ;;
     esac
   fi
-  if ((unlock)) && ! qff_issue_unlock "$repo" "$n"; then
-    qff_log "janitor: $repo#$n — unlock failed"
+  if ((unlock)); then
+    # Independent: a failure of one never keeps the other from being tried, and
+    # neither keeps the owed-label retry below from running.
+    if ! qff_issue_unlock "$repo" "$n"; then
+      qff_log "janitor: $repo#$n — unlock failed"
+    fi
+    if ! qff_pr_unlock "$repo" "$n"; then
+      qff_log "janitor: $repo#$n — PR unlock failed"
+    fi
   fi
   if ((valid)) && [[ $outcome == needs-you ]] \
     && [[ $(qff_record_get "$repo" "$n" owed 2>/dev/null) == factory:needs-you ]]; then
@@ -2964,13 +3523,14 @@ _qff_janitor_one() {
 # bead, else <issue_prefix>-<n>), the primary fast-forward, and the record is
 # deleted, unless wt remove failed (then it stays for the next pass). A record
 # without the issue's branch is never touched (logged each pass).
-# Before any of that, for every record that still says locked=1 (any outcome):
-# the factory's own lock is retried, once per record per pass. outcome retry is
-# left locked (a waiting retry keeps its lock); needs-you / ready: unlocked
-# (the owner was told), whether the issue is open or closed; any other outcome
-# (a pass that died): unlocked only when the issue is closed — an open one is
-# orphan recovery's, one that can't be read is left for the next pass (logged).
-# A failed unlock is logged, and tried again next pass only while the record
+# Before any of that, for every record that still says locked=1 or names a PR in
+# pr_locked (any outcome): the factory's own locks are retried, the issue's and
+# the PR's, once each per record per pass. outcome retry is left locked (a
+# waiting retry keeps its locks); needs-you / ready: unlocked (the owner was
+# told), whether the issue is open or closed; any other outcome (a pass that
+# died): unlocked only when the issue is closed — an open one is orphan
+# recovery's, one that can't be read is left for the next pass (logged). A
+# failed unlock is logged, and tried again next pass only while the record
 # stays: a record that qualifies is cleaned up and deleted as above all the
 # same, and then nothing remembers the lock — it stays until the owner takes
 # it off by hand.
