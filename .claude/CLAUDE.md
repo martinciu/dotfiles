@@ -346,14 +346,30 @@ version and stop. If a project-level CLAUDE.md still references zsh
 parity (e.g. dotfiles/CLAUDE.md), follow the user's per-project guidance
 but default to fish-only when the project rule is silent.
 
-## Computer use — announce, then wait for my "okej"
+## Computer use — background by default, full screen only after my "okej"
 
-Computer use (`mcp__computer-use__*`) drives my real mouse, keyboard and
-window focus, not a separate session. If I keep working in another window
-while you click, we fight over the cursor, and my non-granted frontmost app
-comes back as a black screenshot.
+Since Claude Code 2.1.340 computer use (`mcp__computer-use__*`) has two
+modes, and only the second one takes the computer away from me:
 
-- Before the first click or keystroke of **every** computer-use block
+- **Background** (`app_*` tools): you act inside one app's window, which can
+  be covered or on another Space. My cursor, keyboard and frontmost app stay
+  mine.
+- **Full-screen control** (`request_full_control`, then `screenshot`,
+  `left_click`, `computer_batch` and the like): you drive my real mouse,
+  keyboard and window focus. If I keep working meanwhile, we fight over the
+  cursor, and my non-granted frontmost app comes back as a black screenshot.
+
+Background is the default. Ask for full-screen control only for a step that
+no `app_*` tool can do, and say which step that is.
+
+**In the background:** say in one line which app you're working in and that I
+should leave that app alone, then start without waiting for a reply. Say when
+you're done with it. No pop-up.
+
+**Before full-screen control,** and always when a session has no `app_*`
+tools:
+
+- Before the first click or keystroke of **every** full-screen block
   (later blocks in the same session too), tell me you're taking over the
   screen, roughly for how long and what for, and that I shouldn't touch
   the mouse or keyboard. Then end the turn and wait. Start only after I
@@ -366,12 +382,15 @@ comes back as a black screenshot.
   ```bash
   afplay /System/Library/Sounds/Glass.aiff & osascript -e 'display dialog "Skończyłem klikać. Możesz używać komputera." with title "Claude Code" buttons {"OK"} default button "OK" with icon note giving up after 600'
   ```
-- Background work (shell commands, reading files, waiting on a copy)
-  doesn't touch the screen and needs no announcement.
+
+Shell commands, reading files and waiting on a copy don't touch the screen
+and need no announcement.
 
 Why: on 14.11.2026, while Claude was setting up a ChronoSync task, I
 switched to the terminal mid-clicking because nothing told me the screen
-was in use. Nothing broke, but it could have.
+was in use. Nothing broke, but it could have. Background mode removes that
+conflict: on 16.12.2026 Claude clicked through Calculator on another Space
+while I kept using the mouse in other apps.
 
 @~/.claude/CLAUDE.local.md
 
