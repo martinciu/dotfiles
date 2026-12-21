@@ -278,6 +278,30 @@ review" to assess, and the subagent's fresh context drops the working-
 directory discipline the controller is carrying — which is exactly the
 discipline that matters most in a worktree-heavy setup.
 
+## Advisor — not inside subagents
+
+Subagents don't call the `advisor` tool. The controller session reviews
+their output, and the controller's own advisor checks it before the
+answer. Exception: the brief asks for it explicitly ("call the advisor
+before handing back"), because the subagent's output goes out without
+the controller reviewing it, or because the subagent is a single
+critical verification. Even then, skip it in mechanical phases: push,
+PR description, applying edits a plan or a review dictates.
+
+Why: the cost is time, not money. Measured 7–21.12.2026 across all
+repos, 181 advisor calls inside subagents took 7.5 h of waiting (median
+~2 min each), and a substantive fix followed 13% of them, against 32%
+in main threads, where the advisor already reviews the subagent's
+report.
+
+How to apply: in every subagent brief, put "don't call the advisor"
+next to "do it yourself, don't spawn agents". An explicit line works:
+four reviewer subagents briefed that way made zero advisor calls
+(21.12.2026), while six of eight briefed without it called it anyway.
+This rule lives here, not in one repo, because 81 of the 181 calls came
+from outside the notes vault, most of them from issue worktrees in
+dotfiles.
+
 
 ## Language runtimes — preferred install methods
 
