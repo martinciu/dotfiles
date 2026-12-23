@@ -233,8 +233,16 @@ Brave and SerpApi calls since 2026-09-01), so the full routing rule lives
 in `~/code/notes/CLAUDE.md` (moved 2026-10-24). Anywhere else: Exa by
 default (`POST https://api.exa.ai/search`, curl through `fish -lc`, keys in
 `~/.config/fish/conf.d/99-secrets.fish`; a `402` on `$EXA_API_KEY` →
-retry with `$EXA_PAID_API_KEY`, then Tavily); Reddit, page extraction and
+retry with `$EXA_PAID_API_KEY`, then Tavily); page extraction and
 crawl/map → Tavily (`tvly`).
+
+Reddit → `python3 ~/code/notes/.claude/scripts/web.py reddit 'query'`, and
+`web.py czytaj URL` for a thread. On a machine without the vault:
+`POST https://api.keenable.ai/v1/search/public` with an
+`X-Keenable-Title: <app name>` header and the body
+`{"query": …, "site": "reddit.com"}`; no key needed. Not Tavily: since
+2026-12-14 it returns an empty list for `reddit.com` with no error, which
+reads as "no threads".
 
 ## Superpowers in auto mode
 
