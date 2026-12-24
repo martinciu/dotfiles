@@ -300,6 +300,19 @@ review" to assess, and the subagent's fresh context drops the working-
 directory discipline the controller is carrying — which is exactly the
 discipline that matters most in a worktree-heavy setup.
 
+### Task reviews always run on Opus
+
+In SDD, dispatch every task review with `model: "opus"`, whatever the
+diff's size. This overrides the skill's "Model Selection", which allows a
+mid-tier reviewer. Implementers and scoped re-reviews of small fixes
+still follow the skill.
+
+Why: the weekly limit no longer binds, so a cheaper reviewer saves
+nothing I need. It isn't a fix for a measured miss: on the one PR checked
+(24.12.2026), the final Opus review found nothing important that the
+task reviews hadn't raised. The price is time, a median of ~4 min per
+review against ~1 on Sonnet.
+
 ## Advisor — not inside subagents
 
 Subagents don't call the `advisor` tool. The controller session reviews
