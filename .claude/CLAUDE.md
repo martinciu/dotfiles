@@ -230,19 +230,33 @@ the rest.
 
 Web search happens almost only in the `notes` vault (99.5% of Exa, Tavily,
 Brave and SerpApi calls since 2026-09-01), so the full routing rule lives
-in `~/code/notes/CLAUDE.md` (moved 2026-10-24). Anywhere else: Exa by
-default (`POST https://api.exa.ai/search`, curl through `fish -lc`, keys in
-`~/.config/fish/conf.d/99-secrets.fish`; a `402` on `$EXA_API_KEY` →
-retry with `$EXA_PAID_API_KEY`, then Tavily); page extraction and
-crawl/map → Tavily (`tvly`).
+in `~/code/notes/CLAUDE.md` (moved 2026-10-24). Anywhere else, search with
+the vault's script, not with WebSearch or a hand-written curl. It runs from
+any directory and gets the API keys itself:
 
-Reddit → `python3 ~/code/notes/.claude/scripts/web.py reddit 'query'`, and
-`web.py czytaj URL` for a thread. On a machine without the vault:
+- **Search** → `python3 ~/code/notes/.claude/scripts/web.py szukaj 'query'
+  'another query'`: Exa's free pool, then its paid one ($0.007 per query),
+  then Keenable. Put a query with an apostrophe in a file, one per line,
+  and pass `--plik FILE`. Exit code 3 → Tavily.
+- **Read a page or a PDF** → `web.py czytaj URL [--grep PATTERN]`. The full
+  text stays in a file, so reading on doesn't fetch the page again.
+- **Reddit** → `web.py reddit 'query'`, and `web.py czytaj URL` for a
+  thread. Not Tavily: since 2026-12-14 it returns an empty list for
+  `reddit.com` with no error, which reads as "no threads".
+- **Crawl, site map** → Tavily (`tvly`).
+
+No personal data in queries: Keenable may train on anonymized usage data.
+
+Why the script: this section used to give a curl recipe, and on 2026-12-24
+a session in another repo ran all 10 of its searches through WebSearch.
+
+On a machine without the vault's git clone (Obsidian Sync skips `.claude/`):
+Exa (`POST https://api.exa.ai/search`, curl through `fish -lc`, keys in
+`~/.config/fish/conf.d/99-secrets.fish`; a `402` on `$EXA_API_KEY` →
+retry with `$EXA_PAID_API_KEY`, then Tavily). Reddit there:
 `POST https://api.keenable.ai/v1/search/public` with an
 `X-Keenable-Title: <app name>` header and the body
-`{"query": …, "site": "reddit.com"}`; no key needed. Not Tavily: since
-2026-12-14 it returns an empty list for `reddit.com` with no error, which
-reads as "no threads".
+`{"query": …, "site": "reddit.com"}`; no key needed.
 
 ## Superpowers in auto mode
 
