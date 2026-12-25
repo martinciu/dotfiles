@@ -42,7 +42,8 @@ function theme-set --description 'Switch colour scheme; bare = show current, --s
             set vivid_theme "catppuccin-mocha"
             set btop_theme "catppuccin_mocha"
         case frappe
-            set bat_theme "Catppuccin Frappé"
+            # bat's id has no accent, unlike the theme's display name.
+            set bat_theme "Catppuccin Frappe"
             set vivid_theme "catppuccin-frappe"
             set btop_theme "catppuccin_frappe"
         case dracula

@@ -2,7 +2,7 @@
 # symlinks to this file. The plus/minus emph hex are carried from Mocha — they
 # read fine against Frappé's lifted base; tune visually if they don't pop.
 [delta]
-    syntax-theme = Catppuccin Frappé
+    syntax-theme = Catppuccin Frappe
     plus-style = "syntax #1e3a1e"
     minus-style = "syntax #3a1e22"
     plus-emph-style = "syntax #2d5a2d"
