@@ -99,6 +99,12 @@ theme_flip_test() {
   grep -q 'BAT_THEME:Nord' "$tmp/.config/fish/fish_variables" 2>/dev/null \
     || { echo "❌ nord BAT_THEME"; rm -rf "$tmp"; exit 1; }
 
+  # bat's id has no accent (#517); `.*` covers the space, which fish escapes in
+  # the file.
+  HOME="$tmp" XDG_CONFIG_HOME="$tmp/.config" bash sandbox/install-linux.sh theme frappe
+  grep -qE 'BAT_THEME:Catppuccin.*Frappe$' "$tmp/.config/fish/fish_variables" 2>/dev/null \
+    || { echo "❌ frappe BAT_THEME"; rm -rf "$tmp"; exit 1; }
+
   # Partial-coverage theme (Latte): starship overlays, delta/glow hold the floor.
   HOME="$tmp" XDG_CONFIG_HOME="$tmp/.config" bash sandbox/install-linux.sh theme latte
   grep -q '^palette = "catppuccin_latte"' "$tmp/.config/starship.toml" \
