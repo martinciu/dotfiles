@@ -229,6 +229,17 @@ for f in "$REPO"/.config/themes/delta-*.gitconfig; do
     assert_theme_listed "$id" "$delta_themes" "delta knows the syntax-theme in ${f##*/}: $id"
 done
 
+# Same for bat's ids: theme-set's own table and the sandbox's copy of it. If a
+# table is reworded and nothing matches, the loop still runs once with an empty
+# id and fails.
+bat_themes="$(bat --list-themes --color=never)"
+for f in .config/fish/functions/theme-set.fish sandbox/install-linux.sh; do
+    ids="$(sed -nE 's/.*bat(_theme |=)"([^"]+)".*/\2/p' "$REPO/$f" | sort -u)"
+    while IFS= read -r id; do
+        assert_theme_listed "$id" "$bat_themes" "bat knows the id in ${f##*/}: $id"
+    done <<<"$ids"
+done
+
 # Remember the starting theme so we can restore at the end.
 start_theme="$(readlink "$HOME/.config/themes/current.tmux" 2>/dev/null | sed 's/\.tmux$//')"
 : "${start_theme:=solarized}"
@@ -267,9 +278,9 @@ assert_link "$HOME/.config/eza/theme.yml"                     "eza-frappe.yml"  
 assert_link "$HOME/.config/tealdeer/config.toml"             "config-frappe.toml"       "tealdeer config.toml → config-frappe.toml"
 assert_link "$HOME/.config/jnv/config.toml"                 "config-frappe.toml"        "jnv config.toml → config-frappe.toml"
 assert_env_var "DFT_BACKGROUND" "dark" "DFT_BACKGROUND=dark (frappe)"
-bat_themes="$(bat --list-themes --color=never)"
-# `env -u`: same shadowing trap as in assert_env_var.
-bat_id="$(env -u BAT_THEME fish -c 'echo $BAT_THEME' 2>/dev/null)"
+# The id has to reach BAT_THEME too. `env -u`: same shadowing trap as in
+# assert_env_var.
+bat_id="$(env -u BAT_THEME fish -c "echo \$BAT_THEME" 2>/dev/null)"
 assert_theme_listed "$bat_id" "$bat_themes" "bat knows BAT_THEME (frappe): $bat_id"
 
 # Forward: frappe → dracula
