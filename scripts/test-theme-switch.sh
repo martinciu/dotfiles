@@ -49,6 +49,23 @@ assert_env_var() {
     fi
 }
 
+# A bat/delta theme id that isn't in the tool's own list only warns and falls
+# back to the default theme (#517), so check membership, not a spelled-out
+# string: the wrong name copied into the test would pass an equality check.
+# <list> is the captured output, one id per line. Not a pipe into `grep -q`:
+# under pipefail an early match can SIGPIPE the producer.
+assert_theme_listed() {
+    local id="$1" list="$2" desc="$3"
+    if grep -qxF -- "$id" <<<"$list"; then
+        pass=$((pass+1))
+        echo "  PASS  $desc"
+    else
+        fail=$((fail+1))
+        fail_msgs+=("FAIL  $desc"$'\n'"        id:   $id"$'\n'"        not in the tool's own theme list")
+        echo "  FAIL  $desc"
+    fi
+}
+
 # gh-dash's live config.yml is a generated real file (cat base + theme-colors)
 # rather than a symlink. Assert: (1) it is NOT a symlink, (2) it contains the
 # expected per-theme `text.primary` hex, (3) exactly one `theme:` key (catches
@@ -201,8 +218,27 @@ run_theme_set() {
 echo "theme-set smoke test"
 echo "───────────────────"
 
-# Theme-independent invariant — checked once, before any flip.
+# Theme-independent invariants — checked once, before any flip.
 assert_hunk_base_tablefree
+
+# Read from $REPO, not ~/.config/themes: those are symlinks into the primary
+# checkout, so a branch's edit wouldn't be seen.
+delta_themes="$(delta --list-syntax-themes | cut -f2)"
+for f in "$REPO"/.config/themes/delta-*.gitconfig; do
+    id="$(git config -f "$f" delta.syntax-theme)"
+    assert_theme_listed "$id" "$delta_themes" "delta knows the syntax-theme in ${f##*/}: $id"
+done
+
+# Same for bat's ids: theme-set's own table and the sandbox's copy of it. If a
+# table is reworded and nothing matches, the loop still runs once with an empty
+# id and fails.
+bat_themes="$(bat --list-themes --color=never)"
+for f in .config/fish/functions/theme-set.fish sandbox/install-linux.sh; do
+    ids="$(sed -nE 's/.*bat(_theme |=)"([^"]+)".*/\2/p' "$REPO/$f" | sort -u)"
+    while IFS= read -r id; do
+        assert_theme_listed "$id" "$bat_themes" "bat knows the id in ${f##*/}: $id"
+    done <<<"$ids"
+done
 
 # Remember the starting theme so we can restore at the end.
 start_theme="$(readlink "$HOME/.config/themes/current.tmux" 2>/dev/null | sed 's/\.tmux$//')"
@@ -242,6 +278,10 @@ assert_link "$HOME/.config/eza/theme.yml"                     "eza-frappe.yml"  
 assert_link "$HOME/.config/tealdeer/config.toml"             "config-frappe.toml"       "tealdeer config.toml → config-frappe.toml"
 assert_link "$HOME/.config/jnv/config.toml"                 "config-frappe.toml"        "jnv config.toml → config-frappe.toml"
 assert_env_var "DFT_BACKGROUND" "dark" "DFT_BACKGROUND=dark (frappe)"
+# The id has to reach BAT_THEME too. `env -u`: same shadowing trap as in
+# assert_env_var.
+bat_id="$(env -u BAT_THEME fish -c "echo \$BAT_THEME" 2>/dev/null)"
+assert_theme_listed "$bat_id" "$bat_themes" "bat knows BAT_THEME (frappe): $bat_id"
 
 # Forward: frappe → dracula
 run_theme_set dracula

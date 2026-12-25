@@ -120,7 +120,7 @@ stage_theme() {
   local bat vivid
   case "$name" in
     mocha)          bat="Catppuccin Mocha";  vivid="catppuccin-mocha" ;;
-    frappe)         bat="Catppuccin Frappé"; vivid="catppuccin-frappe" ;;
+    frappe)         bat="Catppuccin Frappe"; vivid="catppuccin-frappe" ;;
     dracula)        bat="Dracula";           vivid="dracula" ;;
     gruvbox)        bat="gruvbox-dark";      vivid="gruvbox-dark" ;;
     tokyo-night)    bat="Catppuccin Mocha";  vivid="tokyonight-storm" ;;

@@ -99,6 +99,12 @@ theme_flip_test() {
   grep -q 'BAT_THEME:Nord' "$tmp/.config/fish/fish_variables" 2>/dev/null \
     || { echo "❌ nord BAT_THEME"; rm -rf "$tmp"; exit 1; }
 
+  # bat's id has no accent (#517); `.*` covers the space, which fish escapes in
+  # the file.
+  HOME="$tmp" XDG_CONFIG_HOME="$tmp/.config" bash sandbox/install-linux.sh theme frappe
+  grep -qE 'BAT_THEME:Catppuccin.*Frappe$' "$tmp/.config/fish/fish_variables" 2>/dev/null \
+    || { echo "❌ frappe BAT_THEME"; rm -rf "$tmp"; exit 1; }
+
   # Partial-coverage theme (Latte): starship overlays, delta/glow hold the floor.
   HOME="$tmp" XDG_CONFIG_HOME="$tmp/.config" bash sandbox/install-linux.sh theme latte
   grep -q '^palette = "catppuccin_latte"' "$tmp/.config/starship.toml" \
@@ -117,8 +123,8 @@ theme_flip_test() {
     || { echo "❌ latte jnv overlay"; rm -rf "$tmp"; exit 1; }
   [ "$(readlink "$tmp/.config/themes/delta-current.gitconfig")" = "delta-solarized.gitconfig" ] \
     || { echo "❌ latte delta floor"; rm -rf "$tmp"; exit 1; }
-  # Latte's bat name has a space; fish 4.x encodes spaces as \x20 in the file.
-  grep -q 'BAT_THEME:Catppuccin' "$tmp/.config/fish/fish_variables" 2>/dev/null \
+  # Match the whole name: the Frappé case above already left `Catppuccin` here.
+  grep -qE 'BAT_THEME:Catppuccin.*Latte$' "$tmp/.config/fish/fish_variables" 2>/dev/null \
     || { echo "❌ latte BAT_THEME"; rm -rf "$tmp"; exit 1; }
 
   rm -rf "$tmp"
