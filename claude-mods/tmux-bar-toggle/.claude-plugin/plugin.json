@@ -1,5 +1,5 @@
 {
   "name": "tmux-bar-toggle",
-  "version": "0.1.0",
-  "description": "Hides Claude Code's status line while the tmux status bar is hidden, so <prefix> b toggles both"
+  "version": "0.2.0",
+  "description": "Draws the ccstatusline status line itself, so <prefix> b can hide it with the tmux bar and free its row"
 }
