@@ -540,6 +540,8 @@ link ".gitignore_global" "$HOME/.gitignore_global"
 
 # --- claude
 link ".claude/CLAUDE.md" "$HOME/.claude/CLAUDE.md"
+# Claude Code loads a mod from its skills folder on its own, no install step.
+link "claude-mods/tmux-bar-toggle" "$HOME/.claude/skills/tmux-bar-toggle"
 
 # hunk-review Claude Code skill — symlink the bundled, generated skill dir
 # into ~/.claude/skills/ (machine-local, untracked). `hunk skill path`

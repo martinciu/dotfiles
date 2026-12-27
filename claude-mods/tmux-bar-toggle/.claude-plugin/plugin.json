@@ -1,0 +1,5 @@
+{
+  "name": "tmux-bar-toggle",
+  "version": "0.1.0",
+  "description": "Hides Claude Code's status line while the tmux status bar is hidden, so <prefix> b toggles both"
+}

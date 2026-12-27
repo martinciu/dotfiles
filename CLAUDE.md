@@ -198,6 +198,15 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   is the palette's `@color_accent_orange` read per key press (yellow without
   one, or where it equals the palette's red: rose-pine), so it follows
   `theme-set`. Smoke: `scripts/test-tmux-claude-status.sh`.
+- **`<prefix> b` hides Claude Code's status line with the tmux bar.** The
+  mod `claude-mods/tmux-bar-toggle` (linked into `~/.claude/skills/`, where
+  Claude Code loads it by itself) blocks on `tmux wait-for claude-status-bar`;
+  `bind b` signals that channel, and each session re-reads its own `status`.
+  Two rows stay by Claude Code's design: a blank one where the status line
+  was (fullscreen) and the `auto mode on` label, which no mod can hide.
+  Sessions pick up a new mod after `/reload-plugins` or a restart. Smoke:
+  `claude plugin test claude-mods/tmux-bar-toggle`,
+  `scripts/test-tmux-conf-shape.sh`.
 - **`s` is the worktree+session command** (`bin/s` → `~/.local/bin/s`).
   `s [<project>] [<name>]`: inside tmux single arg = worktree name (project
   from cwd); outside = project name; two args = `<project> <name>`. Session
@@ -584,6 +593,7 @@ derivatives, re-run after swapping a source.
 - ccstatusline weekly chip: `scripts/test-ccstatusline-weekly.sh`
 - Moshi theme export: `scripts/test-moshi-theme.sh`
 - tmux conf shape: `scripts/test-tmux-conf-shape.sh`
+- Claude Code mod: `claude plugin test claude-mods/tmux-bar-toggle`
 - Session-root binding: `scripts/test-s-session-root.sh`
 - Fish config smoke: `scripts/test-fish-loads.sh`
 - Ghostty config smoke: `scripts/test-ghostty-config.sh`
