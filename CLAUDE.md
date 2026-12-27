@@ -202,8 +202,13 @@ bootstrap defaults. See "Switchable themes" / "Switchable Ghostty fonts" below.
   mod `claude-mods/tmux-bar-toggle` (linked into `~/.claude/skills/`, where
   Claude Code loads it by itself) blocks on `tmux wait-for claude-status-bar`;
   `bind b` signals that channel, and each session re-reads its own `status`.
-  Two rows stay by Claude Code's design: a blank one where the status line
-  was (fullscreen) and the `auto mode on` label, which no mod can hide.
+  **The mod draws the line itself, so `~/.claude/settings.json` must not
+  have a `statusLine` key:** in fullscreen Claude Code keeps a blank row for
+  a configured command even while it is hidden. The mod runs `ccstatusline`
+  with the JSON fields our chips and ccpulse read; a chip that needs another
+  field needs it added in `payload()`. With the key present the mod leaves
+  that line alone and only blanks it. The `auto mode on` label always stays;
+  no mod can hide it.
   Sessions pick up a new mod after `/reload-plugins` or a restart. Smoke:
   `claude plugin test claude-mods/tmux-bar-toggle`,
   `scripts/test-tmux-conf-shape.sh`.

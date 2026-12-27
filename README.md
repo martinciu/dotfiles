@@ -116,7 +116,7 @@ brew "some-tool"
 | [xh](https://github.com/ducaale/xh) | `.config/xh/` | `~/.config/xh` |
 | [ccstatusline](https://github.com/sirmalloc/ccstatusline) | `.config/ccstatusline/` | `~/.config/ccstatusline` |
 | [Claude](https://claude.com/claude-code) | `.claude/CLAUDE.md` | `~/.claude/CLAUDE.md` |
-| Claude Code mods | `claude-mods/tmux-bar-toggle/` | `~/.claude/skills/tmux-bar-toggle` |
+| Claude Code mods | `claude-mods/tmux-bar-toggle/` (draws the status line; remove `statusLine` from `~/.claude/settings.json`) | `~/.claude/skills/tmux-bar-toggle` |
 | user bin     | `bin/*` (e.g. `s`)                   | `~/.local/bin/*`    |
 
 ## Switching themes
