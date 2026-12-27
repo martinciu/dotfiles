@@ -34,6 +34,17 @@ else
   else
     record_fail "status-right assigned exactly once" "found $count assignments"
   fi
+
+  # `bind b` and the Claude Code mod meet on a wait-for channel; a renamed
+  # side fails silently (the mod just never wakes).
+  MOD="$REPO/claude-mods/tmux-bar-toggle/hooks/register.tsx"
+  sent="$(sed -nE 's/^bind b set-option status .*wait-for -S ([a-z-]+)$/\1/p' "$CONF")"
+  heard="$(sed -nE "s/^const CHANNEL = '([a-z-]+)'$/\1/p" "$MOD" 2>/dev/null)"
+  if [ -n "$sent" ] && [ "$sent" = "$heard" ]; then
+    record_pass "bind b signals the channel tmux-bar-toggle waits on"
+  else
+    record_fail "bind b signals the channel tmux-bar-toggle waits on" "tmux.conf: '$sent', mod: '$heard'"
+  fi
 fi
 
 echo
