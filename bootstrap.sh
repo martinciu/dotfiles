@@ -585,6 +585,14 @@ for src in "$DOTFILES"/bin/*; do
   [ -e "$src" ] || continue
   link "bin/$(basename "$src")" "$HOME/.local/bin/$(basename "$src")"
 done
+# timeout(1): the coreutils formula skips the unprefixed name when the machine
+# that built the bottle has its own `timeout`. The macOS 27 bottle is built on
+# 27.3, so 27.0 gets only `gtimeout`. Anything already at the target stays.
+if [ ! -x /usr/bin/timeout ] && [ ! -e "$HOME/.local/bin/timeout" ]; then
+  mkdir -p "$HOME/.local/bin"
+  ln -sfn /opt/homebrew/bin/gtimeout "$HOME/.local/bin/timeout"
+  echo "$G_LINK  $HOME/.local/bin/timeout → gtimeout"
+fi
 
 # --- TPM (clone if missing; warn but don't abort if offline)
 TPM_DIR="$HOME/.config/tmux/plugins/tpm"

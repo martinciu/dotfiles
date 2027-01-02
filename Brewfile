@@ -11,6 +11,7 @@ brew "jq"   # JSON parsing in shell helpers
 brew "gh"   # GitHub CLI — drives tmux-pr-detect + <prefix> P (gh pr view --web)
 brew "bash"   # bash 5; pinned-shebang scripts target /opt/homebrew/bin/bash
 brew "rsync"  # GNU rsync 3.x; shadows BSD openrsync — restores --info=progress2, -A (ACLs), -N (crtimes), --partial-dir
+brew "coreutils"  # timeout(1) for scripts and agents; commands macOS ships keep their BSD version (GNU ones get a g prefix). bootstrap links `timeout` when the bottle only brings `gtimeout`
 
 # JSON exploration — interactive layer on top of jq (which stays for scripting)
 brew "jnv"  # jq-filter REPL (Rust; embeds jaq, live preview, keyboard-only)
